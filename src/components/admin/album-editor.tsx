@@ -153,12 +153,14 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
       }>(`${endpoint}/enrich`, "POST", { includeFallbacks: false });
       setSaved(result.album);
       setDraft(toAlbumDraft(result.album));
-      const labels = [...new Set(result.skippedLockedFields.map((field) =>
+      const labels = (fields: string[]) => [...new Set(fields.map((field) =>
         field === "lastfmPlaycount" ? "Last.fm play count" : providerLabels[field as AlbumProviderField] ?? field,
       ))];
+      const updated = labels(result.appliedFields);
+      const locked = labels(result.skippedLockedFields);
       setToast([
-        result.appliedFields.length ? "Provider metadata refreshed." : "No provider changes.",
-        labels.length ? `Skipped locked fields: ${labels.join(", ")}.` : "",
+        updated.length ? `Updated ${updated.join(", ")}.` : "No provider changes.",
+        locked.length ? `Skipped locked fields: ${locked.join(", ")}.` : "",
         ...result.warnings,
       ].filter(Boolean).join(" "));
     } catch (error) {
@@ -253,15 +255,9 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
         )}
       </header>
       {!creating && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className={cn("text-xs text-muted-foreground", lockLabels.size > 0 && "text-[var(--admin-amber)]")}>
-            {lockLabels.size ? `${lockLabels.size} locked` : "Editing a provider field locks it."}
-          </span>
-          <Button type="button" variant="outline" className="min-h-11"
-            onClick={refresh} title={dirty ? "Save changes and refresh metadata" : undefined}>
-            <RefreshCw aria-hidden />{action === "refresh" ? "Refreshing…" : "Refresh from provider"}
-          </Button>
-        </div>
+        <p className={cn("text-xs text-muted-foreground", lockLabels.size > 0 && "text-[var(--admin-amber)]")}>
+          {lockLabels.size ? `${lockLabels.size} locked` : "Editing a provider field locks it."}
+        </p>
       )}
       <ArtworkField
         label="Cover art" path={draft.coverPath} url={draft.coverUrl} lock={lock("cover art", ...coverFields)}
@@ -339,11 +335,11 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
       <Link href="/admin/albums" className="mb-3 inline-flex min-h-11 items-center gap-2 text-muted-foreground hover:text-foreground">
         <ArrowLeft size={16} aria-hidden />Albums
       </Link>
-      <header className="mb-6 flex items-center gap-4 border-b border-border pb-5 sm:gap-6">
+      <header className="mb-6 flex flex-wrap items-center gap-4 border-b border-border pb-5 sm:gap-6">
         {!creating && (
           <AdminArtwork url={mediaUrl(draft.coverPath) ?? draft.coverUrl} className="w-16 sm:w-24" />
         )}
-        <div className="min-w-0">
+        <div className="min-w-40 flex-1">
           {!creating && (
             <div className="mb-1 flex flex-wrap items-center gap-2">
               <span className="admin-cms-chip bg-accent text-primary">{statusLabels[saved.status]}</span>
@@ -364,6 +360,12 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
             </p>
           )}
         </div>
+        {!creating && (
+          <Button type="button" variant="outline" className="min-h-11" disabled={busy}
+            onClick={refresh} title={dirty ? "Save changes and fetch metadata" : undefined}>
+            <RefreshCw aria-hidden />{action === "refresh" ? "Fetching metadata…" : "Fetch metadata"}
+          </Button>
+        )}
       </header>
       <form ref={form} noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
         <fieldset disabled={busy} className="min-w-0">

@@ -9,7 +9,7 @@ import { saveArtist } from "@/lib/admin-cms";
 import { SpotifyClient, SpotifyError } from "@/lib/spotify";
 
 import { checkArtistArtworkUpdates, runDailyArtistArtworkCheck } from "./artist-artwork";
-import { fetchSpotifyArtistImage } from "./spotify-artwork";
+import { fetchSpotifyArtistImage, findSpotifyArtistArtwork } from "./spotify-artwork";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -39,6 +39,29 @@ it("fetches Spotify artist images using the client credentials grant", async () 
   const spotify = new SpotifyClient({ read: async () => null, write: async () => {} }, fetch);
   expect(await fetchSpotifyArtistImage("exampleArtist", spotify)).toBe(replacement);
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("selects an exact Spotify artist from search and rejects ambiguous names", async () => {
+  const fetch = vi.fn(async (input: Request | URL | string) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    expect(url.pathname).toBe("/v1/search");
+    expect(Object.fromEntries(url.searchParams)).toEqual({ q: "A & B", type: "artist", limit: "10" });
+    return Response.json({ artists: { items: [
+      { id: "near", name: "A B", images: [{ url: original }] },
+      { id: "exact", name: "a & b", images: [{ url: replacement }] },
+    ] } });
+  });
+  const spotify = new SpotifyClient({
+    read: async () => ({ accessToken: "test", refreshToken: "", scope: "", expiresAt: Date.now() + 60_000 }),
+    write: async () => {},
+  }, fetch);
+  const artist = { name: " A & B ", spotifyId: null };
+  expect(await findSpotifyArtistArtwork(artist, spotify)).toBe(replacement);
+
+  fetch.mockResolvedValueOnce(Response.json({ artists: { items: [
+    { id: "first", name: "A & B" }, { id: "second", name: "A & B" },
+  ] } }));
+  await expect(findSpotifyArtistArtwork(artist, spotify)).rejects.toMatchObject({ status: 409 });
 });
 
 const testDatabaseUrl = process.env.ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL;

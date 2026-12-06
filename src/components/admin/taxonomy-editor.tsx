@@ -1,7 +1,7 @@
 "use client";
 
-import { ChevronRight, LockKeyhole, Plus } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { ChevronRight, LockKeyhole, Plus, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { AdminArtwork } from "@/components/admin/admin-artwork";
 import { ArtworkField, cmsRequest, Field, LockButton } from "@/components/admin/cms-controls";
@@ -14,6 +14,8 @@ import { mediaUrl } from "@/lib/media-path";
 type Artist = Pick<CmsArtist, "id" | "name" | "slug" | "imagePath" | "imageUrl" | "lockedFields" | "spotifyId" | "mbid" | "lastfmUrl">;
 type Genre = Pick<CmsGenre, "id" | "name" | "slug" | "colorToken">;
 type Item = Artist | Genre;
+type ArtworkPreview = { candidateUrl: string; currentUrl: string | null; revision: string };
+type ArtworkResult = { preview: ArtworkPreview } | { artist: Pick<Artist, "imagePath" | "imageUrl"> };
 
 const blankArtist: Artist = {
   id: "", name: "", slug: "", imagePath: null, imageUrl: null, lockedFields: {}, spotifyId: null, mbid: null, lastfmUrl: null,
@@ -49,13 +51,24 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [fetchingArtwork, setFetchingArtwork] = useState(false);
+  const [artworkPreview, setArtworkPreview] = useState<ArtworkPreview | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const artworkDialog = useRef<HTMLDialogElement>(null);
   const isArtists = kind === "artist";
   const heading = isArtists ? "Artists" : "Genres";
   const endpoint = `/api/admin/${kind}s`;
-  const disabled = busy || uploading;
+  const disabled = busy || uploading || fetchingArtwork;
   const visible = rows.filter((row) => row.name.toLowerCase().includes(search.trim().toLowerCase()));
+  const artworkNeedsSave = draft && original && isArtist(draft) && isArtist(original) && (
+    draft.name !== original.name || draft.spotifyId !== original.spotifyId ||
+    draft.imagePath !== original.imagePath || draft.imageUrl !== original.imageUrl
+  );
+
+  useEffect(() => {
+    if (artworkPreview) artworkDialog.current?.showModal();
+  }, [artworkPreview]);
 
   function select(item: Item | null) {
     setOriginal(item);
@@ -96,6 +109,32 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
       setError(error instanceof Error ? error.message : `Couldn’t save ${kind}.`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function fetchArtwork(preview?: ArtworkPreview) {
+    if (disabled || !draft?.id || !original || !isArtist(draft) || !isArtist(original)) return;
+    setFetchingArtwork(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await cmsRequest<ArtworkResult>(`${endpoint}/${draft.id}/fetch-artwork`, "POST",
+        preview ? { apply: true, imageUrl: preview.candidateUrl, revision: preview.revision } : { apply: false },
+      );
+      if ("preview" in result) {
+        setArtworkPreview(result.preview);
+        return;
+      }
+      const artwork = result.artist;
+      setRows((current) => current.map((row) => row.id === draft.id ? { ...row, ...artwork } : row));
+      setOriginal({ ...original, ...artwork });
+      setDraft({ ...draft, ...artwork });
+      artworkDialog.current?.close();
+      setNotice("Spotify artwork saved.");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Couldn’t fetch Spotify artwork.");
+    } finally {
+      setFetchingArtwork(false);
     }
   }
 
@@ -146,6 +185,17 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
                 <ArtworkField
                   label="Artist image" path={draft.imagePath} url={draft.imageUrl} lock={lock("image", "Artist image")}
                   portrait uploading={uploading} onUploading={setUploading} onError={setError}
+                  actions={draft.id && (
+                    <>
+                      <Button type="button" variant="outline" className="min-h-11"
+                        disabled={Boolean(artworkNeedsSave)} onClick={() => void fetchArtwork()}>
+                        <RefreshCw aria-hidden />{fetchingArtwork ? "Fetching artwork…" : "Fetch artwork"}
+                      </Button>
+                      {artworkNeedsSave && <p className="basis-full text-xs text-muted-foreground">
+                        Save changes to fetch artwork.
+                      </p>}
+                    </>
+                  )}
                   onChange={(imagePath, imageUrl) => setDraft({
                     ...draft, imagePath, imageUrl, lockedFields: mergeManualLocks(draft.lockedFields, ["image"]),
                   })}
@@ -183,7 +233,7 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
               </div>
             </div>
           </fieldset>
-          {error && <p role="alert" className="mt-3 text-destructive">{error}</p>}
+          {error && !artworkPreview && <p role="alert" className="mt-3 text-destructive">{error}</p>}
         </form>
       )}
       {notice && <p role="status" className="mb-3 text-muted-foreground">{notice}</p>}
@@ -219,6 +269,34 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
           {search.trim() ? `No ${heading.toLowerCase()} match your search.` : `No ${heading.toLowerCase()} yet.`}
         </p>
       )}
+      <dialog ref={artworkDialog} aria-labelledby="replace-artwork-title" className="admin-delete-dialog"
+        onCancel={(event) => { if (fetchingArtwork) event.preventDefault(); }}
+        onClose={() => setArtworkPreview(null)}>
+        {artworkPreview && (
+          <>
+            <h2 id="replace-artwork-title" className="admin-display text-3xl">Replace current artwork?</h2>
+            <div className="my-4 grid grid-cols-2 gap-3">
+              <figure>
+                <AdminArtwork portrait url={artworkPreview.currentUrl} alt="" className="w-full" />
+                <figcaption className="mt-1 text-sm text-muted-foreground">Current</figcaption>
+              </figure>
+              <figure>
+                <AdminArtwork portrait url={artworkPreview.candidateUrl} alt="" className="w-full" />
+                <figcaption className="mt-1 text-sm text-muted-foreground">From Spotify</figcaption>
+              </figure>
+            </div>
+            {error && <p role="alert" className="mb-3 text-destructive">{error}</p>}
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button type="button" variant="outline" className="min-h-11" autoFocus disabled={fetchingArtwork}
+                onClick={() => artworkDialog.current?.close()}>Cancel</Button>
+              <Button type="button" className="min-h-11" disabled={fetchingArtwork}
+                onClick={() => void fetchArtwork(artworkPreview)}>
+                {fetchingArtwork ? "Replacing…" : "Replace artwork"}
+              </Button>
+            </div>
+          </>
+        )}
+      </dialog>
     </section>
   );
 }

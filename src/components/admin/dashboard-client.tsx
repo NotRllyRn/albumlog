@@ -29,14 +29,15 @@ const timeFormat = new Intl.DateTimeFormat("en", {
   hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC",
 });
 
-function DashboardSection({ title, count, children }: {
-  title: string; count: number; children: ReactNode;
+function DashboardSection({ title, count, actions, children }: {
+  title: string; count: number; actions?: ReactNode; children: ReactNode;
 }) {
   return (
     <section className="min-w-0">
-      <div className="mb-3 flex items-baseline gap-2.5">
+      <div className="mb-3 flex flex-wrap items-baseline gap-2.5">
         <h2 className="text-lg font-semibold tracking-tight">{title}</h2>
         <span className="font-mono text-xs tabular-nums text-muted-foreground">{count}</span>
+        {actions}
       </div>
       {children}
     </section>
@@ -262,7 +263,13 @@ function ArtworkDiff({ artist, disabled, choose }: {
 }
 
 export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashboardData; spotifyConfigured: boolean }) {
-  const { pendingReview, inProgress, pendingArtistArtwork, audioJobs, jobsSummary } = data;
+  const [oldestFirst, setOldestFirst] = useState(false);
+  const { inProgress, pendingArtistArtwork, audioJobs, jobsSummary } = data;
+  const pendingReview = oldestFirst ? [...data.pendingReview].sort((a, b) => {
+    const aTime = a.lastListenedAt?.getTime() ?? Infinity;
+    const bTime = b.lastListenedAt?.getTime() ?? Infinity;
+    return aTime === bTime ? 0 : aTime - bTime;
+  }) : data.pendingReview;
   const audioQueueTotal = jobsSummary.audioRunning + jobsSummary.audioPending + jobsSummary.audioFailed;
   const nextAlbum = pendingReview[0];
   const router = useRouter();
@@ -337,14 +344,6 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
 
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,0.53fr)]">
         <div className="grid gap-7">
-          <DashboardSection title="Pending review" count={pendingReview.length}>
-            {nextAlbum ? (
-              <ul className={cn(panel, "divide-y divide-border overflow-hidden")}>
-                {pendingReview.map((album) => <PendingReviewRow key={album.id} album={album} />)}
-              </ul>
-            ) : <EmptyQueue>No albums are waiting for review.</EmptyQueue>}
-          </DashboardSection>
-
           <DashboardSection title="In progress" count={inProgress.length}>
             {inProgress.length ? (
               <div className="grid gap-3 sm:grid-cols-2">
@@ -359,6 +358,21 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
                 ))}
               </div>
             ) : <EmptyQueue>No listens are being tracked.</EmptyQueue>}
+          </DashboardSection>
+
+          <DashboardSection title="Pending review" count={pendingReview.length} actions={
+            <div className="admin-segment ml-auto inline-flex" role="group" aria-label="Pending review sort">
+              <Button type="button" variant="ghost" size="sm" aria-pressed={!oldestFirst}
+                onClick={() => setOldestFirst(false)}>Most recent</Button>
+              <Button type="button" variant="ghost" size="sm" aria-pressed={oldestFirst}
+                onClick={() => setOldestFirst(true)}>Oldest first</Button>
+            </div>
+          }>
+            {nextAlbum ? (
+              <ul className={cn(panel, "divide-y divide-border overflow-hidden")}>
+                {pendingReview.map((album) => <PendingReviewRow key={album.id} album={album} />)}
+              </ul>
+            ) : <EmptyQueue>No albums are waiting for review.</EmptyQueue>}
           </DashboardSection>
         </div>
 

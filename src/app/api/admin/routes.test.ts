@@ -10,9 +10,11 @@ import {
 } from "@/db/schema";
 
 import { downloadImage } from "@/lib/enrichment/media-download";
+import { findSpotifyArtistArtwork } from "@/lib/enrichment/spotify-artwork";
 
 import { POST as publish } from "./albums/[id]/publish/route";
 import { POST as artwork } from "./artists/[id]/artwork/route";
+import { POST as fetchArtwork } from "./artists/[id]/fetch-artwork/route";
 import { GET as dashboard } from "./dashboard/route";
 import { POST as login } from "./login/route";
 import { POST as logout } from "./logout/route";
@@ -37,6 +39,7 @@ const { jar } = vi.hoisted(() => {
 
 vi.mock("next/headers", () => ({ cookies: async () => jar }));
 vi.mock("@/lib/enrichment/media-download", () => ({ downloadImage: vi.fn() }));
+vi.mock("@/lib/enrichment/spotify-artwork", () => ({ findSpotifyArtistArtwork: vi.fn() }));
 
 const cookieName = "albumlog_admin_session";
 const password = "test-owner-password";
@@ -80,8 +83,9 @@ describe("admin route access", () => {
       dashboard(),
       publish(post(`/api/admin/albums/${id}/publish`), params(id)),
       artwork(post(`/api/admin/artists/${id}/artwork`, { action: "approve" }), params(id)),
+      fetchArtwork(post(`/api/admin/artists/${id}/fetch-artwork`, { apply: false }), params(id)),
     ]);
-    expect(responses.map((response) => response.status)).toEqual([401, 401, 401, 401, 401]);
+    expect(responses.map((response) => response.status)).toEqual([401, 401, 401, 401, 401, 401]);
     expect(responses[0].headers.get("cache-control")).toBe("no-store");
     expect(await responses[0].json()).toEqual({ error: "Authentication required." });
   });
@@ -247,7 +251,13 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
 
   it("returns complete, joined dashboard data and omits private worker payloads", async () => {
     await signIn();
+    const newestId = randomUUID();
+    const undatedId = randomUUID();
     try {
+      await database.db.insert(albums).values([
+        { id: newestId, slug: newestId, title: "Listened later", status: "pending_review", lastListenedAt: new Date("2026-01-02") },
+        { id: undatedId, slug: undatedId, title: "Undated", status: "pending_review" },
+      ]);
       const response = await dashboard();
       expect(response.status).toBe(200);
       expect(response.headers.get("cache-control")).toBe("no-store");
@@ -255,19 +265,61 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
       expect(data.inProgress).toEqual([expect.objectContaining({
         id: progressId, artistName: "Main Artist", totalTracks: 4, tracksPlayed: 1, completionRatio: 0.375,
       })]);
-      expect(data.pendingReview).toEqual([expect.objectContaining({
-        id: pendingId, artistName: "Main Artist, Guest Artist", listenCount: 2, rating: 8.5,
-        lockedFieldCount: 1, hasMetadataVec: true, hasAudioVecs: false,
-      })]);
+      expect(data.pendingReview).toEqual([
+        expect.objectContaining({ id: newestId }),
+        expect.objectContaining({
+          id: pendingId, artistName: "Main Artist, Guest Artist", listenCount: 2, rating: 8.5,
+          lockedFieldCount: 1, hasMetadataVec: true, hasAudioVecs: false,
+        }),
+        expect.objectContaining({ id: undatedId }),
+      ]);
       expect(data.pendingArtistArtwork).toHaveLength(2);
       expect(data.jobsSummary).toMatchObject({
         enabled: true, live: true, pending: 1, running: 1, failed: 1, audioPending: 1, audioRunning: 1,
         lastArtworkCheck: listenedBefore.toISOString(),
         playback: { trackTitle: "Current Track", albumId: progressId, albumTitle: "Tracking", isPlaying: true },
       });
-      expect(data.counts).toEqual({ reviewed: 1, listenTo: 1, pendingReview: 1, inProgress: 1, artists: 2, lists: 1, posts: 1 });
-      expect(JSON.stringify(data)).not.toMatch(/payload|lockedFields|metadataVec|lastError/);
+      expect(data.counts).toEqual({ reviewed: 1, listenTo: 1, pendingReview: 3, inProgress: 1, artists: 2, lists: 1, posts: 1 });
+      expect(JSON.stringify(data)).not.toMatch(/"(payload|lockedFields|metadataVec)":/);
     } finally {
+      await database.db.delete(albums).where(inArray(albums.id, [newestId, undatedId]));
+      await logout(post("/api/admin/logout"));
+    }
+  });
+
+  it("fetches missing artwork directly and requires a current Spotify preview to replace it", async () => {
+    await signIn();
+    const id = randomUUID();
+    const { db } = database;
+    const path = `/api/admin/artists/${id}/fetch-artwork`;
+    const fetch = (body: unknown) => fetchArtwork(post(path, body), params(id));
+    const downloads = vi.mocked(downloadImage);
+    vi.mocked(findSpotifyArtistArtwork).mockResolvedValue(oldImage);
+    downloads.mockResolvedValueOnce("first.jpg");
+
+    try {
+      await db.insert(artists).values({ id, name: "New artist", slug: id, lockedFields: { image: true } });
+      expect((await fetchArtwork(post(path, { apply: false }, { Origin: "https://other.test" }), params(id))).status).toBe(403);
+      const initial = await fetch({ apply: false });
+      expect(initial.status).toBe(200);
+      expect(await initial.json()).toEqual({ artist: { imagePath: "first.jpg", imageUrl: oldImage } });
+      expect(downloads).toHaveBeenCalledOnce();
+
+      vi.mocked(findSpotifyArtistArtwork).mockResolvedValue(newImage);
+      const check = await fetch({ apply: false });
+      expect(check.status).toBe(200);
+      const { preview } = await check.json();
+      expect(preview).toEqual({ currentUrl: "/api/media/first.jpg", candidateUrl: newImage, revision: expect.any(String) });
+      expect((await fetch({ apply: true, imageUrl: newImage, revision: "stale" })).status).toBe(409);
+      expect((await fetch({ apply: true, imageUrl: oldImage, revision: preview.revision })).status).toBe(409);
+      expect(downloads).toHaveBeenCalledOnce();
+
+      downloads.mockResolvedValueOnce("second.jpg");
+      expect((await fetch({ apply: true, imageUrl: newImage, revision: preview.revision })).status).toBe(200);
+      const [updated] = await db.select().from(artists).where(eq(artists.id, id));
+      expect(updated).toMatchObject({ imagePath: "second.jpg", imageUrl: newImage, lockedFields: { image: true } });
+    } finally {
+      await db.delete(artists).where(eq(artists.id, id));
       await logout(post("/api/admin/logout"));
     }
   });

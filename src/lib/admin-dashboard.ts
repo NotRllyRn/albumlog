@@ -150,7 +150,11 @@ export async function getDashboardData() {
       hasMetadataVec: sql<boolean>`${albums.metadataVec} is not null`,
       hasAudioVecs: sql<boolean>`${albums.effnetVec} is not null
         and ${albums.clapVec} is not null and ${albums.mertVec} is not null`,
-    }).from(albums).where(statusFilter).orderBy(asc(albums.lastListenedAt), asc(albums.id)),
+    }).from(albums).where(statusFilter).orderBy(
+      sql`case when ${albums.status} = 'pending_review' then ${albums.lastListenedAt} end desc nulls last`,
+      asc(albums.lastListenedAt),
+      asc(albums.id),
+    ),
     db.select({
       albumId: inProgressTracks.albumId,
       completed: inProgressTracks.completed,

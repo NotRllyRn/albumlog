@@ -30,6 +30,7 @@ export type SpotifyTokenStore = {
 
 export type SpotifyArtist = { id: string; name: string };
 type SpotifyImage = { url: string };
+type SpotifyArtistImages = { images?: { url?: string; width?: number }[] };
 
 export type SpotifyTrack = {
   type: "track";
@@ -313,9 +314,15 @@ export class SpotifyClient {
   }
 
   getArtist(spotifyId: string) {
-    return this.apiRequest<{ images?: { url?: string; width?: number }[] }>(
-      `/artists/${encodeURIComponent(spotifyId)}`, "GET", true,
+    return this.apiRequest<SpotifyArtistImages>(`/artists/${encodeURIComponent(spotifyId)}`, "GET", true);
+  }
+
+  async searchArtists(name: string) {
+    const query = new URLSearchParams({ q: name, type: "artist", limit: "10" });
+    const result = await this.apiRequest<{ artists?: SpotifyPage<SpotifyArtist & SpotifyArtistImages> }>(
+      `/search?${query}`, "GET", true,
     );
+    return Array.isArray(result?.artists?.items) ? result.artists.items : [];
   }
 
   getCurrentlyPlaying() {

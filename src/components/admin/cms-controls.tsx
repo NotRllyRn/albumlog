@@ -61,12 +61,13 @@ export function LockButton({
 }
 
 export function ArtworkField({
-  label, path, url, lock, portrait = false, uploading, onUploading, onError, onChange,
+  label, path, url, lock, actions, portrait = false, uploading, onUploading, onError, onChange,
 }: {
   label: string;
   path: string | null;
   url: string | null;
   lock?: ReactNode;
+  actions?: ReactNode;
   portrait?: boolean;
   uploading: boolean;
   onUploading: (uploading: boolean) => void;
@@ -75,6 +76,7 @@ export function ArtworkField({
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
+  const localUrl = mediaUrl(path);
 
   async function upload(file: File) {
     onUploading(true);
@@ -95,14 +97,17 @@ export function ArtworkField({
   return (
     <Field label={label} lock={lock}>
       <div className="grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-3 sm:grid-cols-[6.5rem_minmax(0,1fr)]">
-        <AdminArtwork url={mediaUrl(path) ?? url} alt={label} portrait={portrait} className="w-full" />
+        <div>
+          <AdminArtwork url={localUrl ?? url} alt={label} portrait={portrait} className="w-full" />
+          {localUrl && <span className="admin-cms-chip mt-1.5 bg-muted text-muted-foreground">Stored locally</span>}
+        </div>
         <div className="grid min-w-0 gap-2">
           <label htmlFor={id} className="sr-only">{label} URL</label>
           <Input
             id={id}
-            placeholder="https://…"
+            placeholder={localUrl ? "Stored locally (/api/media/...)" : "https://…"}
             inputMode="url"
-            value={url ?? ""}
+            value={localUrl ? "" : url ?? ""}
             className="h-11"
             disabled={uploading}
             onChange={(event) => onChange(null, event.target.value || null)}
@@ -125,6 +130,7 @@ export function ArtworkField({
             >
               <Upload aria-hidden />{uploading ? "Uploading…" : "Upload image"}
             </Button>
+            {actions}
             {(path || url) && (
               <Button
                 type="button" variant="ghost" className="min-h-11"
