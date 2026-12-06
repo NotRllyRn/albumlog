@@ -128,12 +128,16 @@ export function resetLoginAttemptsForTests() {
   attemptsByIp.clear();
 }
 
-export function reserveLoginAttempt(requestHeaders: Headers, now = Date.now()) {
+export function requestIp(requestHeaders: Headers) {
   const trustProxy = process.env.TRUST_PROXY === "true";
   const forwardedIp = trustProxy
     ? requestHeaders.get("x-forwarded-for")?.split(",").at(-1)?.trim()
     : undefined;
-  let key = forwardedIp && isIP(forwardedIp) ? forwardedIp : "direct";
+  return forwardedIp && isIP(forwardedIp) ? forwardedIp : "direct";
+}
+
+export function reserveLoginAttempt(requestHeaders: Headers, now = Date.now()) {
+  let key = requestIp(requestHeaders);
 
   for (const [ip, bucket] of attemptsByIp) {
     if (bucket.expiresAt <= now) attemptsByIp.delete(ip);

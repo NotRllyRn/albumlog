@@ -1,0 +1,399 @@
+import { randomUUID } from "node:crypto";
+
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { POST as addDiscovery } from "@/app/api/admin/listen-to/add/route";
+import { GET as albumDetail } from "@/app/api/albums/[slug]/route";
+import { GET as artistIndex } from "@/app/api/artists/route";
+import { GET as facets } from "@/app/api/catalog/facets/route";
+import { GET as catalog } from "@/app/api/catalog/route";
+import { GET as genreIndex } from "@/app/api/genres/route";
+import { GET as pickAlbum } from "@/app/api/listen-to/random/route";
+import { GET as queue } from "@/app/api/listen-to/route";
+import { GET as nowPlaying } from "@/app/api/now-playing/route";
+import { GET as recap } from "@/app/api/recap/route";
+import { GET as stats } from "@/app/api/stats/route";
+import { getDatabase } from "@/db";
+import { albumArtists, albumGenres, albums, appSettings, artists, externalDiscoveryCache, genres, jobs, listenEvents, playbackState, tracks } from "@/db/schema";
+import { popularityWeight } from "@/lib/public-discovery";
+import { SpotifyError } from "@/lib/spotify";
+
+const { auth, librarySave } = vi.hoisted(() => ({ auth: { signedIn: false }, librarySave: vi.fn() }));
+vi.mock("@/lib/auth", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/auth")>();
+  return { ...real, requireAdminApi: async () => auth.signedIn ? null : real.adminJson({ error: "Unauthorized" }, 401) };
+});
+vi.mock("@/lib/scheduler", () => ({
+  runWithSpotifyLibrary: (operation: (spotify: { saveAlbumsToLibrary: typeof librarySave }) => unknown) =>
+    operation({ saveAlbumsToLibrary: librarySave }),
+}));
+
+const origin = "http://albumlog.test";
+const dbUrl = process.env.ALBUMLOG_TEST_PUBLIC_DATABASE_URL;
+const request = (path: string) => new Request(origin + "/api" + path);
+const slugContext = (slug: string) => ({ params: Promise.resolve({ slug }) });
+
+function addRequest(body: unknown, headers: Record<string, string> = {}) {
+  return new Request(origin + "/api/admin/listen-to/add", {
+    method: "POST", headers: { Origin: origin, "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("public API validation", () => {
+  it("smoothly shifts probability across a small queue around balanced focus", () => {
+    const probabilities = (focus: number) => {
+      const weights = [0, 1, 2].map((rank) => popularityWeight(rank, 3, focus));
+      return weights.map((weight) => weight / weights.reduce((sum, value) => sum + value, 0));
+    };
+    const [high, , low] = probabilities(0);
+    expect(high).toBeGreaterThan(0);
+    expect(high).toBeLessThan(low);
+    expect(probabilities(25)[0]).toBeGreaterThan(high);
+    expect(probabilities(50)).toEqual([1 / 3, 1 / 3, 1 / 3]);
+    expect(probabilities(75)[0]).toBeGreaterThan(1 / 3);
+    expect(probabilities(100)).toEqual(probabilities(0).reverse());
+    expect(popularityWeight(0, 1, 100)).toBe(1);
+  });
+
+  it("rejects malformed catalog ranges, dates and pagination", async () => {
+    for (const query of ["limit=101", "page=0", "q=%00", "ratingMin=8&ratingMax=2", "explicit=maybe",
+      "releaseYearMin=2020&releaseYearMax=2019", "listenedFrom=2024-02-30", "genre=%00", "sort=unknown"]) {
+      expect((await catalog(request("/catalog?" + query))).status, query).toBe(400);
+    }
+  });
+
+  it("rejects invalid random, stats and recap parameters before querying", async () => {
+    expect((await pickAlbum(request("/listen-to/random?popularityFocus=101"))).status).toBe(400);
+    expect((await stats(request("/stats?year=25"))).status).toBe(400);
+    expect((await recap(request("/recap?since=2025-01-01"))).status).toBe(400);
+    expect((await recap(request("/recap?since=2025-02-30T00:00:00Z"))).status).toBe(400);
+  });
+
+  it("guards discovery adds and validates the discovery and Spotify IDs", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SITE_URL", origin);
+    auth.signedIn = false;
+    expect((await addDiscovery(addRequest({}))).status).toBe(401);
+    auth.signedIn = true;
+    expect((await addDiscovery(addRequest({}, { Origin: "https://other.test" }))).status).toBe(403);
+    expect((await addDiscovery(addRequest({}, { "Content-Type": "text/plain" }))).status).toBe(415);
+    expect((await addDiscovery(addRequest({ discoveryId: "bad" }))).status).toBe(400);
+    expect((await addDiscovery(addRequest({ discoveryId: randomUUID(), spotifyId: "bad" }))).status).toBe(400);
+  });
+});
+
+// Dedicated, migrated test database. This suite resets its catalog and playback tables.
+describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
+  let db: ReturnType<typeof getDatabase>["db"];
+
+  beforeEach(async () => {
+    vi.stubEnv("DATABASE_URL", dbUrl);
+    vi.stubEnv("NEXT_PUBLIC_SITE_URL", origin);
+    db = getDatabase().db;
+    await db.execute(sql`truncate albums, artists, genres, jobs, app_settings, playback_state cascade`);
+  });
+
+  afterAll(async () => {
+    vi.stubEnv("DATABASE_URL", dbUrl);
+    await getDatabase().pool.end();
+    vi.unstubAllEnvs();
+  });
+
+  async function seed() {
+    const [reviewed, pending, queued, hidden, inProgress] = await db.insert(albums).values([
+      {
+        slug: "ok-computer", title: "OK Computer", status: "reviewed", rating: 9.5, favorite: true,
+        releaseYear: 1997, releaseDate: "1997-05-21", lengthMs: 3_600_000, notes: "Notes",
+        firstListenedAt: new Date("2024-12-31T23:00:00Z"), lastListenedAt: new Date("2025-02-01T18:00:00Z"),
+        reviewBody: "Review", lastfmPlaycount: 5000n, explicit: true, coverPath: "ok-computer.jpg",
+      },
+      {
+        slug: "new-ep", title: "New EP", status: "pending_review", releaseType: "ep", releaseYear: 2024,
+        lengthMs: 1_800_000, lastListenedAt: new Date("2025-03-01T01:00:00Z"), unreleased: true,
+      },
+      { slug: "kid-a", title: "Kid A", status: "listen_to", lastfmPlaycount: 9_007_199_254_740_993n, releaseYear: 2000 },
+      { slug: "secret", title: "Radiohead secret", status: "reviewed", hidden: true, favorite: true, rating: 1 },
+      { slug: "in-progress", title: "Radiohead in progress", status: "in_progress" },
+    ]).returning();
+    const [radiohead, broadcast, privateArtist] = await db.insert(artists).values([
+      { slug: "radiohead", name: "Radiohead", imageUrl: "https://example.test/image.jpg" },
+      { slug: "broadcast", name: "Broadcast" },
+      { slug: "secret", name: "Secret artist" },
+    ]).returning();
+    const [altRock, electronic, unused] = await db.insert(genres).values([
+      { slug: "alt-rock", name: "Alternative Rock", colorToken: "blue" },
+      { slug: "electronic", name: "Electronic" },
+      { slug: "unused", name: "Unused" },
+    ]).returning();
+    await db.insert(albumArtists).values([
+      { albumId: reviewed.id, artistId: radiohead.id, position: 0 },
+      { albumId: reviewed.id, artistId: broadcast.id, position: 1, role: "featured" },
+      { albumId: queued.id, artistId: radiohead.id, position: 0 },
+      { albumId: pending.id, artistId: broadcast.id, position: 0 },
+      { albumId: hidden.id, artistId: privateArtist.id, position: 0 },
+    ]);
+    await db.insert(albumGenres).values([
+      { albumId: reviewed.id, genreId: altRock.id },
+      { albumId: reviewed.id, genreId: electronic.id },
+      { albumId: queued.id, genreId: electronic.id },
+      { albumId: pending.id, genreId: electronic.id },
+      { albumId: hidden.id, genreId: unused.id },
+    ]);
+    await db.insert(listenEvents).values([
+      { albumId: reviewed.id, listenedAt: new Date("2024-12-31T23:00:00Z"), source: "manual" },
+      { albumId: reviewed.id, listenedAt: new Date("2025-02-01T00:00:00Z"), source: "spotify" },
+      { albumId: reviewed.id, listenedAt: new Date("2025-02-01T18:00:00Z"), source: "spotify" },
+      { albumId: pending.id, listenedAt: new Date("2025-03-01T01:00:00Z"), source: "manual" },
+      { albumId: hidden.id, listenedAt: new Date("2026-01-01T00:00:00Z"), source: "manual" },
+      { albumId: inProgress.id, listenedAt: new Date("2026-01-01T00:00:00Z"), source: "manual" },
+      { albumId: queued.id, listenedAt: new Date("2026-01-01T00:00:00Z"), source: "manual" },
+    ]);
+    return { reviewed, pending, queued, hidden };
+  }
+
+  it("searches title, artist and genre with typos and groups queued content after listened content", async () => {
+    await seed();
+    const query = async (params: string) => (await catalog(request("/catalog?" + params))).json();
+    const defaultResult = await query("");
+    expect(defaultResult).toMatchObject({ total: 2, page: 1, limit: 25 });
+    expect(defaultResult.albums.map(({ slug }: { slug: string }) => slug)).toEqual(["new-ep", "ok-computer"]);
+    for (const q of ["Radih ead", "electronc", "OK+Compter"]) {
+      const result = await query("q=" + q);
+      expect(result.albums).toEqual(expect.arrayContaining([expect.objectContaining({ slug: "ok-computer" })]));
+      expect(result.albums.some(({ slug }: { slug: string }) => ["secret", "in-progress"].includes(slug))).toBe(false);
+    }
+    const result = await query("q=radih ead&sort=title");
+    expect(result.albums.map(({ status }: { status: string }) => status)).toEqual(["reviewed", "listen_to"]);
+    expect(await query("q=x")).toMatchObject({ total: 2 });
+    expect(await query("includeListenTo=true&limit=1&page=3")).toMatchObject({
+      total: 3, albums: [{ slug: "kid-a", lastfmPlaycount: "9007199254740993", status: "listen_to" }],
+    });
+  });
+
+  it("uses the album timestamp for facet bounds only when it has no listen events", async () => {
+    const { reviewed } = await seed();
+    const { db } = getDatabase();
+    await db.update(albums).set({ lastListenedAt: new Date("2030-01-01") }).where(eq(albums.id, reviewed.id));
+    await db.insert(albums).values({
+      slug: "fallback", title: "Fallback", status: "reviewed", lastListenedAt: new Date("2027-01-01"),
+    });
+    expect(await (await facets()).json()).toMatchObject({
+      bounds: { minListenedAt: "2024-12-31T23:00:00.000Z", maxListenedAt: "2027-01-01T00:00:00.000Z" },
+    });
+  });
+
+  it("combines facets, applies boundary dates, and orders album detail tracks and history", async () => {
+    const { reviewed } = await seed();
+    const result = await catalog(request("/catalog?artist=broadcast,missing&artist=other&genre=missing,alt-rock" +
+      "&releaseType=album&releaseYearMin=1997&releaseYearMax=1997&ratingMin=9&ratingMax=10" +
+      "&explicit=true&unreleased=false&listenedFrom=2025-02-01&listenedTo=2025-02-01&sort=oldest"));
+    expect(await result.json()).toMatchObject({ total: 1, albums: [{ slug: "ok-computer" }] });
+    const resultFor = async (query: string) => (await catalog(request("/catalog?" + query))).json();
+    expect(await resultFor("releaseFrom=1997&releaseTo=1997-05-21&listenedFrom=2024-01-01&listenedTo=2024-12-31"))
+      .toMatchObject({ total: 1, albums: [{ slug: "ok-computer" }] });
+    expect(await resultFor("releaseFrom=1997&releaseTo=1997-05-20")).toMatchObject({ total: 0 });
+    expect(await resultFor("releaseFrom=2024&releaseTo=2024")).toMatchObject({ total: 1, albums: [{ slug: "new-ep" }] });
+    expect(await resultFor("releaseYearFrom=1997&releaseYearTo=1997")).toMatchObject({ total: 1 });
+    expect(await resultFor("listenedFrom=2025-01-01&listenedTo=2025-01-31")).toMatchObject({ total: 0 });
+    const facetPayload = await (await facets()).json();
+    expect(facetPayload).toMatchObject({
+      releaseTypes: ["album", "ep"], counts: { listened: 2, listenTo: 1 },
+      bounds: {
+        minRating: 9.5, maxRating: 9.5, minReleaseYear: 1997, maxReleaseYear: 2024,
+        minListenedAt: "2024-12-31T23:00:00.000Z", maxListenedAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+    expect(facetPayload.artists.map(({ slug }: { slug: string }) => slug)).toEqual(["broadcast", "radiohead"]);
+    expect(facetPayload.genres.map(({ slug }: { slug: string }) => slug)).toEqual(["alt-rock", "electronic"]);
+
+    await db.insert(tracks).values([
+      { albumId: reviewed.id, discNumber: 2, trackNumber: 1, title: "Disc two" },
+      { albumId: reviewed.id, discNumber: 1, trackNumber: 2, title: "Second", highlight: true },
+      { albumId: reviewed.id, discNumber: 1, trackNumber: 1, title: "First" },
+    ]);
+    expect(await (await albumDetail(request("/albums/ok-computer"), slugContext("ok-computer"))).json()).toMatchObject({
+      notes: "Notes", reviewBody: "Review", likeCount: 0, visitorLiked: false,
+      tracks: [{ title: "First" }, { title: "Second", highlight: true }, { title: "Disc two" }],
+      artists: [{ slug: "radiohead" }, { slug: "broadcast", role: "featured" }],
+      genres: [{ slug: "alt-rock" }, { slug: "electronic" }],
+      listenEvents: [
+        { listenedAt: "2025-02-01T18:00:00.000Z" }, { listenedAt: "2025-02-01T00:00:00.000Z" },
+        { listenedAt: "2024-12-31T23:00:00.000Z" },
+      ],
+    });
+    for (const slug of ["secret", "in-progress", "absent"]) {
+      expect((await albumDetail(request("/albums/" + slug), slugContext(slug))).status).toBe(404);
+    }
+  });
+
+  it("aggregates visible taxonomy and draws from the full ranked queue", async () => {
+    await seed();
+    expect(await (await artistIndex()).json()).toMatchObject({
+      artists: [{ slug: "broadcast", albumCount: 2, avgRating: 9.5 }, { slug: "radiohead", albumCount: 2, avgRating: 9.5 }],
+    });
+    expect(await (await genreIndex()).json()).toMatchObject({
+      genres: [{ slug: "alt-rock", albumCount: 1 }, { slug: "electronic", albumCount: 3 }],
+    });
+    expect(await (await queue()).json()).toMatchObject({
+      albums: [{ slug: "kid-a", lastfmPlaycount: "9007199254740993", artists: [{ slug: "radiohead" }], genres: [{ slug: "electronic" }] }],
+    });
+    await db.insert(albums).values(Array.from({ length: 11 }, (_, n) => ({
+      title: `Queue ${n}`, slug: `queue-${n}`, lastfmPlaycount: n ? BigInt(n) : null,
+    })));
+    await db.insert(albums).values({ title: "Hidden queued", slug: "hidden-queued", hidden: true, lastfmPlaycount: 9_999n });
+    const draw = vi.spyOn(Math, "random").mockReturnValueOnce(0.3).mockReturnValue(0.999);
+    expect(await (await pickAlbum(request("/listen-to/random?popularityFocus=100"))).json()).toMatchObject({
+      album: { slug: "kid-a" }, poolSize: 12, totalQueued: 12, popularityFocus: 100,
+    });
+    expect(await (await pickAlbum(request("/listen-to/random"))).json()).toMatchObject({
+      album: { slug: "queue-0", lastfmPlaycount: null }, poolSize: 12, totalQueued: 12, popularityFocus: 0,
+    });
+    draw.mockRestore();
+    await db.delete(albums).where(eq(albums.status, "listen_to"));
+    expect(await (await pickAlbum(request("/listen-to/random"))).json()).toEqual({
+      album: null, poolSize: 0, totalQueued: 0, popularityFocus: 0,
+    });
+  });
+
+  it("adds a discovered release once, enqueues jobs, and makes the Spotify save retryable", async () => {
+    const { reviewed } = await seed();
+    const [discovery] = await db.insert(externalDiscoveryCache).values({
+      sourceAlbumId: reviewed.id, externalKey: "release", provider: "lastfm",
+      title: "Discovery Release", artistName: "Discovery Artist", coverUrl: "https://example.test/cover.jpg",
+      externalUrl: "https://www.last.fm/music/Discovery+Artist/Discovery+Release",
+    }).returning();
+    auth.signedIn = true;
+    librarySave.mockReset();
+    const discoveryId = discovery.id;
+    const spotifyId = "01abcdefghijklmnopqrst";
+    expect((await addDiscovery(addRequest({ discoveryId, saveToSpotify: true }))).status).toBe(400);
+    expect((await addDiscovery(addRequest({ discoveryId: randomUUID() }))).status).toBe(404);
+    const conflictingId = "02abcdefghijklmnopqrst";
+    await db.update(albums).set({ spotifyId: conflictingId }).where(eq(albums.id, reviewed.id));
+    expect((await addDiscovery(addRequest({ discoveryId, spotifyId: conflictingId, saveToSpotify: true }))).status).toBe(409);
+    expect(librarySave).not.toHaveBeenCalled();
+    expect(await db.$count(albums)).toBe(5);
+    expect(await db.$count(jobs)).toBe(0);
+    librarySave.mockRejectedValueOnce(new SpotifyError("Spotify unavailable.", 503)).mockResolvedValueOnce(undefined);
+    const first = await (await addDiscovery(addRequest({ discoveryId, spotifyId, saveToSpotify: true }))).json();
+    expect(first).toMatchObject({
+      album: { status: "listen_to", slug: "discovery-release", spotifyId }, created: true,
+      spotifySaved: false, spotifyError: "Spotify unavailable.",
+    });
+    const second = await (await addDiscovery(addRequest({ discoveryId, saveToSpotify: true }))).json();
+    expect(second).toMatchObject({ album: { id: first.album.id }, created: false, spotifySaved: true });
+    expect(librarySave).toHaveBeenCalledTimes(2);
+    expect(librarySave).toHaveBeenCalledWith([spotifyId]);
+    expect(await db.select({ type: jobs.type, payload: jobs.payload }).from(jobs).orderBy(jobs.type)).toEqual([
+      { type: "enrich_album", payload: { albumId: first.album.id } },
+      { type: "recompute_metadata_vec", payload: { albumId: first.album.id } },
+    ]);
+    expect(await (await queue()).json()).toMatchObject({
+      albums: expect.arrayContaining([expect.objectContaining({
+        id: first.album.id, artists: [expect.objectContaining({ slug: "discovery-artist" })],
+      })]),
+    });
+  });
+
+  it("scopes stats to UTC listen years and counts multiple listens without multiplying ratings", async () => {
+    await seed();
+    const all = await (await stats(request("/stats?year=all"))).json();
+    expect(all).toMatchObject({
+      availableYears: [2025, 2024],
+      summary: { totalAlbums: 2, totalListens: 4, totalHours: 3.5, avgRating: 9.5, favoritesCount: 1, pendingReviewCount: 1 },
+      ratingDistribution: [{ rating: 9.5, albumCount: 1 }],
+      topArtists: [{ slug: "broadcast", albumCount: 2, listenCount: 4 }, { slug: "radiohead", albumCount: 1, listenCount: 3 }],
+      topGenres: [{ slug: "electronic", albumCount: 2, listenCount: 4 }, { slug: "alt-rock", albumCount: 1, listenCount: 3 }],
+      releaseDecades: [{ decade: 1990, albumCount: 1 }, { decade: 2020, albumCount: 1 }],
+      recentEvents: [
+        { album: { slug: "new-ep" } }, { album: { slug: "ok-computer" } },
+        { album: { slug: "ok-computer" } }, { album: { slug: "ok-computer" } },
+      ],
+    });
+    expect(all.monthlyCadence).toEqual([
+      { month: "2024-12", albums: 1, listens: 1 }, { month: "2025-02", albums: 1, listens: 2 },
+      { month: "2025-03", albums: 1, listens: 1 },
+    ]);
+    const year = await (await stats(request("/stats?year=2025"))).json();
+    expect(year.summary).toMatchObject({ totalAlbums: 2, totalListens: 3, totalHours: 2.5 });
+    expect(year.monthlyCadence).toHaveLength(12);
+    expect(year.monthlyCadence.slice(0, 3)).toEqual([
+      { month: "2025-01", albums: 0, listens: 0 }, { month: "2025-02", albums: 1, listens: 2 },
+      { month: "2025-03", albums: 1, listens: 1 },
+    ]);
+    expect(await (await stats(request("/stats?year=2026"))).json()).toMatchObject({
+      summary: { totalAlbums: 0, totalListens: 0, totalHours: 0, avgRating: null },
+      topArtists: [], topGenres: [], recentEvents: [],
+    });
+  });
+
+  it("builds a first-visit recap and counts returning-visitor relistens separately from new albums", async () => {
+    await seed();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-03-04T00:00:00Z"));
+    try {
+      const archive = await (await recap(request("/recap"))).json();
+      expect(archive).toMatchObject({
+        since: null, daysSince: 0, hasNewActivity: false, newAlbums: [], newListenCount: 0,
+        archiveSummary: { totalAlbums: 2, totalArtists: 2, topGenres: [{ slug: "electronic" }, { slug: "alt-rock" }],
+          favoriteAlbums: [{ slug: "ok-computer" }] },
+      });
+      const returning = await (await recap(request("/recap?since=2025-02-01T00:00:00Z"))).json();
+      expect(returning).toMatchObject({
+        since: "2025-02-01T00:00:00.000Z", daysSince: 31, hasNewActivity: true,
+        newAlbums: [{ slug: "new-ep" }], newListenCount: 2, topGenre: { slug: "electronic", listenCount: 2 },
+      });
+      expect(await (await recap(request("/recap?since=2025-03-02T00:00:00Z"))).json()).toMatchObject({
+        daysSince: 2, hasNewActivity: false, newAlbums: [], newListenCount: 0, topGenre: null,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns active linked playback and suppresses paused, stale and hidden playback", async () => {
+    expect(await (await nowPlaying()).json()).toEqual({ isPlaying: false, updatedAt: null, track: null });
+    const { reviewed } = await seed();
+    const updatedAt = new Date();
+    await db.insert(playbackState).values({
+      albumId: reviewed.id, trackSpotifyId: "track-1", positionMs: 15_000, durationMs: 240_000, isPlaying: true, updatedAt,
+    });
+    await db.insert(appSettings).values({ key: "live_playback", value: {
+      trackSpotifyId: "track-1", trackTitle: "Airbag", artistName: "Radiohead", albumTitle: "Provider album title",
+      coverUrl: "https://example.test/remote.jpg", previewUrl: "https://example.test/preview.mp3",
+    } });
+    const active = await nowPlaying();
+    expect(active.headers.get("Cache-Control")).toBe("no-store");
+    expect(await active.json()).toEqual({
+      isPlaying: true, updatedAt: updatedAt.toISOString(), track: {
+        title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: "ok-computer",
+        coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
+        spotifyUrl: "https://open.spotify.com/track/track-1", previewUrl: "https://example.test/preview.mp3",
+        positionMs: 15_000, durationMs: 240_000,
+      },
+    });
+    for (const status of ["in_progress", "listen_to"] as const) {
+      await db.update(albums).set({ status }).where(eq(albums.id, reviewed.id));
+      const payload = await (await nowPlaying()).json();
+      expect(payload.track).toEqual({
+        title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: null,
+        coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
+        spotifyUrl: "https://open.spotify.com/track/track-1", previewUrl: "https://example.test/preview.mp3",
+        positionMs: 15_000, durationMs: 240_000,
+      });
+    }
+    await db.update(playbackState).set({ isPlaying: false });
+    expect(await (await nowPlaying()).json()).toMatchObject({ isPlaying: false, track: null });
+    await db.update(playbackState).set({ isPlaying: true, updatedAt: new Date(Date.now() - 120_000) });
+    expect(await (await nowPlaying()).json()).toMatchObject({ isPlaying: false, track: null });
+    await db.update(playbackState).set({ updatedAt: new Date() });
+    await db.update(albums).set({ hidden: true }).where(eq(albums.id, reviewed.id));
+    expect(await (await nowPlaying()).json()).toMatchObject({ isPlaying: false, track: null });
+  });
+});

@@ -103,7 +103,7 @@ export function getAlbum(id: string) {
   });
 }
 
-async function resolveArtist(tx: Transaction, link: NonNullable<AlbumInput["artists"]>[number]) {
+export async function resolveArtist(tx: Transaction, link: NonNullable<AlbumInput["artists"]>[number], lockName = true) {
   if ("id" in link) {
     const [row] = await tx.select({ id: artists.id }).from(artists).where(eq(artists.id, link.id));
     if (!row) throw new CmsError("Artist does not exist.");
@@ -115,7 +115,7 @@ async function resolveArtist(tx: Transaction, link: NonNullable<AlbumInput["arti
   const [existing] = await lookup();
   if (existing) return existing.id;
   const row = await claimSlug(link.name, "artist", async (slug) => {
-    const [inserted] = await tx.insert(artists).values({ name: link.name, slug, lockedFields: { name: true } })
+    const [inserted] = await tx.insert(artists).values({ name: link.name, slug, lockedFields: lockName ? { name: true } : {} })
       .onConflictDoNothing({ target: artists.slug }).returning({ id: artists.id });
     return inserted ?? (await lookup())[0];
   });
