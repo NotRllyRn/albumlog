@@ -7,7 +7,7 @@ import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getDatabase } from "@/db";
-import { albums, artists, genres, jobs } from "@/db/schema";
+import { albums, artists, externalDiscoveryCache, genres, jobs } from "@/db/schema";
 import { albumPatch, toAlbumDraft } from "@/components/admin/album-draft";
 import type { AlbumDetail } from "@/lib/admin-cms";
 import { applyProviderUpdate } from "@/lib/field-locks";
@@ -302,6 +302,80 @@ describe.skipIf(!testDatabaseUrl)("CMS routes with PostgreSQL", () => {
     expect((await album.DELETE(request("DELETE", "/albums"), id)).status).toBe(200);
     expect((await album.GET(request("GET", "/albums"), id)).status).toBe(404);
     expect((await queue()).status).toBe(404);
+  });
+
+  it("automatically locks manual provider IDs and refreshes metadata vectors on CMS writes", async () => {
+    const { db } = getDatabase();
+    const created = await albumList.POST(request("POST", "/albums", { title: `Vector ${key}`, discogsId: "301" }));
+    const { album: original } = await created.json();
+    albumIds.push(original.id);
+    expect(original.lockedFields).toMatchObject({ discogsId: true });
+    const stored = async () => (await db.select({ vector: albums.metadataVec }).from(albums).where(eq(albums.id, original.id)))[0].vector;
+    const originalVector = await stored();
+    expect(originalVector).toHaveLength(384);
+
+    const patched = await album.PATCH(request("PATCH", "/albums", { notes: "Soft and blue", appleMusicId: "302" }), context(original.id));
+    const { album: saved } = await patched.json();
+    expect(saved.lockedFields).toMatchObject({ discogsId: true, appleMusicId: true });
+    expect(await stored()).not.toEqual(originalVector);
+  });
+
+  it("queues metadata recomputation for every album linked to a renamed artist or genre", async () => {
+    const { db } = getDatabase();
+    const artistName = `Vector artist ${key}`;
+    const genreName = `Vector genre ${key}`;
+    const create = (title: string, links = {}) => albumList.POST(request("POST", "/albums", { title, ...links }));
+    const { album: first } = await (await create(`Vector first ${key}`, { artists: [artistName], genres: [genreName] })).json();
+    const artistId = first.artists[0].id;
+    const genreId = first.genres[0].id;
+    artistIds.push(artistId);
+    genreIds.push(genreId);
+    const { album: second } = await (await create(`Vector second ${key}`, { artists: [{ id: artistId }], genres: [{ id: genreId }] })).json();
+    const { album: unrelated } = await (await create(`Vector unrelated ${key}`)).json();
+    const ids = [first.id, second.id, unrelated.id];
+    albumIds.push(...ids);
+    const queued = () => db.select({ type: jobs.type, payload: jobs.payload }).from(jobs)
+      .where(inArray(sql<string>`${jobs.payload}->>'albumId'`, ids));
+    const expected = [first.id, second.id].map((albumId) => ({ type: "recompute_metadata_vec", payload: { albumId } }));
+
+    expect((await artist.PATCH(request("PATCH", "/artists", { name: artistName }), context(artistId))).status).toBe(200);
+    expect((await genre.PATCH(request("PATCH", "/genres", { name: genreName }), context(genreId))).status).toBe(200);
+    expect(await queued()).toEqual([]);
+
+    expect((await artist.PATCH(request("PATCH", "/artists", { name: `${artistName} renamed` }), context(artistId))).status).toBe(200);
+    expect(await queued()).toEqual(expect.arrayContaining(expected));
+    expect(await queued()).toHaveLength(2);
+    await db.delete(jobs).where(inArray(sql<string>`${jobs.payload}->>'albumId'`, ids));
+
+    expect((await genre.PATCH(request("PATCH", "/genres", { name: `${genreName} renamed` }), context(genreId))).status).toBe(200);
+    expect(await queued()).toEqual(expect.arrayContaining(expected));
+    expect(await queued()).toHaveLength(2);
+  });
+
+  it.each(["title", "artists"] as const)("invalidates discovery rows and empty results when %s change", async (field) => {
+    const { db } = getDatabase();
+    const title = `Discovery ${field} ${key}`;
+    const { album: original } = await (await albumList.POST(request("POST", "/albums", { title }))).json();
+    albumIds.push(original.id);
+    await db.insert(externalDiscoveryCache).values({
+      sourceAlbumId: original.id, provider: "lastfm", externalKey: "stale", title: "Stale album", artistName: "Stale artist",
+    });
+    await db.update(albums).set({ emptyDiscoveryFetchedAt: new Date() }).where(eq(albums.id, original.id));
+    const cached = () => db.select().from(externalDiscoveryCache).where(eq(externalDiscoveryCache.sourceAlbumId, original.id));
+    const albumContext = context(original.id);
+
+    expect((await album.PATCH(request("PATCH", "/albums", { title, artists: [], notes: "Edited notes" }), albumContext)).status).toBe(200);
+    expect(await cached()).toHaveLength(1);
+
+    const change = field === "title" ? { title: `${title} renamed` } : { artists: [`Discovery artist ${key}`] };
+    const patched = await album.PATCH(request("PATCH", "/albums", change), albumContext);
+    expect(patched.status).toBe(200);
+    const { album: updated } = await patched.json();
+    artistIds.push(...updated.artists.map(({ id }: { id: string }) => id));
+    expect(await cached()).toEqual([]);
+    const [stored] = await db.select({ emptyDiscoveryFetchedAt: albums.emptyDiscoveryFetchedAt })
+      .from(albums).where(eq(albums.id, original.id));
+    expect(stored.emptyDiscoveryFetchedAt).toBeNull();
   });
 
   it("preserves same-name album artist and genre links, roles, and weights through editor saves", async () => {

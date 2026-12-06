@@ -1,11 +1,13 @@
 import { and, asc, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, artists, genres, jobs, tracks } from "@/db/schema";
+import { albumArtists, albumGenres, albums, artists, externalDiscoveryCache, genres, jobs, tracks } from "@/db/schema";
 import { adminAlbumFields } from "@/lib/admin-dashboard";
 import { CmsError } from "@/lib/cms-api";
 import type { AlbumInput, ArtistInput, GenreInput } from "@/lib/cms-input";
 import { albumProviderFields, isProviderFieldLocked, mergeManualLocks } from "@/lib/field-locks";
+import { queueMetadataVectorJobs, updateAlbumMetadataVector } from "@/lib/metadata-vec";
+import { claimSlug } from "@/lib/slug";
 
 type Database = ReturnType<typeof getDatabase>["db"];
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -101,19 +103,6 @@ export function getAlbum(id: string) {
   });
 }
 
-function baseSlug(name: string, fallback: string) {
-  return name.normalize("NFKD").toLowerCase().replace(/\p{Mark}/gu, "")
-    .replace(/[^\p{Letter}\p{Number}]+/gu, "-").slice(0, 230).replace(/^-|-$/g, "") || fallback;
-}
-
-async function claimSlug<T>(name: string, fallback: string, insert: (slug: string) => Promise<T | undefined>) {
-  const base = baseSlug(name, fallback);
-  for (let index = 1; ; index++) {
-    const row = await insert(index === 1 ? base : `${base}-${index}`);
-    if (row) return row;
-  }
-}
-
 async function resolveArtist(tx: Transaction, link: NonNullable<AlbumInput["artists"]>[number]) {
   if ("id" in link) {
     const [row] = await tx.select({ id: artists.id }).from(artists).where(eq(artists.id, link.id));
@@ -166,8 +155,15 @@ async function saveArtistLinks(
       });
     }
   }
+  const changed = existing.length !== rows.size || existing.some(({ artistId, position, role }) => {
+    const row = rows.get(artistId);
+    return row?.position !== position || row.role !== role;
+  });
+  if (!changed) return false;
+
   await tx.delete(albumArtists).where(eq(albumArtists.albumId, albumId));
   if (rows.size) await tx.insert(albumArtists).values([...rows.values()]);
+  return true;
 }
 
 async function saveGenreLinks(
@@ -189,7 +185,7 @@ async function saveGenreLinks(
   if (rows.size) await tx.insert(albumGenres).values([...rows.values()]);
 }
 
-async function saveTracks(tx: Transaction, albumId: string, items: NonNullable<AlbumInput["tracks"]>) {
+export async function saveAlbumTracks(tx: Transaction, albumId: string, items: NonNullable<AlbumInput["tracks"]>) {
   const existing = await tx.select(trackFields).from(tracks).where(eq(tracks.albumId, albumId));
   const existingById = new Map(existing.map((track) => [track.id, track]));
   const retained: string[] = [];
@@ -219,11 +215,13 @@ export async function saveAlbum(input: AlbumInput, id?: string) {
   const edited = albumProviderFields.filter((field) => Object.hasOwn(input, field));
   return db.transaction(async (tx) => {
     let albumId: string;
+    let titleChanged = false;
     if (id) {
-      const [old] = await tx.select({ lockedFields: albums.lockedFields })
+      const [old] = await tx.select({ title: albums.title, lockedFields: albums.lockedFields })
         .from(albums).where(eq(albums.id, id)).for("update");
       if (!old) throw new CmsError("Album not found.", 404);
 
+      titleChanged = fields.title !== undefined && fields.title !== old.title;
       await tx.update(albums).set({
         ...fields,
         lockedFields: mergeManualLocks(old.lockedFields, edited, { ...lockedFields, unlockAll: unlockAll === true }),
@@ -247,28 +245,37 @@ export async function saveAlbum(input: AlbumInput, id?: string) {
       }
     }
 
-    if (artistLinks) await saveArtistLinks(tx, albumId, artistLinks);
+    const artistsChanged = artistLinks && await saveArtistLinks(tx, albumId, artistLinks);
+    if (id && (titleChanged || artistsChanged)) {
+      await tx.delete(externalDiscoveryCache).where(eq(externalDiscoveryCache.sourceAlbumId, albumId));
+      await tx.update(albums).set({ emptyDiscoveryFetchedAt: null }).where(eq(albums.id, albumId));
+    }
     if (genreLinks) await saveGenreLinks(tx, albumId, genreLinks);
-    if (tracklist) await saveTracks(tx, albumId, tracklist);
+    if (tracklist) await saveAlbumTracks(tx, albumId, tracklist);
     for (const [trackId, highlight] of Object.entries(trackHighlights ?? {})) {
       const [track] = await tx.update(tracks).set({ highlight })
         .where(and(eq(tracks.albumId, albumId), eq(tracks.id, trackId))).returning({ id: tracks.id });
       if (!track) throw new CmsError("Track does not belong to this album.");
     }
 
+    await updateAlbumMetadataVector(tx, albumId);
     return (await readAlbum(tx, albumId))!;
   });
 }
 
 export async function deleteAlbum(id: string) {
   const { db } = getDatabase();
-  await db.transaction(async (tx) => {
-    const [row] = await tx.delete(albums).where(eq(albums.id, id)).returning({ id: albums.id });
-    if (!row) throw new CmsError("Album not found.", 404);
-    await tx.delete(jobs).where(and(
-      eq(jobs.type, "enrich_album"), eq(jobs.status, "pending"), sql`${jobs.payload}->>'albumId' = ${row.id}`,
-    ));
-  });
+  await db.transaction((tx) => deleteAlbumInTransaction(tx, id));
+}
+
+export async function deleteAlbumInTransaction(tx: Transaction, id: string) {
+  const [row] = await tx.delete(albums).where(eq(albums.id, id)).returning({ id: albums.id });
+  if (!row) throw new CmsError("Album not found.", 404);
+  await tx.delete(jobs).where(and(
+    inArray(jobs.type, ["enrich_album", "embed_audio", "recompute_metadata_vec"]),
+    eq(jobs.status, "pending"),
+    sql`${jobs.payload}->>'albumId' = ${row.id}`,
+  ));
 }
 
 export async function queueAlbumRefresh(id: string) {
@@ -314,13 +321,21 @@ export async function saveArtist(input: ArtistInput, id?: string) {
   const toggles = { ...lockedFields, unlockAll: unlockAll === true };
   if (id) {
     return db.transaction(async (tx) => {
-      const [artist] = await tx.select({ lockedFields: artists.lockedFields })
+      const [artist] = await tx.select({ name: artists.name, lockedFields: artists.lockedFields, spotifyId: artists.spotifyId })
         .from(artists).where(eq(artists.id, id)).for("update");
       if (!artist) throw new CmsError("Artist not found.", 404);
 
       const [updated] = await tx.update(artists).set({
-        ...fields, lockedFields: mergeManualLocks(artist.lockedFields, edited, toggles), updatedAt: new Date(),
+        ...fields,
+        ...(fields.spotifyId !== undefined && fields.spotifyId !== artist.spotifyId && {
+          pendingImageUrl: null, pendingImageDetectedAt: null,
+        }),
+        lockedFields: mergeManualLocks(artist.lockedFields, edited, toggles), updatedAt: new Date(),
       }).where(eq(artists.id, id)).returning();
+      if (updated.name !== artist.name) {
+        await queueMetadataVectorJobs(tx, tx.select({ albumId: albumArtists.albumId }).from(albumArtists)
+          .where(eq(albumArtists.artistId, id)));
+      }
       return updated;
     });
   }
@@ -344,11 +359,18 @@ export function listGenres() {
 export async function saveGenre(input: GenreInput, id?: string) {
   const { db } = getDatabase();
   if (id) {
-    const [row] = Object.keys(input).length
-      ? await db.update(genres).set(input).where(eq(genres.id, id)).returning()
-      : await db.select().from(genres).where(eq(genres.id, id));
-    if (!row) throw new CmsError("Genre not found.", 404);
-    return row;
+    return db.transaction(async (tx) => {
+      const [genre] = await tx.select().from(genres).where(eq(genres.id, id)).for("update");
+      if (!genre) throw new CmsError("Genre not found.", 404);
+      if (!Object.keys(input).length) return genre;
+
+      const [updated] = await tx.update(genres).set(input).where(eq(genres.id, id)).returning();
+      if (updated.name !== genre.name) {
+        await queueMetadataVectorJobs(tx, tx.select({ albumId: albumGenres.albumId }).from(albumGenres)
+          .where(eq(albumGenres.genreId, id)));
+      }
+      return updated;
+    });
   }
   const values = { ...input, name: input.name! };
   if (input.slug) return (await db.insert(genres).values({ ...values, slug: input.slug }).returning())[0];

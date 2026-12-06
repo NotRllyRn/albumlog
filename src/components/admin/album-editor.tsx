@@ -52,6 +52,7 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
   const [notice, setNotice] = useState("");
   const [toast, setToast] = useState("");
   const [confirmation, setConfirmation] = useState("");
+  const [removeFromSpotify, setRemoveFromSpotify] = useState(false);
   const form = useRef<HTMLFormElement>(null);
   const deleteDialog = useRef<HTMLDialogElement>(null);
   const nextTrack = useRef(0);
@@ -64,6 +65,7 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
   const lockLabels = new Set(albumProviderFields
     .filter((field) => isProviderFieldLocked(draft.lockedFields, field)).map((field) => providerLabels[field]));
   const pendingReview = !creating && saved.status === "pending_review";
+  const deleteLabel = removeFromSpotify ? "Remove from Spotify Library & Delete" : "Delete album";
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -144,16 +146,33 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
     try {
       if (dirty) await persist();
       const result = await cmsRequest<{
-        alreadyQueued: boolean; skippedLockedFields: AlbumProviderField[];
-      }>(`${endpoint}/refresh`, "POST");
-      const labels = [...new Set(result.skippedLockedFields.map((field) => providerLabels[field]))];
-      const message = result.alreadyQueued ? "Provider refresh already queued." : "Provider refresh queued.";
-      setToast(labels.length ? `${message} Skipping locked fields: ${labels.join(", ")}.` : message);
+        album: AlbumDetail;
+        appliedFields: string[];
+        skippedLockedFields: string[];
+        warnings: string[];
+      }>(`${endpoint}/enrich`, "POST", { includeFallbacks: false });
+      setSaved(result.album);
+      setDraft(toAlbumDraft(result.album));
+      const labels = [...new Set(result.skippedLockedFields.map((field) =>
+        field === "lastfmPlaycount" ? "Last.fm play count" : providerLabels[field as AlbumProviderField] ?? field,
+      ))];
+      setToast([
+        result.appliedFields.length ? "Provider metadata refreshed." : "No provider changes.",
+        labels.length ? `Skipped locked fields: ${labels.join(", ")}.` : "",
+        ...result.warnings,
+      ].filter(Boolean).join(" "));
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Couldn’t queue a provider refresh.");
+      setError(error instanceof Error ? error.message : "Couldn’t refresh provider metadata.");
     } finally {
       setAction(null);
     }
+  }
+
+  function confirmDelete(fromSpotify: boolean) {
+    setRemoveFromSpotify(fromSpotify);
+    setConfirmation("");
+    setError("");
+    deleteDialog.current?.showModal();
   }
 
   async function remove() {
@@ -161,7 +180,11 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
     setAction("delete");
     setError("");
     try {
-      await cmsRequest(endpoint, "DELETE");
+      if (removeFromSpotify) {
+        await cmsRequest(`${endpoint}/library`, "POST", { action: "remove" });
+      } else {
+        await cmsRequest(endpoint, "DELETE");
+      }
       deleteDialog.current?.close();
       router.replace("/admin/albums");
     } catch (error) {
@@ -235,8 +258,8 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
             {lockLabels.size ? `${lockLabels.size} locked` : "Editing a provider field locks it."}
           </span>
           <Button type="button" variant="outline" className="min-h-11"
-            onClick={refresh} title={dirty ? "Save changes and queue a refresh" : undefined}>
-            <RefreshCw aria-hidden />{action === "refresh" ? "Queueing…" : "Refresh from provider"}
+            onClick={refresh} title={dirty ? "Save changes and refresh metadata" : undefined}>
+            <RefreshCw aria-hidden />{action === "refresh" ? "Refreshing…" : "Refresh from provider"}
           </Button>
         </div>
       )}
@@ -295,9 +318,13 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
             </summary>
             <div className="grid gap-2">
               {otherFields.map(([field, label]) => (
-                <Field key={field} id={`album-${field}`} label={label}>
+                <Field key={field} id={`album-${field}`} label={label}
+                  lock={field === "discogsId" || field === "appleMusicId" ? lock(label, field) : undefined}>
                   <Input id={`album-${field}`} className="h-11" value={draft[field] ?? ""}
-                    onChange={(event) => edit({ [field]: field === "slug" ? event.target.value : event.target.value || null })} />
+                    onChange={(event) => edit(
+                      { [field]: field === "slug" ? event.target.value : event.target.value || null },
+                      field === "discogsId" || field === "appleMusicId" ? [field] : [],
+                    )} />
                 </Field>
               ))}
             </div>
@@ -379,11 +406,14 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
                     </div>
                   </section>
                   <div className="admin-editor-panel">{tracklist}</div>
-                  <Button type="button" variant="ghost" className="min-h-11 text-destructive" onClick={() => {
-                    setConfirmation("");
-                    setError("");
-                    deleteDialog.current?.showModal();
-                  }}>Delete album</Button>
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" variant="ghost" className="min-h-11 text-destructive" disabled={busy}
+                      onClick={() => confirmDelete(false)}>Delete album</Button>
+                    {saved.spotifyId && (
+                      <Button type="button" variant="ghost" className="min-h-11 text-destructive" disabled={busy}
+                        onClick={() => confirmDelete(true)}>Remove from Spotify Library &amp; Delete</Button>
+                    )}
+                  </div>
                 </TabsContent>
                 <TabsContent value="provider" forceMount className="min-w-0 data-[state=inactive]:max-lg:hidden">
                   {metadata}
@@ -424,6 +454,7 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
         onCancel={(event) => { if (action === "delete") event.preventDefault(); }}>
         <h2 id="delete-album-title" className="admin-display break-words text-3xl">Delete {saved.title}?</h2>
         <p className="mt-2 text-muted-foreground">This deletes the album, review, and listen history from albumlog.</p>
+        {removeFromSpotify && <p className="mt-2 text-muted-foreground">It also removes the album from your Spotify library.</p>}
         <form className="mt-4 space-y-3" onSubmit={(event) => { event.preventDefault(); void remove(); }}>
           <Field id="delete-title" label={`Type “${saved.title}” to confirm`}>
             <Input id="delete-title" className="h-11" value={confirmation} disabled={action === "delete"}
@@ -434,7 +465,7 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
             <Button type="button" variant="outline" className="min-h-11" disabled={action === "delete"}
               onClick={() => deleteDialog.current?.close()}>Cancel</Button>
             <Button type="submit" variant="destructive" className="min-h-11 text-background"
-              disabled={busy || confirmation.trim().toLowerCase() !== saved.title.trim().toLowerCase()}>Delete album</Button>
+              disabled={busy || confirmation.trim().toLowerCase() !== saved.title.trim().toLowerCase()}>{deleteLabel}</Button>
           </div>
         </form>
       </dialog>

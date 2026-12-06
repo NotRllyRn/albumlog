@@ -1,0 +1,158 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { SpotifyClient, spotifyScopes, type SpotifyTokens } from "@/lib/spotify";
+
+const playbackPath = "https://api.spotify.com/v1/me/player/currently-playing?additional_types=track,episode";
+const tokenPath = "https://accounts.spotify.com/api/token";
+const noContent = () => new Response(null, { status: 204 });
+
+function setup(tokens: SpotifyTokens | null = {
+  accessToken: "initial", refreshToken: "refresh", expiresAt: Date.now() + 3_600_000, scope: spotifyScopes,
+}) {
+  const request = vi.fn<typeof fetch>();
+  const store = {
+    read: vi.fn(async () => tokens),
+    write: vi.fn(async (next: SpotifyTokens) => { tokens = next; }),
+  };
+  return { request, store, spotify: new SpotifyClient(store, request) };
+}
+
+beforeEach(() => {
+  vi.stubEnv("SPOTIFY_CLIENT_ID", "test-client");
+  vi.stubEnv("SPOTIFY_CLIENT_SECRET", "test-secret");
+  vi.stubEnv("SPOTIFY_ACCESS_TOKEN", undefined);
+  vi.stubEnv("SPOTIFY_REFRESH_TOKEN", undefined);
+  vi.stubEnv("SPOTIFY_REDIRECT_URI", "https://albumlog.test/api/admin/spotify/callback");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("Spotify token persistence", () => {
+  it("refreshes an expired token once across concurrent calls and preserves scope and refresh token", async () => {
+    const { request, store, spotify } = setup({
+      accessToken: "expired", refreshToken: "keep", expiresAt: Date.now() - 1000, scope: spotifyScopes,
+    });
+    request.mockResolvedValueOnce(Response.json({ access_token: "fresh", expires_in: 3600 }));
+    request.mockImplementation(async () => noContent());
+
+    expect(await Promise.all([spotify.getCurrentlyPlaying(), spotify.getCurrentlyPlaying()])).toEqual([null, null]);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([tokenPath, playbackPath, playbackPath]);
+    expect(request.mock.calls[0][1]).toMatchObject({
+      method: "POST",
+      headers: { Authorization: `Basic ${Buffer.from("test-client:test-secret").toString("base64")}` },
+    });
+    expect(String(request.mock.calls[0][1]?.body)).toBe("grant_type=refresh_token&refresh_token=keep");
+    expect(request.mock.calls[1][1]?.headers).toEqual({ Authorization: "Bearer fresh" });
+    expect(store.write).toHaveBeenCalledExactlyOnceWith({
+      accessToken: "fresh", refreshToken: "keep", expiresAt: expect.any(Number), scope: spotifyScopes,
+    });
+  });
+
+  it("bootstraps from environment and refreshes a rejected access token", async () => {
+    const { request, store, spotify } = setup(null);
+    vi.stubEnv("SPOTIFY_ACCESS_TOKEN", "bootstrap");
+    vi.stubEnv("SPOTIFY_REFRESH_TOKEN", "bootstrap-refresh");
+    request.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    request.mockResolvedValueOnce(Response.json({ access_token: "fresh", refresh_token: "rotated", expires_in: 3600 }));
+    request.mockResolvedValueOnce(noContent());
+
+    await expect(spotify.getCurrentlyPlaying()).resolves.toBeNull();
+    expect(request.mock.calls.map(([url]) => url)).toEqual([playbackPath, tokenPath, playbackPath]);
+    expect(store.write.mock.calls.map(([tokens]) => [tokens.accessToken, tokens.refreshToken])).toEqual([
+      ["bootstrap", "bootstrap-refresh"], ["fresh", "rotated"],
+    ]);
+  });
+
+  it("persists the tokens returned by the OAuth authorization code grant", async () => {
+    const { request, store, spotify } = setup(null);
+    request.mockResolvedValueOnce(Response.json({
+      access_token: "connected", refresh_token: "offline", expires_in: 3600, scope: spotifyScopes,
+    }));
+    await spotify.connect("test-code");
+    expect(request.mock.calls[0][0]).toBe(tokenPath);
+    expect(Object.fromEntries(request.mock.calls[0][1]?.body as URLSearchParams)).toEqual({
+      grant_type: "authorization_code", code: "test-code", redirect_uri: process.env.SPOTIFY_REDIRECT_URI,
+    });
+    expect(store.write).toHaveBeenCalledWith(expect.objectContaining({
+      accessToken: "connected", refreshToken: "offline", scope: spotifyScopes,
+    }));
+  });
+});
+
+describe("Spotify requests", () => {
+  it("retries a short rate limit response and accepts 204 playback", async () => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "0" } }));
+    request.mockResolvedValueOnce(noContent());
+    await expect(spotify.getCurrentlyPlaying()).resolves.toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares longer rate limit deadlines across playback and library calls", async () => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "60" } }));
+    const now = vi.spyOn(Date, "now");
+    const currentTime = Date.now();
+    now.mockReturnValue(currentTime);
+
+    await expect(spotify.getCurrentlyPlaying()).rejects.toMatchObject({ status: 429, retryAt: currentTime + 60_000 });
+    await expect(spotify.getSavedAlbums(50, 0)).rejects.toMatchObject({ status: 429 });
+    expect(request).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(currentTime + 60_001);
+    const saved = { items: [], next: null, offset: 0 };
+    request.mockResolvedValueOnce(Response.json(saved));
+    await expect(spotify.getSavedAlbums(50, 0)).resolves.toEqual(saved);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("maps timeout errors without exposing request details", async () => {
+    const { request, spotify } = setup();
+    request.mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"));
+    await expect(spotify.getCurrentlyPlaying()).rejects.toMatchObject({ status: 504 });
+    expect(request.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("loads subsequent album track pages from the Spotify API origin", async () => {
+    const { request, spotify, store } = setup(null);
+    request.mockResolvedValueOnce(Response.json({ access_token: "app-token", expires_in: 3600 }));
+    request.mockResolvedValueOnce(Response.json({
+      id: "album", tracks: { items: [{ id: "first" }], offset: 0, next: "https://example.test/ignored" },
+    }));
+    request.mockResolvedValueOnce(Response.json({ items: [{ id: "second" }], offset: 1, next: null }));
+    await expect(spotify.getAlbum("album")).resolves.toMatchObject({ tracks: [{ id: "first" }, { id: "second" }] });
+    expect(String(request.mock.calls[0][1]?.body)).toBe("grant_type=client_credentials");
+    expect(request.mock.calls[2][0]).toBe("https://api.spotify.com/v1/albums/album/tracks?limit=50&offset=1");
+    expect(store.write).not.toHaveBeenCalled();
+  });
+
+  it("uses album PUT and DELETE and falls back to library URIs in Development Mode", async () => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(noContent());
+    request.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    request.mockResolvedValueOnce(noContent());
+
+    const id = "7oaL3NSaRM2b2shvafGB1w";
+    await spotify.saveAlbumsToLibrary([id]);
+    await spotify.removeAlbumsFromLibrary([id]);
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [`https://api.spotify.com/v1/me/albums?ids=${id}`, "PUT"],
+      [`https://api.spotify.com/v1/me/albums?ids=${id}`, "DELETE"],
+      [`https://api.spotify.com/v1/me/library?uris=spotify%3Aalbum%3A${id}`, "DELETE"],
+    ]);
+  });
+
+  it("rejects malformed and multiple Spotify album IDs before performing any library request", async () => {
+    const { request, store, spotify } = setup();
+    const id = "7oaL3NSaRM2b2shvafGB1w";
+    for (const ids of [[], ["short"], [id + "\n"], [id + "," + id], [id, id]]) {
+      await expect(spotify.saveAlbumsToLibrary(ids)).rejects.toMatchObject({ status: 400 });
+      await expect(spotify.removeAlbumsFromLibrary(ids)).rejects.toMatchObject({ status: 400 });
+    }
+    expect(store.read).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+});

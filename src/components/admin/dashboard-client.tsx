@@ -261,7 +261,7 @@ function ArtworkDiff({ artist, disabled, choose }: {
   );
 }
 
-export function DashboardClient({ data }: { data: AdminDashboardData }) {
+export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashboardData; spotifyConfigured: boolean }) {
   const { pendingReview, inProgress, pendingArtistArtwork, jobsSummary } = data;
   const nextAlbum = pendingReview[0];
   const router = useRouter();
@@ -316,11 +316,18 @@ export function DashboardClient({ data }: { data: AdminDashboardData }) {
               : `${pendingReview.length} ${pendingReview.length === 1 ? "album" : "albums"} waiting for review`}
           </p>
         </div>
-        {nextAlbum && (
-          <Button className="h-11" asChild>
-            <Link href={`/admin/albums/${nextAlbum.id}`}>Review next album<ArrowRight aria-hidden /></Link>
-          </Button>
-        )}
+        <div className="flex flex-wrap gap-2">
+          {spotifyConfigured && (
+            <Button asChild variant="outline" className="h-11">
+              <a href="/api/admin/spotify/authorize">Connect Spotify</a>
+            </Button>
+          )}
+          {nextAlbum && (
+            <Button className="h-11" asChild>
+              <Link href={`/admin/albums/${nextAlbum.id}`}>Review next album<ArrowRight aria-hidden /></Link>
+            </Button>
+          )}
+        </div>
       </header>
 
       <WorkerStrip summary={jobsSummary} artworkCount={pendingArtistArtwork.length} />

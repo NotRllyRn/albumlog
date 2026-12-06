@@ -1,0 +1,231 @@
+import { randomUUID } from "node:crypto";
+
+import { eq, inArray } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import type { getDatabase } from "@/db";
+import * as schema from "@/db/schema";
+
+import { computeMetadataVector, updateAlbumMetadataVector } from "./metadata-vec";
+import { getAlbumGraphData, getAlbumGraphJson, getSimilarAlbums, refreshAlbumSimilarityGraph, searchByClapVibe } from "./similarity";
+
+const { albumArtists, albumGenres, albums, artists, genres } = schema;
+const databaseUrl = process.env.ALBUMLOG_TEST_SIMILARITY_DATABASE_URL;
+
+function axis(dimensions: number, index = 0, value = 1) {
+  const vector = new Array<number>(dimensions).fill(0);
+  vector[index] = value;
+  return vector;
+}
+
+// Exercise the actual pgvector and pg_trgm operators in an empty, migrated test database.
+describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
+  let pool: Pool;
+  let db: ReturnType<typeof getDatabase>["db"];
+  const reference = randomUUID();
+  const metadataOnly = randomUUID();
+  const mixed = randomUUID();
+  const complete = randomUUID();
+  const unembedded = randomUUID();
+  const hidden = randomUUID();
+  const inProgress = randomUUID();
+  const artistId = randomUUID();
+  const genreId = randomUUID();
+  const vectors = { metadataVec: axis(384), effnetVec: axis(1280), clapVec: axis(512), mertVec: axis(768) };
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: databaseUrl });
+    db = drizzle(pool, { schema });
+    await db.transaction(async (tx) => {
+      await tx.insert(albums).values([
+        { id: reference, slug: reference, title: "Reference", status: "reviewed", ...vectors },
+        { id: metadataOnly, slug: metadataOnly, title: "Metadata", metadataVec: axis(384), effnetVec: axis(1280, 0, 0) },
+        {
+          id: mixed, slug: mixed, title: "Mixed", status: "pending_review",
+          metadataVec: axis(384, 1), effnetVec: axis(1280), mertVec: axis(768, 0, -1),
+        },
+        {
+          id: complete, slug: complete, title: "Complete",
+          ...vectors, metadataVec: axis(384, 1), effnetVec: axis(1280, 0, -1),
+        },
+        { id: unembedded, slug: unembedded, title: "Copper Rooms", releaseDate: "1997", notes: "Velvet pulse" },
+        { id: hidden, slug: hidden, title: "Copper Rooms", hidden: true, ...vectors },
+        { id: inProgress, slug: inProgress, title: "Copper Rooms", status: "in_progress", ...vectors },
+      ]);
+      await tx.insert(artists).values({ id: artistId, slug: artistId, name: "Silver Branch" });
+      await tx.insert(genres).values({ id: genreId, slug: genreId, name: "Desert Jazz" });
+      await tx.insert(albumArtists).values({ albumId: unembedded, artistId, position: 0 });
+      await tx.insert(albumGenres).values({ albumId: unembedded, genreId, weight: 0.75 });
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    try {
+      if (db) {
+        await db.delete(albums).where(inArray(albums.id, [
+          reference, metadataOnly, mixed, complete, unembedded, hidden, inProgress,
+        ]));
+        await db.delete(artists).where(eq(artists.id, artistId));
+        await db.delete(genres).where(eq(genres.id, genreId));
+      }
+    } finally {
+      await pool?.end();
+    }
+  });
+
+  it("renormalizes available weights and includes per-model scores", async () => {
+    const matches = (await getSimilarAlbums(db, reference))!;
+    expect(matches.map(({ id }) => id)).toEqual([metadataOnly, complete, mixed]);
+    expect(matches[0].scores).toEqual({ hybrid: 1, metadata: 1, effnet: null, clap: null, mert: null });
+    expect(matches[1].scores).toMatchObject({ metadata: 0, effnet: -1, clap: 1, mert: 1 });
+    expect(matches[1].similarity).toBeCloseTo(0.15);
+    expect(matches[2].scores).toMatchObject({ metadata: 0, effnet: 1, clap: null, mert: -1 });
+    expect(matches[2].similarity).toBeCloseTo((0.30 - 0.20) / (0.25 + 0.30 + 0.20));
+  });
+
+  it("uses the requested model and skips albums missing a usable vector for it", async () => {
+    const matches = (await getSimilarAlbums(db, reference, { mode: "effnet" }))!;
+    expect(matches.map(({ id, similarity }) => ({ id, similarity }))).toEqual([
+      { id: mixed, similarity: 1 },
+      { id: complete, similarity: -1 },
+    ]);
+    expect(await getSimilarAlbums(db, metadataOnly, { mode: "effnet" })).toEqual([]);
+    expect(await getSimilarAlbums(db, reference, { mode: "metadata", limit: 1 })).toMatchObject([{ id: metadataOnly }]);
+    expect(await getSimilarAlbums(db, reference, { mode: "clap" })).toMatchObject([{ id: complete }]);
+    expect(await getSimilarAlbums(db, reference, { mode: "mert" })).toMatchObject([{ id: complete }, { id: mixed }]);
+  });
+
+  it("returns null for missing, hidden and in-progress sources by default", async () => {
+    for (const id of [randomUUID(), hidden, inProgress]) {
+      expect(await getSimilarAlbums(db, id)).toBeNull();
+    }
+    expect(await getSimilarAlbums(db, unembedded)).toEqual([]);
+    expect(await getSimilarAlbums(db, reference, { includeHidden: true })).toContainEqual(expect.objectContaining({ id: hidden }));
+  });
+
+  it("returns visible nodes, top-k edges above the threshold and model coverage", async () => {
+    await refreshAlbumSimilarityGraph(db);
+    const { nodes, edges, modelCoverage } = await getAlbumGraphData(db, { k: 1, minSimilarity: 0.2 });
+    expect(nodes.map(({ id }) => id).sort()).toEqual([reference, metadataOnly, mixed, complete, unembedded].sort());
+    expect(edges.filter(({ source }) => source === reference)).toMatchObject([
+      { source: reference, target: metadataOnly, similarity: 1 },
+    ]);
+    expect(edges.every(({ similarity }) => similarity >= 0.2)).toBe(true);
+    expect(new Set(edges.map(({ source }) => source)).size).toBe(edges.length);
+    expect(modelCoverage).toEqual({ metadata: 4, effnet: 3, clap: 2, mert: 3 });
+    expect((await getAlbumGraphData(db, { includeHidden: true })).nodes).toContainEqual(expect.objectContaining({ id: hidden }));
+  });
+
+  it("refreshes cached edges after audio vector and visibility changes", async () => {
+    const { edges } = await getAlbumGraphData(db, { mode: "clap", k: 1 });
+    expect(edges).toContainEqual(expect.objectContaining({ source: reference, target: complete, similarity: 1 }));
+    try {
+      await db.update(albums).set({ clapVec: axis(512, 0, -1) }).where(eq(albums.id, complete));
+      const options = { mode: "clap", k: 1 } as const;
+      const beforeRebuild = JSON.parse(await getAlbumGraphJson(db, options));
+      expect(beforeRebuild.edges).toContainEqual(expect.objectContaining({ source: reference, target: complete }));
+      await refreshAlbumSimilarityGraph(db);
+      const updated = JSON.parse(await getAlbumGraphJson(db, options)) as Awaited<ReturnType<typeof getAlbumGraphData>>;
+      expect(updated.edges.some(({ source }) => source === reference)).toBe(false);
+      expect((await getAlbumGraphData(db, { mode: "clap", k: 1, includeHidden: true })).edges)
+        .toContainEqual(expect.objectContaining({ source: reference, target: hidden, similarity: 1 }));
+
+      await db.update(albums).set({ hidden: false }).where(eq(albums.id, hidden));
+      await refreshAlbumSimilarityGraph(db);
+      expect((await getAlbumGraphData(db, { mode: "clap", k: 1 })).edges)
+        .toContainEqual(expect.objectContaining({ source: reference, target: hidden, similarity: 1 }));
+    } finally {
+      await db.update(albums).set({ clapVec: axis(512) }).where(eq(albums.id, complete));
+      await db.update(albums).set({ hidden: true }).where(eq(albums.id, hidden));
+    }
+  });
+
+  it("invalidates cached graph responses when a node is hidden before its edges are rebuilt", async () => {
+    await refreshAlbumSimilarityGraph(db);
+    const options = { mode: "clap", k: 2 } as const;
+    const visible = JSON.parse(await getAlbumGraphJson(db, options));
+    expect(visible.nodes).toContainEqual(expect.objectContaining({ id: complete }));
+    expect(visible.edges).toContainEqual(expect.objectContaining({ source: reference, target: complete }));
+    expect(await getAlbumGraphJson(db, options)).toBe(JSON.stringify(visible));
+    try {
+      await db.update(albums).set({ hidden: true }).where(eq(albums.id, complete));
+      const updated = JSON.parse(await getAlbumGraphJson(db, options));
+      expect(updated.nodes).not.toContainEqual(expect.objectContaining({ id: complete }));
+      expect(updated.edges).not.toContainEqual(expect.objectContaining({ target: complete }));
+      expect(updated.edges).not.toContainEqual(expect.objectContaining({ source: complete }));
+    } finally {
+      await db.update(albums).set({ hidden: false }).where(eq(albums.id, complete));
+    }
+  });
+
+  it("posts the query with an 8 second deadline and ranks using CLAP", async () => {
+    vi.stubEnv("EMBEDDER_URL", "http://embedder:8100/");
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const fetchText = vi.fn().mockResolvedValue(Response.json({ vector: axis(512) }));
+    vi.stubGlobal("fetch", fetchText);
+
+    const result = await searchByClapVibe(db, "ambient guitar", { limit: 2 });
+    expect(timeout).toHaveBeenCalledWith(8_000);
+    expect(fetchText).toHaveBeenCalledWith("http://embedder:8100/embed/text", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ query: "ambient guitar" }),
+    }));
+    expect(result.fallback).toBe(false);
+    expect(result.matches.map(({ id }) => id).sort()).toEqual([reference, complete].sort());
+    expect(result.matches.every(({ similarity }) => similarity === 1)).toBe(true);
+  });
+
+  it("falls back to title, artist and genre trigrams without an embedder", async () => {
+    vi.stubEnv("EMBEDDER_URL", "");
+    const fetchText = vi.fn();
+    vi.stubGlobal("fetch", fetchText);
+    for (const query of ["Coper Rooms", "Silver Brnch", "Desert Jaz"]) {
+      const result = await searchByClapVibe(db, query, { limit: 1 });
+      expect(result).toMatchObject({ fallback: true, matches: [{ id: unembedded }] });
+    }
+    expect(fetchText).not.toHaveBeenCalled();
+  });
+
+  it("falls back on outages and invalid vectors", async () => {
+    vi.stubEnv("EMBEDDER_URL", "http://embedder:8100");
+    const fetchText = vi.fn().mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(Response.json({ vector: [1, 2, 3] }))
+      .mockResolvedValueOnce(Response.json({ vector: axis(512, 0, 0) }));
+    vi.stubGlobal("fetch", fetchText);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(await searchByClapVibe(db, "Copper Rooms")).toMatchObject({
+        fallback: true, matches: [{ id: unembedded }],
+      });
+    }
+  });
+
+  it("persists metadata from the album and its linked taxonomy", async () => {
+    const vector = await updateAlbumMetadataVector(db, unembedded);
+    expect(vector).toEqual(computeMetadataVector({
+      releaseType: "album", releaseYear: 1997, notes: "Velvet pulse",
+      artists: [{ id: artistId, name: "Silver Branch" }],
+      genres: [{ name: "Desert Jazz", weight: 0.75 }],
+    }));
+    const [row] = await db.select({ metadata: albums.metadataVec }).from(albums).where(eq(albums.id, unembedded));
+    expect(row.metadata).toHaveLength(384);
+    row.metadata!.forEach((value, index) => expect(value).toBeCloseTo(vector![index], 6));
+    expect(await updateAlbumMetadataVector(db, randomUUID())).toBeNull();
+  });
+
+  it("finds text represented only in a stored metadata vector", async () => {
+    vi.stubEnv("EMBEDDER_URL", undefined);
+    await db.update(albums).set({ metadataVec: computeMetadataVector({ notes: "Velvet pulse" }) })
+      .where(eq(albums.id, unembedded));
+    expect(await searchByClapVibe(db, "velvet pulse", { limit: 1 })).toMatchObject({
+      fallback: true, matches: [{ id: unembedded }],
+    });
+  });
+});

@@ -1,0 +1,257 @@
+import { eq, sql } from "drizzle-orm";
+
+import { albumGenres, albums, genres, tracks } from "@/db/schema";
+import { saveAlbumTracks } from "@/lib/admin-cms";
+import { applyProviderUpdate, isProviderFieldLocked } from "@/lib/field-locks";
+import { readImage, storeImage } from "@/lib/media";
+import { updateAlbumMetadataVector } from "@/lib/metadata-vec";
+import { getSpotifyClient, isSpotifyAlbumId, spotifyCatalogConfigured } from "@/lib/spotify";
+
+import * as apple from "./apple-music";
+import { AlbumNotFound, albumCredits, type Database, primaryArtist, type Transaction } from "./catalog";
+import * as discogs from "./discogs";
+import * as lastfm from "./lastfm";
+import { fetchRemoteImage } from "./media-download";
+import * as musicbrainz from "./musicbrainz";
+import { httpsUrl, identity, releaseDate as validReleaseDate, type WeightedTag } from "./provider-utils";
+
+export { fetchExternalDiscovery } from "./discovery";
+
+const albumFields = {
+  id: albums.id,
+  title: albums.title,
+  lockedFields: albums.lockedFields,
+  releaseDate: albums.releaseDate,
+  releaseYear: albums.releaseYear,
+  releaseType: albums.releaseType,
+  explicit: albums.explicit,
+  totalTracks: albums.totalTracks,
+  lengthMs: albums.lengthMs,
+  spotifyId: albums.spotifyId,
+  spotifyUrl: albums.spotifyUrl,
+  coverPath: albums.coverPath,
+  coverUrl: albums.coverUrl,
+  mbid: albums.mbid,
+  lastfmUrl: albums.lastfmUrl,
+  lastfmPlaycount: albums.lastfmPlaycount,
+  discogsId: albums.discogsId,
+  appleMusicId: albums.appleMusicId,
+};
+
+type Provider = "spotify" | "lastfm" | "musicbrainz" | "discogs" | "apple_music";
+type Genre = WeightedTag & { source: Provider };
+
+function combineGenres(groups: [Provider, WeightedTag[] | undefined][]) {
+  const tags = new Map<string, Genre>();
+  for (const [source, group] of groups) {
+    for (const tag of group ?? []) {
+      const slug = identity(tag.name).replaceAll(" ", "-").slice(0, 230).replace(/-$/, "");
+      if (slug && !tags.has(slug)) tags.set(slug, { ...tag, source });
+    }
+  }
+  return [...tags].sort(([left], [right]) => left.localeCompare(right));
+}
+
+async function saveGenres(tx: Transaction, albumId: string, tags: [string, Genre][]) {
+  const links: (typeof albumGenres.$inferInsert)[] = [];
+  for (const [slug, { name, weight, source }] of tags) {
+    const [existing] = await tx.select({ id: genres.id }).from(genres)
+      .where(sql`lower(${genres.name}) = lower(${name})`).orderBy(genres.id).limit(1);
+    const genre = existing ?? (await tx.insert(genres).values({ slug, name }).onConflictDoNothing()
+      .returning({ id: genres.id }))[0] ??
+      (await tx.select({ id: genres.id }).from(genres).where(eq(genres.slug, slug)))[0];
+
+    if (genre && !links.some(({ genreId }) => genreId === genre.id)) {
+      links.push({ albumId, genreId: genre.id, weight, source });
+    }
+  }
+
+  if (links.length) {
+    await tx.insert(albumGenres).values(links).onConflictDoUpdate({
+      target: [albumGenres.albumId, albumGenres.genreId],
+      set: { weight: sql`excluded.weight`, source: sql`excluded.source` },
+    });
+  }
+}
+
+export async function enrichAlbum(db: Database, albumId: string, options: { includeFallbacks?: boolean; retrySpotifyFailures?: boolean } = {}) {
+  const [album] = await db.select(albumFields).from(albums).where(eq(albums.id, albumId));
+  if (!album) throw new AlbumNotFound();
+
+  const [credits, existingGenres] = await Promise.all([
+    albumCredits(db, album.id),
+    db.select({ genreId: albumGenres.genreId }).from(albumGenres).where(eq(albumGenres.albumId, album.id)).limit(1),
+  ]);
+  const artist = primaryArtist(credits);
+  const providersUsed: Provider[] = [];
+  const warnings: string[] = [];
+  async function lookup<T>(provider: Provider, fetch: () => Promise<T | null>) {
+    try {
+      const data = await fetch();
+      if (data) providersUsed.push(provider);
+      return data;
+    } catch {
+      warnings.push(`${provider} metadata request failed.`);
+      return null;
+    }
+  }
+
+  let spotifyError: unknown;
+  const [lastfmInfo, musicBrainzInfo, spotifyAlbum] = await Promise.all([
+    artist ? lookup("lastfm", () => lastfm.getAlbumInfo(artist.name, album.title)) : null,
+    album.mbid
+      ? lookup("musicbrainz", () => musicbrainz.getReleaseGroup(album.mbid!))
+      : artist ? lookup("musicbrainz", () => musicbrainz.searchReleaseGroup(artist.name, album.title)) : null,
+    isSpotifyAlbumId(album.spotifyId) && await spotifyCatalogConfigured(db) ? lookup("spotify", async () => {
+      try {
+        return await getSpotifyClient().getAlbum(album.spotifyId!);
+      } catch (error) {
+        spotifyError = error;
+        throw error;
+      }
+    }) : null,
+  ]);
+  if (!artist) warnings.push("Album has no linked artist.");
+  const spotifyDate = validReleaseDate(spotifyAlbum?.release_date);
+  const spotifyCover = httpsUrl(spotifyAlbum?.images[0]?.url);
+
+  const coreTags: [Provider, WeightedTag[] | undefined][] = [
+    ["lastfm", lastfmInfo?.tags], ["musicbrainz", musicBrainzInfo?.tags],
+  ];
+  const needsGenres = !existingGenres.length && !combineGenres(coreTags).length;
+  const coverUnlocked = !isProviderFieldLocked(album.lockedFields, "coverPath");
+  const localCover = coverUnlocked && album.coverPath && (!spotifyCover || spotifyCover === album.coverUrl)
+    ? await readImage(album.coverPath) : null;
+  const coverCandidates = new Set<string>();
+  let cover: { bytes: Buffer; url: string } | undefined;
+  async function tryCover(url: string | undefined) {
+    if (!url || !coverUnlocked || localCover || cover || coverCandidates.has(url)) return;
+    coverCandidates.add(url);
+    try {
+      cover = { bytes: await fetchRemoteImage(url), url };
+    } catch {
+      if (!warnings.includes("Artwork could not be downloaded.")) warnings.push("Artwork could not be downloaded.");
+    }
+  }
+
+  await tryCover(spotifyCover ?? httpsUrl(album.coverUrl));
+  await tryCover(lastfmInfo?.coverUrl);
+  const needsFallbacks =
+    (coverUnlocked && !localCover && !cover) ||
+    (!isProviderFieldLocked(album.lockedFields, "genres") && needsGenres) ||
+    (!isProviderFieldLocked(album.lockedFields, "releaseDate") && !album.releaseDate && !musicBrainzInfo?.releaseDate && !spotifyDate);
+  const [discogsInfo, appleInfo] = artist && (options.includeFallbacks || needsFallbacks) ? await Promise.all([
+    lookup("discogs", () => discogs.searchRelease(artist.name, album.title)),
+    lookup("apple_music", () => apple.searchRelease(artist.name, album.title)),
+  ]) : [null, null];
+  await tryCover(appleInfo?.coverUrl);
+  await tryCover(discogsInfo?.coverUrl);
+
+  const fallbackDate = appleInfo?.releaseDate ??
+    (discogsInfo?.releaseYear ? String(discogsInfo.releaseYear).padStart(4, "0") : undefined);
+  if (options.includeFallbacks || needsGenres) {
+    coreTags.push(["discogs", discogsInfo?.tags], ["apple_music", appleInfo?.tags]);
+  }
+  const tags = combineGenres(coreTags);
+
+  // Recheck identity and locks under the same row lock used by CMS edits, after network I/O.
+  const result = await db.transaction(async (tx) => {
+    const [current] = await tx.select(albumFields).from(albums).where(eq(albums.id, album.id)).for("update");
+    if (!current) throw new AlbumNotFound();
+    const currentCredits = await albumCredits(tx, album.id);
+    const result = { appliedFields: [] as string[], skippedLockedFields: [] as string[], providersUsed: providersUsed.sort(), warnings };
+    if (current.title !== album.title || JSON.stringify(currentCredits) !== JSON.stringify(credits)) {
+      warnings.push("Album title or artist credits changed during enrichment. Retry the refresh.");
+      return result;
+    }
+
+    if (current.mbid !== album.mbid || current.spotifyId !== album.spotifyId) {
+      warnings.push("Album provider IDs changed during enrichment. Retry the refresh.");
+      return result;
+    }
+
+    const tracklist = await tx.select().from(tracks).where(eq(tracks.albumId, album.id));
+    const spotifyTracks = spotifyAlbum?.tracks.length ? spotifyAlbum.tracks.map((track) => ({
+      title: track.name,
+      discNumber: track.disc_number,
+      trackNumber: track.track_number,
+      durationMs: track.duration_ms,
+      explicit: track.explicit,
+      spotifyId: track.linked_from?.id ?? track.id,
+      previewUrl: httpsUrl(track.preview_url) ?? null,
+    })) : undefined;
+    const releaseDate = musicBrainzInfo?.releaseDate ?? spotifyDate ?? (current.releaseDate ? undefined : fallbackDate);
+    const releaseYear = musicBrainzInfo?.releaseYear ?? (releaseDate ? Number(releaseDate.slice(0, 4)) : undefined);
+    const unchangedCover = current.coverPath === album.coverPath && current.coverUrl === album.coverUrl;
+    const coverUrl = unchangedCover && !localCover
+      ? cover?.url ?? spotifyCover ?? (isProviderFieldLocked(current.lockedFields, "coverUrl")
+        ? lastfmInfo?.coverUrl ?? appleInfo?.coverUrl ?? discogsInfo?.coverUrl : undefined)
+      : undefined;
+    const edits = applyProviderUpdate({ ...current, genres: tags, tracks: tracklist }, {
+      releaseType: musicBrainzInfo?.releaseType ?? spotifyAlbum?.album_type,
+      releaseDate, releaseYear, coverUrl,
+      genres: tags.length ? tags : undefined,
+      tracks: spotifyTracks,
+      totalTracks: spotifyAlbum?.total_tracks,
+      explicit: spotifyTracks?.some((track) => track.explicit),
+      lengthMs: spotifyTracks?.reduce((sum, track) => sum + track.durationMs, 0),
+      spotifyUrl: httpsUrl(spotifyAlbum?.external_urls?.spotify),
+      lastfmUrl: lastfmInfo?.lastfmUrl,
+      mbid: musicBrainzInfo?.mbid,
+      discogsId: discogsInfo?.discogsId,
+      appleMusicId: appleInfo?.appleMusicId,
+    }, current.lockedFields);
+    result.skippedLockedFields.push(...edits.skippedLockedFields);
+
+    const { updated } = edits;
+    const changes: Partial<typeof albums.$inferInsert> = {};
+    for (const field of [
+      "releaseDate", "releaseYear", "releaseType", "coverUrl", "spotifyUrl", "lastfmUrl", "mbid",
+      "discogsId", "appleMusicId", "totalTracks", "explicit", "lengthMs",
+    ] as const) {
+      if (updated[field] !== current[field]) {
+        Object.assign(changes, { [field]: updated[field] });
+        result.appliedFields.push(field);
+      }
+    }
+
+    const playcount = lastfmInfo?.lastfmPlaycount;
+    if (playcount !== undefined) {
+      if (current.lockedFields.lastfmPlaycount === true) result.skippedLockedFields.push("lastfmPlaycount");
+      else if (playcount !== current.lastfmPlaycount) {
+        changes.lastfmPlaycount = playcount;
+        result.appliedFields.push("lastfmPlaycount");
+      }
+    }
+
+    if (changes.coverUrl && current.coverPath) changes.coverPath = null;
+    if (cover && unchangedCover) {
+      if (isProviderFieldLocked(current.lockedFields, "coverPath")) result.skippedLockedFields.push("coverPath");
+      else {
+        const stored = await storeImage(cover.bytes);
+        if (stored) {
+          changes.coverPath = stored.path;
+          result.appliedFields.push("coverPath");
+        }
+      }
+    }
+
+    if (edits.appliedFields.includes("genres")) {
+      await saveGenres(tx, current.id, tags);
+      result.appliedFields.push("genres");
+    }
+    if (edits.appliedFields.includes("tracks")) {
+      await saveAlbumTracks(tx, current.id, updated.tracks);
+      result.appliedFields.push("tracks");
+    }
+    if (result.appliedFields.length) {
+      await tx.update(albums).set({ ...changes, updatedAt: new Date() })
+        .where(eq(albums.id, current.id));
+    }
+
+    await updateAlbumMetadataVector(tx, album.id);
+    return result;
+  });
+  if (spotifyError && options.retrySpotifyFailures) throw spotifyError;
+  return result;
+}

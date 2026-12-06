@@ -9,6 +9,8 @@ import {
   lists, playbackState, posts, tracks,
 } from "@/db/schema";
 
+import { downloadImage } from "@/lib/enrichment/media-download";
+
 import { POST as publish } from "./albums/[id]/publish/route";
 import { POST as artwork } from "./artists/[id]/artwork/route";
 import { GET as dashboard } from "./dashboard/route";
@@ -34,6 +36,7 @@ const { jar } = vi.hoisted(() => {
 });
 
 vi.mock("next/headers", () => ({ cookies: async () => jar }));
+vi.mock("@/lib/enrichment/media-download", () => ({ downloadImage: vi.fn() }));
 
 const cookieName = "albumlog_admin_session";
 const password = "test-owner-password";
@@ -64,6 +67,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
 
@@ -268,9 +272,22 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
     }
   });
 
-  it("publishes tracked and queued albums atomically and avoids double-counting concurrent requests", async () => {
+  it("publishes tracked and queued albums atomically and notifies only after a committed transition", async () => {
     await signIn();
     try {
+      const webhook = "https://discord.com/api/webhooks/manual/secret";
+      vi.stubEnv("DISCORD_WEBHOOK_URL", webhook);
+      vi.stubEnv("NEXT_PUBLIC_SITE_URL", origin);
+      const committed: string[] = [];
+      const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+        if (url !== webhook) return new Response(null, { status: 500 });
+        const body = JSON.parse(String(options?.body));
+        const id = body.embeds[0].url.split("/").at(-1);
+        const count = await database.db.$count(listenEvents, eq(listenEvents.albumId, id));
+        if (count) committed.push(id);
+        return new Response(null, { status: 204 });
+      });
+      vi.stubGlobal("fetch", fetch);
       const publishAlbum = (id: string) => publish(post(`/api/admin/albums/${id}/publish`), params(id));
       const results = await Promise.all([publishAlbum(progressId), publishAlbum(progressId)]);
       expect(results.map(({ status }) => status).sort()).toEqual([200, 409]);
@@ -295,6 +312,8 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
       expect((await publishAlbum(reviewedId)).status).toBe(409);
       expect((await publishAlbum("not-a-uuid")).status).toBe(400);
       expect((await publishAlbum(randomUUID())).status).toBe(404);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(committed).toEqual([progressId, queuedId]);
     } finally {
       await logout(post("/api/admin/logout"));
     }
@@ -308,18 +327,28 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
       expect((await decide(artistId, { action: "approve", pendingImageUrl: oldImage })).status).toBe(409);
       expect((await decide(lockedArtistId, { action: "approve" })).status).toBe(409);
 
+      vi.mocked(downloadImage).mockResolvedValueOnce("cached-portrait.png");
       const approved = await decide(artistId, { action: "approve", pendingImageUrl: newImage });
-      expect(await approved.json()).toMatchObject({ artist: { imageUrl: newImage, pendingImageUrl: null } });
+      expect(await approved.json()).toMatchObject({ artist: { imageUrl: newImage, imagePath: "cached-portrait.png", pendingImageUrl: null } });
       const { db } = database;
       const [updated] = await db.select().from(artists).where(eq(artists.id, artistId));
-      expect(updated).toMatchObject({ imagePath: null, pendingImageDetectedAt: null });
+      expect(updated).toMatchObject({ imagePath: "cached-portrait.png", pendingImageDetectedAt: null });
       expect((await decide(artistId, { action: "approve" })).status).toBe(409);
 
       const rejected = await decide(lockedArtistId, { action: "reject" });
       expect(await rejected.json()).toMatchObject({ artist: { imageUrl: oldImage, pendingImageUrl: null } });
       await db.update(artists).set({ pendingImageUrl: newImage }).where(eq(artists.id, lockedArtistId));
+      vi.mocked(downloadImage).mockRejectedValueOnce(new Error("Offline"));
+      const failed = await decide(lockedArtistId, { action: "approve", force: true });
+      expect(failed.status).toBe(502);
+      const [stillPending] = await db.select().from(artists).where(eq(artists.id, lockedArtistId));
+      expect(stillPending).toMatchObject({ imageUrl: oldImage, pendingImageUrl: newImage });
+
+      vi.mocked(downloadImage).mockResolvedValueOnce("retried-portrait.png");
       const forced = await decide(lockedArtistId, { action: "approve", force: true });
-      expect(await forced.json()).toMatchObject({ artist: { imageUrl: newImage, pendingImageUrl: null } });
+      expect(await forced.json()).toMatchObject({ artist: {
+        imageUrl: newImage, imagePath: "retried-portrait.png", pendingImageUrl: null,
+      } });
       expect((await decide("not-a-uuid", { action: "reject" })).status).toBe(400);
       expect((await decide(randomUUID(), { action: "reject" })).status).toBe(404);
     } finally {

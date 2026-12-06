@@ -76,7 +76,7 @@ export const getAdminSession = cache(async function getAdminSession() {
 
   const { db } = getDatabase();
   const [session] = await db
-    .select({ expiresAt: adminSessions.expiresAt })
+    .select({ id: adminSessions.id, expiresAt: adminSessions.expiresAt })
     .from(adminSessions)
     .where(and(eq(adminSessions.id, id), gt(adminSessions.expiresAt, new Date())))
     .limit(1);

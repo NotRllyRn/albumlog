@@ -1,0 +1,427 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { eq, inArray } from "drizzle-orm";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+
+import { POST as enrichRoute } from "@/app/api/admin/albums/[id]/enrich/route";
+import { GET as discoveryRoute } from "@/app/api/discovery/[albumId]/route";
+import { getDatabase } from "@/db";
+import { albumArtists, albumGenres, albums, artists, externalDiscoveryCache, genres, tracks } from "@/db/schema";
+import { readImage } from "@/lib/media";
+
+import * as apple from "./apple-music";
+import * as discogs from "./discogs";
+import { getAlbumInfo } from "./lastfm";
+import { fetchRemoteImage } from "./media-download";
+import { getReleaseGroup, searchReleaseGroup } from "./musicbrainz";
+import { enrichAlbum, fetchExternalDiscovery } from "./pipeline";
+
+vi.mock("./media-download", () => ({ fetchRemoteImage: vi.fn() }));
+vi.mock("@/lib/auth", async (original) => ({
+  ...await original<typeof import("@/lib/auth")>(),
+  requireAdminApi: async () => null,
+}));
+
+const mbid = "b3dfbd8d-9645-46f3-83c2-a9c8fe2e1686";
+const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
+const group = (artist: string, title: string) => ({
+  id: mbid, title, "artist-credit": [{ name: artist }], "first-release-date": "1999-04-02",
+  "primary-type": "Album", "secondary-types": ["Live"], tags: [{ name: "Post-Rock", count: 5 }],
+});
+
+function mockHttp(handler: (url: URL, headers: Headers) => unknown) {
+  const fetch = vi.fn(async (input: string | URL, options?: RequestInit) => {
+    const result = await handler(new URL(input), new Headers(options?.headers));
+    return result instanceof Response ? result : Response.json(result);
+  });
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  vi.mocked(fetchRemoteImage).mockReset();
+});
+
+describe("metadata providers", () => {
+  it("filters Last.fm time, list and personal tags and weights genres", async () => {
+    vi.stubEnv("LASTFM_API_KEY", "test-key");
+    mockHttp((url) => {
+      expect(url.searchParams.get("api_key")).toBe("test-key");
+      return { album: {
+        name: "An album", artist: "The Artist", mbid, playcount: "9876543210123", url: "https://www.last.fm/music/album",
+        tags: { tag: [
+          ...["2001", "aoty", "Best Of 1999", "Seen LIVE", "favorites", "under 500", "favorite"]
+            .map((name) => ({ name, count: "1000" })),
+          { name: "shoegaze", count: "10" }, { name: "noise pop", count: "3" },
+        ] },
+      } };
+    });
+    expect(await getAlbumInfo("The Artist", "An Album")).toMatchObject({
+      mbid, lastfmPlaycount: 9876543210123n, lastfmUrl: "https://www.last.fm/music/album",
+      tags: [{ name: "shoegaze", weight: 1 }, { name: "noise pop", weight: 0.3 }],
+    });
+  });
+
+  it("makes no Last.fm or Discogs calls with missing credentials", async () => {
+    vi.stubEnv("LASTFM_API_KEY", undefined);
+    vi.stubEnv("DISCOGS_TOKEN", undefined);
+    const fetch = mockHttp(() => ({}));
+    expect(await getAlbumInfo("Artist", "Album")).toBeNull();
+    expect(await discogs.searchRelease("Artist", "Album")).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("matches MusicBrainz title and artist, preserves date precision and spaces requests", async () => {
+    const started: number[] = [];
+    mockHttp((url, headers) => {
+      expect(headers.get("user-agent")).toBe("albumlog/0.1 (https://github.com/NotRllyRn/albumlog)");
+      started.push(Date.now());
+      if (url.pathname.endsWith(mbid)) {
+        expect(url.searchParams.get("inc")).toBe("tags");
+        return { ...group("Elán", 'A "title"'), "first-release-date": "1999-04" };
+      }
+      expect(url.searchParams.get("query")).toContain('releasegroup:"A \\"title\\""');
+      return { "release-groups": [
+        { ...group("Other Artist", 'A "title"'), score: 100 },
+        { ...group("Elán", 'A "title"'), score: 91 },
+      ] };
+    });
+    const [matched, details] = await Promise.all([searchReleaseGroup("Elan", 'A "title"'), getReleaseGroup(mbid)]);
+    expect(matched).toEqual({
+      mbid, releaseDate: "1999-04-02", releaseYear: 1999, releaseType: "live",
+      tags: [{ name: "Post-Rock", weight: 1 }],
+    });
+    expect(details?.releaseDate).toBe("1999-04");
+    expect(started[1] - started[0]).toBeGreaterThanOrEqual(1_100);
+  });
+
+  it("rejects unrelated or ambiguous MusicBrainz results", async () => {
+    mockHttp(() => ({ "release-groups": [
+      { ...group("Wrong artist", "Catalog album"), score: 100 },
+      { ...group("Catalog artist", "Different title"), score: 100 },
+      { ...group("Catalog artist", "Catalog album"), score: 99 },
+      { ...group("Catalog artist", "Catalog album"), score: 99, id: randomUUID() },
+    ] }));
+    expect(await searchReleaseGroup("Catalog artist", "Catalog album")).toBeNull();
+  });
+
+  it("authenticates Discogs and chooses the earliest matching release", async () => {
+    vi.stubEnv("DISCOGS_TOKEN", "discogs-key");
+    mockHttp((url, headers) => {
+      expect(url.hostname).toBe("api.discogs.com");
+      expect(headers.get("authorization")).toBe("Discogs token=discogs-key");
+      return { results: [
+        { id: 1, title: "Other - Album", year: "1980" },
+        { id: 2, title: "Artist - Album", year: "2024" },
+        { id: 3, title: "Artist - Album", year: "1990", genre: ["Rock"], style: ["Indie Rock"], cover_image: "https://example.com/art" },
+      ] };
+    });
+    expect(await discogs.searchRelease("Artist", "Album")).toEqual({
+      discogsId: "3", releaseYear: 1990, coverUrl: "https://example.com/art",
+      tags: [{ name: "Indie Rock", weight: 1 }, { name: "Rock", weight: 1 }],
+    });
+  });
+
+  it.each([undefined, "apple-token"])("uses Apple Music or the public iTunes fallback (token %s)", async (token) => {
+    vi.stubEnv("APPLE_MUSIC_TOKEN", token);
+    const fetch = mockHttp((url, headers) => {
+      if (url.hostname === "api.music.apple.com") {
+        expect(headers.get("authorization")).toBe("Bearer apple-token");
+        return { results: { albums: { data: [{ id: "33", attributes: {
+          name: "Album", artistName: "Artist", releaseDate: "1991", genreNames: ["Jazz", "Music"],
+          artwork: { url: "https://example.com/{w}x{h}bb.jpg" },
+        } }] } } };
+      }
+      expect(headers.has("authorization")).toBe(false);
+      return { results: [{ collectionName: "Album", artistName: "Artist", collectionId: 33,
+        releaseDate: "1991-06-15T00:00:00Z", primaryGenreName: "Jazz", artworkUrl100: "https://example.com/100x100bb.jpg" }] };
+    });
+    expect(await apple.searchRelease("Artist", "Album")).toEqual({
+      appleMusicId: "33", releaseDate: token ? "1991" : "1991-06-15",
+      coverUrl: "https://example.com/1000x1000bb.jpg", tags: [{ name: "Jazz", weight: 1 }],
+    });
+    expect(new URL(fetch.mock.calls[0][0]).hostname).toBe(token ? "api.music.apple.com" : "itunes.apple.com");
+  });
+});
+
+const testDatabaseUrl = process.env.ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL;
+describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQL", () => {
+  const albumIds: string[] = [];
+  const artistIds: string[] = [];
+  const genreNames: string[] = [];
+
+  function connection() {
+    vi.stubEnv("DATABASE_URL", testDatabaseUrl);
+    return getDatabase();
+  }
+
+  async function seedAlbum(overrides: Partial<typeof albums.$inferInsert> = {}, artistName?: string) {
+    const { db } = connection();
+    const suffix = randomUUID();
+    const [album] = await db.insert(albums).values({ slug: suffix, title: "Catalog Album " + suffix, ...overrides }).returning();
+    albumIds.push(album.id);
+    const [artist] = await db.insert(artists).values({ slug: suffix, name: artistName ?? "Catalog Artist " + suffix }).returning();
+    artistIds.push(artist.id);
+    await db.insert(albumArtists).values({ albumId: album.id, artistId: artist.id, position: 1 });
+    return { db, album, artist };
+  }
+
+  afterAll(async () => {
+    const { db, pool } = connection();
+    try {
+      if (albumIds.length) await db.delete(albums).where(inArray(albums.id, albumIds));
+      if (artistIds.length) await db.delete(artists).where(inArray(artists.id, artistIds));
+      if (genreNames.length) await db.delete(genres).where(inArray(genres.name, genreNames));
+    } finally {
+      await pool.end();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("preserves field locks, review values, and highlights while saving unlocked metadata", async () => {
+    const lockedFields = {
+      releaseDate: true, releaseYear: true, releaseType: true, coverPath: true, genres: true, lastfmPlaycount: true,
+    };
+    const original = {
+      releaseDate: "2020", releaseType: "ep" as const, releaseYear: 2020, coverUrl: "https://example.com/manual.jpg",
+      rating: 9.3, favorite: true, notes: "Notes", reviewBody: "Review", hidden: true, unreleased: true, lockedFields,
+    };
+    const { db, album, artist } = await seedAlbum(original);
+    await db.insert(tracks).values({ title: "Highlight", trackNumber: 1, highlight: true, albumId: album.id });
+    vi.stubEnv("LASTFM_API_KEY", "lastfm-test");
+    const fetch = mockHttp((url) => url.hostname === "musicbrainz.org" ? {
+      "release-groups": [group(artist.name, album.title)],
+    } : { album: {
+      artist: artist.name, name: album.title, playcount: "99", url: "https://www.last.fm/music/album",
+      image: [{ "#text": "https://example.com/provider.jpg" }],
+    } });
+    const result = await enrichAlbum(db, album.id);
+    expect(result.providersUsed).toEqual(["lastfm", "musicbrainz"]);
+    expect(result.appliedFields).toEqual(["lastfmUrl", "mbid"]);
+    expect(result.skippedLockedFields).toEqual(expect.arrayContaining([
+      "releaseDate", "releaseYear", "releaseType", "coverUrl", "genres", "lastfmPlaycount",
+    ]));
+    const [saved] = await db.select().from(albums).where(eq(albums.id, album.id));
+    expect(saved).toMatchObject({ ...original, rating: expect.closeTo(9.3), mbid, coverPath: null, lastfmPlaycount: null });
+    expect(await db.select().from(tracks).where(eq(tracks.albumId, album.id))).toMatchObject([{ title: "Highlight", highlight: true }]);
+    expect(await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id))).toEqual([]);
+    expect(fetchRemoteImage).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("fills missing fields from fallbacks, stores artwork, and refreshes providers explicitly", { timeout: 10_000 }, async () => {
+    const { db, album, artist } = await seedAlbum();
+    const media = await mkdtemp(join(tmpdir(), "albumlog-enrichment-test-"));
+    const tag = "Test Rock " + randomUUID();
+    genreNames.push(tag);
+    vi.stubEnv("MEDIA_DIR", media);
+    vi.stubEnv("LASTFM_API_KEY", undefined);
+    vi.stubEnv("DISCOGS_TOKEN", "discogs-test");
+    vi.stubEnv("APPLE_MUSIC_TOKEN", undefined);
+    vi.mocked(fetchRemoteImage).mockResolvedValue(jpeg);
+    const fetch = mockHttp((url) => {
+      if (url.hostname === "api.discogs.com") {
+        return { results: [{ id: 101, title: `${artist.name} - ${album.title}`, year: "1992", style: [tag] }] };
+      }
+      if (url.hostname === "itunes.apple.com") {
+        return { results: [{ collectionId: 202, artistName: artist.name, collectionName: album.title,
+          releaseDate: "1992-02-03T00:00:00Z", artworkUrl100: "https://example.com/100x100bb.jpg" }] };
+      }
+      return { "release-groups": [] };
+    });
+
+    try {
+      const result = await enrichAlbum(db, album.id);
+      expect(result.providersUsed).toEqual(["apple_music", "discogs"]);
+      expect(result.appliedFields).toEqual(expect.arrayContaining([
+        "releaseDate", "releaseYear", "coverUrl", "coverPath", "genres", "discogsId", "appleMusicId",
+      ]));
+      const [saved] = await db.select().from(albums).where(eq(albums.id, album.id));
+      expect(saved).toMatchObject({
+        discogsId: "101", appleMusicId: "202", releaseDate: "1992-02-03", releaseYear: 1992,
+        coverUrl: "https://example.com/1000x1000bb.jpg",
+      });
+      expect(await readImage(saved.coverPath!)).toMatchObject({ bytes: jpeg });
+      expect(await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id)))
+        .toMatchObject([{ weight: 1, source: "discogs" }]);
+      fetch.mockClear();
+      expect((await enrichAlbum(db, album.id)).providersUsed).toEqual([]);
+      expect(fetch.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(["musicbrainz.org"]);
+      expect((await enrichAlbum(db, album.id, { includeFallbacks: true })).providersUsed).toEqual(["apple_music", "discogs"]);
+    } finally {
+      await rm(media, { recursive: true, force: true });
+    }
+  });
+
+  it("hydrates Spotify tracks and IDs, preserves highlights and locks, and refreshes metadata vectors", async () => {
+    const spotifyId = "6jaL3NSaRM2b2shvafGB1w";
+    const { db, album, artist } = await seedAlbum({ spotifyId, discogsId: "manual-discogs", appleMusicId: "manual-apple",
+      lockedFields: { discogsId: true, releaseDate: true }, releaseDate: "1984" });
+    const [highlight] = await db.insert(tracks).values({
+      title: "Album track", trackNumber: 1, highlight: true, albumId: album.id,
+    }).returning();
+    vi.stubEnv("SPOTIFY_ACCESS_TOKEN", "catalog-token");
+    vi.stubEnv("DISCOGS_TOKEN", "discogs-test");
+    vi.mocked(fetchRemoteImage).mockRejectedValue(new Error("Offline"));
+    let trackTitle = "Album track";
+    mockHttp((url, headers) => {
+      if (url.hostname === "api.spotify.com") {
+        expect(headers.get("authorization")).toBe("Bearer catalog-token");
+        return {
+          id: spotifyId, name: album.title, album_type: "album", release_date: "2021-03-26", total_tracks: 1,
+          external_urls: { spotify: `https://open.spotify.com/album/${spotifyId}` },
+          images: [{ url: "https://i.scdn.co/image/album" }],
+          tracks: { offset: 0, next: null, items: [{ id: "relinked-id", linked_from: { id: "canonical-id" },
+            name: trackTitle, duration_ms: 90_000, disc_number: 1, track_number: 1, explicit: true }] },
+        };
+      }
+      if (url.hostname === "api.discogs.com") {
+        return { results: [{ id: 101, title: `${artist.name} - ${album.title}` }] };
+      }
+      if (url.hostname === "itunes.apple.com") {
+        return { results: [{ collectionId: 101, artistName: artist.name, collectionName: album.title }] };
+      }
+      return { "release-groups": [] };
+    });
+
+    const result = await enrichAlbum(db, album.id, { includeFallbacks: true });
+    expect(result.providersUsed).toContain("spotify");
+    expect(result.skippedLockedFields).toEqual(expect.arrayContaining(["discogsId", "releaseDate"]));
+    const [saved] = await db.select().from(albums).where(eq(albums.id, album.id));
+    expect(saved).toMatchObject({
+      releaseDate: "1984", discogsId: "manual-discogs", appleMusicId: "101",
+      coverUrl: "https://i.scdn.co/image/album", coverPath: null, lengthMs: 90_000, totalTracks: 1, explicit: true,
+      spotifyUrl: `https://open.spotify.com/album/${spotifyId}`, metadataVec: expect.any(Array),
+    });
+    const storedTrack = () => db.select().from(tracks).where(eq(tracks.albumId, album.id));
+    expect(await storedTrack()).toMatchObject([{ id: highlight.id, highlight: true, spotifyId: "canonical-id", title: trackTitle }]);
+
+    await db.update(albums).set({ lockedFields: { tracks: true } }).where(eq(albums.id, album.id));
+    trackTitle = "Provider renamed the track";
+    const origin = "https://albumlog.test";
+    vi.stubEnv("NEXT_PUBLIC_SITE_URL", origin);
+    const response = await enrichRoute(new Request(`${origin}/api/admin/albums/${album.id}/enrich`, {
+      method: "POST", headers: { origin, "content-type": "application/json" },
+      body: JSON.stringify({ includeFallbacks: false }),
+    }), { params: Promise.resolve({ id: album.id }) });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      skippedLockedFields: expect.arrayContaining(["tracks"]),
+      album: { tracks: [{ id: highlight.id, highlight: true, title: "Album track" }] },
+    });
+    expect(await storedTrack()).toMatchObject([{ id: highlight.id, highlight: true, title: "Album track" }]);
+  }, 10_000);
+
+  it.each(["discogsId", "appleMusicId"] as const)("refreshes populated provider IDs while %s is locked", async (locked) => {
+    const { db, album, artist } = await seedAlbum({
+      discogsId: "11", appleMusicId: "22", lockedFields: { [locked]: true, coverPath: true },
+    });
+    vi.stubEnv("DISCOGS_TOKEN", "discogs-test");
+    mockHttp((url) => {
+      if (url.hostname === "api.discogs.com") {
+        return { results: [{ id: 101, title: `${artist.name} - ${album.title}` }] };
+      }
+      if (url.hostname === "itunes.apple.com") {
+        return { results: [{ collectionId: 202, artistName: artist.name, collectionName: album.title }] };
+      }
+      return { "release-groups": [] };
+    });
+
+    const result = await enrichAlbum(db, album.id, { includeFallbacks: true });
+    expect(result.skippedLockedFields).toContain(locked);
+    expect(result.appliedFields).toContain(locked === "discogsId" ? "appleMusicId" : "discogsId");
+    const [stored] = await db.select().from(albums).where(eq(albums.id, album.id));
+    expect(stored).toMatchObject({
+      discogsId: locked === "discogsId" ? "11" : "101",
+      appleMusicId: locked === "appleMusicId" ? "22" : "202",
+    });
+  });
+
+  it("discards MusicBrainz data when an admin changes the MBID during provider lookup", async () => {
+    const { db, album, artist } = await seedAlbum({ mbid });
+    const editedMbid = randomUUID();
+    mockHttp(async (url) => {
+      if (url.hostname === "musicbrainz.org") {
+        expect(url.pathname).toContain(mbid);
+        await db.update(albums).set({ mbid: editedMbid }).where(eq(albums.id, album.id));
+        return group(artist.name, album.title);
+      }
+      return {};
+    });
+    const result = await enrichAlbum(db, album.id);
+    expect(result.appliedFields).toEqual([]);
+    expect(result.warnings.join(" ")).toContain("provider IDs changed");
+    const [current] = await db.select().from(albums).where(eq(albums.id, album.id));
+    expect(current).toMatchObject({ mbid: editedMbid, releaseDate: null });
+    expect(await db.$count(albumGenres, eq(albumGenres.albumId, album.id))).toBe(0);
+  });
+
+  it("caches successful empty discovery for seven days but retries provider failures", async () => {
+    const { db, album } = await seedAlbum();
+    vi.stubEnv("LASTFM_API_KEY", "lastfm-test");
+    let fail = false;
+    const fetch = mockHttp((url) => {
+      expect(url.searchParams.get("method")).not.toBe("album.getSimilar");
+      return fail ? new Response(null, { status: 503 }) : {};
+    });
+    expect(await fetchExternalDiscovery(db, album.id)).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fetch.mockClear();
+    expect(await fetchExternalDiscovery(db, album.id)).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+
+    await db.update(albums).set({ emptyDiscoveryFetchedAt: new Date(Date.now() - 8 * 86400_000) }).where(eq(albums.id, album.id));
+    fail = true;
+    expect(await fetchExternalDiscovery(db, album.id)).toEqual([]);
+    expect(await fetchExternalDiscovery(db, album.id)).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(4);
+  }, 10_000);
+
+  it("caches external results for seven days, excludes local albums, and refreshes stale rows", { timeout: 10_000 }, async () => {
+    const { db, album } = await seedAlbum();
+    const related = "Related artist " + randomUUID();
+    const externalMbid = randomUUID();
+    await seedAlbum({ title: "Already Local" }, related);
+    vi.stubEnv("LASTFM_API_KEY", "lastfm-test");
+    let lastfmTitle = "Discovery Pick";
+    const fetch = mockHttp((url) => {
+      if (url.hostname === "musicbrainz.org") {
+        return { "release-groups": [{ ...group(related, "Another Discovery Pick"), id: externalMbid }] };
+      }
+      switch (url.searchParams.get("method")) {
+        case "artist.getSimilar": return { similarartists: { artist: [{ name: related, match: "0.8" }] } };
+        case "artist.getTopAlbums": return { topalbums: { album: [{ name: "Already Local" }, { name: lastfmTitle }] } };
+        default: throw new Error("Unexpected HTTP call");
+      }
+    });
+    const first = await fetchExternalDiscovery(db, album.id);
+    expect(first).toMatchObject([
+      { title: lastfmTitle, provider: "lastfm", similarityScore: expect.closeTo(0.8) },
+      { title: "Another Discovery Pick", provider: "musicbrainz", metadata: { mbid: externalMbid } },
+    ]);
+    fetch.mockClear();
+    const cached = await fetchExternalDiscovery(db, album.id);
+    expect(cached.map(({ id }) => id).sort()).toEqual(first.map(({ id }) => id).sort());
+    expect(fetch).not.toHaveBeenCalled();
+
+    await db.update(externalDiscoveryCache).set({ fetchedAt: new Date(Date.now() - 8 * 86400_000) })
+      .where(eq(externalDiscoveryCache.sourceAlbumId, album.id));
+    lastfmTitle = "Fresh Discovery Pick";
+    expect(await fetchExternalDiscovery(db, album.id)).toMatchObject([{ title: lastfmTitle }, { provider: "musicbrainz" }]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+
+    await db.update(albums).set({ hidden: true }).where(eq(albums.id, album.id));
+    const response = await discoveryRoute(new Request("http://localhost"), { params: Promise.resolve({ albumId: album.id }) });
+    expect(response.status).toBe(404);
+  });
+});
+
+it("rejects invalid public discovery UUIDs before connecting to the database", async () => {
+  const response = await discoveryRoute(new Request("http://localhost"), { params: Promise.resolve({ albumId: "invalid" }) });
+  expect(response.status).toBe(400);
+});

@@ -1,0 +1,370 @@
+import { and, eq, inArray, sql } from "drizzle-orm";
+
+import type { getDatabase } from "@/db";
+import { albumArtists, albums, appSettings, artists, inProgressTracks, jobs, listenEvents, playbackState, tracks } from "@/db/schema";
+import type { PendingReviewNotice } from "@/lib/discord";
+import { albumCredits } from "@/lib/enrichment/catalog";
+import { isProviderFieldLocked } from "@/lib/field-locks";
+import { updateAlbumMetadataVector } from "@/lib/metadata-vec";
+import { claimSlug } from "@/lib/slug";
+import type { SpotifyAlbumSummary, SpotifyClient, SpotifyPlayback } from "@/lib/spotify";
+
+type Database = ReturnType<typeof getDatabase>["db"];
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+type Notifier = (notice: PendingReviewNotice) => Promise<void>;
+
+const livePlaybackKey = "live_playback";
+const trackingAlbumFields = {
+  id: albums.id,
+  title: albums.title,
+  status: albums.status,
+  totalTracks: albums.totalTracks,
+  lockedFields: albums.lockedFields,
+  lastListenedAt: albums.lastListenedAt,
+};
+
+type TrackingAlbum = {
+  [Field in keyof typeof trackingAlbumFields]: typeof albums.$inferSelect[Field];
+};
+
+type PlaybackCursor = {
+  albumId: string | null;
+  spotifyAlbumId: string;
+  trackSpotifyId: string;
+  discNumber: number;
+  trackNumber: number;
+  positionMs: number;
+  durationMs: number;
+  totalTracks: number;
+  isPlaying: boolean;
+  counted: boolean;
+  polledAt: number;
+};
+
+async function findAlbum(tx: Transaction, spotifyId: string) {
+  const [album] = await tx.select(trackingAlbumFields).from(albums)
+    .where(eq(albums.spotifyId, spotifyId)).for("update");
+  return album;
+}
+
+async function importAlbum(tx: Transaction, source: SpotifyAlbumSummary) {
+  const { id: spotifyId, name: title } = source;
+  const { album, inserted } = await claimSlug(title, "album", async (slug) => {
+    const [album] = await tx.insert(albums).values({
+      title,
+      slug,
+      spotifyId,
+      status: "listen_to",
+      releaseType: source.album_type,
+      releaseDate: source.release_date,
+      releaseYear: source.release_date ? Number(source.release_date.slice(0, 4)) || null : null,
+      totalTracks: source.total_tracks,
+      coverUrl: source.images[0]?.url,
+      spotifyUrl: source.external_urls?.spotify,
+    }).onConflictDoNothing().returning(trackingAlbumFields);
+    if (album) return { album, inserted: true };
+    const existing = await findAlbum(tx, spotifyId);
+    if (existing) return { album: existing, inserted: false };
+  });
+
+  if (inserted) {
+    for (const [position, sourceArtist] of source.artists.entries()) {
+      if (!sourceArtist.id) continue;
+      const { id: artistId } = await claimSlug(sourceArtist.name, "artist", async (slug) => {
+        const [existing] = await tx.select({ id: artists.id }).from(artists).where(eq(artists.spotifyId, sourceArtist.id));
+        if (existing) return existing;
+        const [artist] = await tx.insert(artists).values({
+          slug, name: sourceArtist.name, spotifyId: sourceArtist.id,
+        }).onConflictDoNothing().returning({ id: artists.id });
+        return artist;
+      });
+      await tx.insert(albumArtists).values({ albumId: album.id, artistId, position }).onConflictDoNothing();
+    }
+  }
+  return { album, inserted };
+}
+
+async function queueListeningJobs(tx: Transaction, albumId: string, startListening: boolean) {
+  // The caller holds the album row lock shared with the Admin refresh action.
+  const types = startListening ? (["embed_audio", "enrich_album"] as const) : (["enrich_album"] as const);
+  const active = await tx.select({ type: jobs.type }).from(jobs).where(and(
+    inArray(jobs.type, types),
+    inArray(jobs.status, ["pending", "running"]),
+    sql`${jobs.payload}->>'albumId' = ${albumId}`,
+  ));
+  const missing = types.filter((type) => !active.some((job) => job.type === type));
+  if (missing.length) await tx.insert(jobs).values(missing.map((type) => ({ type, payload: { albumId } })));
+}
+
+export function isTrackComplete(playedMs: number, durationMs: number) {
+  return durationMs > 0 && playedMs >= Math.min(durationMs * 0.8, Math.max(durationMs - 30_000, durationMs * 0.5));
+}
+
+type TrackPosition = Pick<PlaybackCursor, "discNumber" | "trackNumber">;
+
+function compareTracks(left: TrackPosition, right: TrackPosition) {
+  return left.discNumber - right.discNumber || left.trackNumber - right.trackNumber;
+}
+
+async function naturalTransition(tx: Transaction, previous: PlaybackCursor, current: PlaybackCursor) {
+  const elapsed = current.polledAt - previous.polledAt;
+  const sameAlbum = previous.spotifyAlbumId === current.spotifyAlbumId;
+  const order = compareTracks(previous, current);
+  const wrapped = sameAlbum && order >= 0;
+  const sameTrackAlbumWrap = wrapped && order === 0 && previous.totalTracks > 1;
+  const expected = previous.durationMs - previous.positionMs + current.positionMs;
+  const tolerance = 3_000;
+  if (!previous.isPlaying || !current.isPlaying || elapsed > 120_000 || expected > elapsed + tolerance) return null;
+  if (sameTrackAlbumWrap && (previous.trackSpotifyId !== current.trackSpotifyId || elapsed < previous.durationMs)) return null;
+
+  const skippedBefore: PlaybackCursor[] = [];
+  const skippedAfter: PlaybackCursor[] = [];
+  if (sameAlbum && (order !== 0 || sameTrackAlbumWrap) && previous.albumId) {
+    const catalog = await tx.select({
+      discNumber: tracks.discNumber, trackNumber: tracks.trackNumber,
+      trackSpotifyId: tracks.spotifyId, durationMs: tracks.durationMs,
+    }).from(tracks).where(eq(tracks.albumId, previous.albumId)).orderBy(tracks.discNumber, tracks.trackNumber);
+    const from = catalog.findIndex((track) => compareTracks(track, previous) === 0);
+    const to = catalog.findIndex((track) => compareTracks(track, current) === 0);
+    const range = (start: number, end: number) => catalog.slice(start, end).flatMap((track) =>
+      track.trackSpotifyId && track.durationMs ? [{
+        ...previous, ...track, trackSpotifyId: track.trackSpotifyId, durationMs: track.durationMs, positionMs: track.durationMs,
+      }] : []);
+    if (catalog.length === previous.totalTracks && from >= 0 && to >= 0) {
+      skippedBefore.push(...range(from + 1, wrapped ? catalog.length : to));
+      if (wrapped) skippedAfter.push(...range(0, to));
+      const skippedCount = wrapped ? catalog.length - from - 1 + to : to - from - 1;
+      if (skippedBefore.length + skippedAfter.length !== skippedCount) return null;
+    } else if (sameTrackAlbumWrap) return null;
+  }
+
+  const skippedDuration = [...skippedBefore, ...skippedAfter].reduce((sum, track) => sum + track.durationMs, 0);
+  const albumDurationMs = previous.durationMs + skippedDuration;
+  const timingError = elapsed - expected - skippedDuration;
+  // A short release can loop again before the next poll. Credit one inferred traversal per poll.
+  const extraTime = sameTrackAlbumWrap && timingError > tolerance
+    ? Math.round(timingError / albumDurationMs) * albumDurationMs : 0;
+  if (Math.abs(timingError - extraTime) > tolerance) return null;
+  return { wrapped, skippedBefore, skippedAfter };
+}
+
+async function recordTrack(tx: Transaction, cursor: PlaybackCursor, album: TrackingAlbum, now: Date) {
+  const { trackSpotifyId, positionMs, durationMs } = cursor;
+  const completed = isTrackComplete(positionMs, durationMs);
+  const [track] = await tx.insert(inProgressTracks).values({
+    albumId: album.id, trackSpotifyId, durationMs, playedMs: positionMs, completed, updatedAt: now,
+  }).onConflictDoUpdate({
+    target: [inProgressTracks.albumId, inProgressTracks.trackSpotifyId],
+    set: {
+      playedMs: sql`greatest(${inProgressTracks.playedMs}, ${positionMs})`,
+      completed: completed ? true : inProgressTracks.completed,
+      durationMs,
+      updatedAt: now,
+    },
+  }).returning({ completed: inProgressTracks.completed });
+
+  if (!track.completed) return null;
+
+  const tracksPlayed = await tx.$count(inProgressTracks, and(
+    eq(inProgressTracks.albumId, album.id), eq(inProgressTracks.completed, true),
+  ));
+  const totalTracks = Math.max(album.totalTracks ?? 0, cursor.totalTracks, tracksPlayed);
+  if (tracksPlayed * 10 < totalTracks * 9) return null;
+
+  const needsReview = album.status === "listen_to" || album.status === "in_progress";
+  const [updated] = await tx.update(albums).set({
+    status: needsReview ? "pending_review" : album.status,
+    listenCount: sql`${albums.listenCount} + 1`,
+    firstListenedAt: sql`coalesce(${albums.firstListenedAt}, ${now.toISOString()}::timestamptz)`,
+    lastListenedAt: now,
+    updatedAt: now,
+  }).where(eq(albums.id, album.id)).returning({ coverUrl: albums.coverUrl });
+
+  await tx.insert(listenEvents).values({
+    albumId: album.id, listenedAt: now, source: "spotify", tracksPlayed, totalTracks,
+    completionRatio: tracksPlayed / totalTracks,
+  });
+  await tx.delete(inProgressTracks).where(eq(inProgressTracks.albumId, album.id));
+
+  album.lastListenedAt = now;
+  if (!needsReview) return { notice: null };
+
+  album.status = "pending_review";
+  const credits = await albumCredits(tx, album.id);
+  return { notice: {
+    albumId: album.id, title: album.title, coverUrl: updated.coverUrl,
+    artistName: credits.map(({ name }) => name).join(", "),
+  } };
+}
+
+function liveDetails(playback: SpotifyPlayback | null) {
+  const item = playback?.item;
+  const isTrack = item?.type === "track";
+  return {
+    isPlaying: Boolean(playback?.is_playing && item),
+    trackSpotifyId: item?.id ?? null,
+    trackTitle: item?.name ?? null,
+    albumTitle: isTrack ? item.album?.name ?? null : item?.show?.name ?? null,
+    artistName: isTrack ? item.artists.map((artist) => artist.name).join(", ") : item?.show?.publisher ?? null,
+    coverUrl: isTrack ? item.album?.images[0]?.url ?? null : item?.images[0]?.url ?? null,
+    spotifyUrl: item?.external_urls?.spotify ?? null,
+    spotifyUri: item?.uri ?? null,
+    previewUrl: isTrack ? item.preview_url ?? null : null,
+    durationMs: item?.duration_ms ?? null,
+    positionMs: playback?.progress_ms ?? null,
+  };
+}
+
+export async function pollSpotifyPlayback(
+  db: Database,
+  spotify: Pick<SpotifyClient, "getCurrentlyPlaying">,
+  notifier: Notifier,
+) {
+  const playback = await spotify.getCurrentlyPlaying();
+  const polledAt = Date.now();
+  const now = new Date(polledAt);
+  const live = liveDetails(playback);
+  const item = playback?.item;
+  const track = item?.type === "track" && !item.is_local && item.id && item.album?.id ? item : null;
+
+  const { notices, completedListens } = await db.transaction(async (tx) => {
+    // Serialize playback writes even if multiple server workers poll at once.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('albumlog:spotify-playback'))`);
+    const [stored] = await tx.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, livePlaybackKey));
+    const snapshot = stored?.value as { lastPolledAt: string; cursor: PlaybackCursor | null } | undefined;
+    const notices: PendingReviewNotice[] = [];
+    let completedListens = 0;
+    if (snapshot && Date.parse(snapshot.lastPolledAt) >= polledAt) return { notices, completedListens };
+
+    async function record(sample: PlaybackCursor, album: TrackingAlbum) {
+      const result = await recordTrack(tx, sample, album, now);
+      if (!result) return false;
+      completedListens++;
+      if (result.notice) notices.push(result.notice);
+      return true;
+    }
+
+    const previous = snapshot?.cursor;
+    let cursor: PlaybackCursor | null = previous ? { ...previous, isPlaying: false } : null;
+    let albumId: string | null = null;
+
+    if (track) {
+      const trackSpotifyId = track.linked_from?.id ?? track.id!;
+      const sameAlbum = previous?.spotifyAlbumId === track.album.id;
+      const sameTrack = sameAlbum && previous.trackSpotifyId === trackSpotifyId;
+      const positionMs = Math.min(track.duration_ms, Math.max(0, live.positionMs ?? (sameTrack ? previous.positionMs : 0)));
+      cursor = {
+        albumId: null,
+        spotifyAlbumId: track.album.id,
+        trackSpotifyId,
+        discNumber: track.disc_number,
+        trackNumber: track.track_number,
+        positionMs,
+        durationMs: track.duration_ms,
+        totalTracks: track.album.total_tracks,
+        isPlaying: live.isPlaying,
+        counted: false,
+        polledAt,
+      };
+
+      const order = previous ? compareTracks(previous, cursor) : 0;
+      const elapsed = polledAt - (previous?.polledAt ?? polledAt);
+      const transition = previous?.albumId && (!sameTrack || elapsed >= previous.durationMs ||
+        positionMs < previous.positionMs || elapsed > positionMs + 3_000)
+        ? await naturalTransition(tx, previous, cursor)
+        : null;
+      const restarted = live.isPlaying && sameAlbum && (transition?.wrapped ||
+        (positionMs <= 30_000 && (order > 0 || (sameTrack && previous.positionMs - positionMs > 1_000))));
+
+      let previousCounted = previous?.counted ?? false;
+      if (transition && previous?.albumId && !previousCounted) {
+        const priorAlbum = await findAlbum(tx, previous.spotifyAlbumId);
+        if (priorAlbum?.id === previous.albumId) {
+          previousCounted = (priorAlbum.lastListenedAt?.getTime() ?? 0) >= previous.polledAt;
+          for (const sample of [{ ...previous, positionMs: previous.durationMs }, ...transition.skippedBefore]) {
+            if (previousCounted) break;
+            previousCounted = await record(sample, priorAlbum);
+          }
+        }
+      }
+
+      let album = await findAlbum(tx, track.album.id);
+      const continuingAlbumId = sameAlbum && !restarted && (sameTrack || previous.isPlaying)
+        ? previous.albumId : null;
+      // A deleted album stays out of the catalog while this playback continues.
+      if (live.isPlaying && !album && !continuingAlbumId) album = (await importAlbum(tx, track.album)).album;
+
+      if (album && live.isPlaying) {
+        if (album.status === "listen_to") {
+          await tx.update(albums).set({ status: "in_progress", updatedAt: now }).where(eq(albums.id, album.id));
+          await queueListeningJobs(tx, album.id, true);
+          album.status = "in_progress";
+        } else if ((!sameAlbum || !previous.albumId) && !isProviderFieldLocked(album.lockedFields, "tracks") &&
+            !(await tx.$count(tracks, eq(tracks.albumId, album.id)))) {
+          await queueListeningJobs(tx, album.id, false);
+        }
+      }
+
+      albumId = album?.id ?? null;
+      cursor.albumId = albumId ?? continuingAlbumId;
+      // After recording at 90%, the remaining tracks in this pass belong to that listen.
+      cursor.counted = Boolean(sameAlbum && !restarted && (previousCounted ||
+        (album?.lastListenedAt && album.lastListenedAt.getTime() >= previous.polledAt)));
+      if (album && live.isPlaying && !cursor.counted) {
+        for (const missed of transition?.skippedAfter ?? []) {
+          cursor.counted = await record(missed, album);
+          if (cursor.counted) break;
+        }
+        if (!cursor.counted) cursor.counted = await record(cursor, album);
+      }
+    } else if (item) {
+      cursor = null;
+    }
+
+    const state = {
+      albumId,
+      trackSpotifyId: live.trackSpotifyId,
+      positionMs: live.positionMs,
+      durationMs: live.durationMs,
+      isPlaying: live.isPlaying,
+      lastPolledAt: now,
+      updatedAt: now,
+    };
+    await tx.insert(playbackState).values(state).onConflictDoUpdate({ target: playbackState.singleton, set: state });
+    const value = { ...live, albumId, lastPolledAt: now.toISOString(), cursor };
+    await tx.insert(appSettings).values({ key: livePlaybackKey, value }).onConflictDoUpdate({
+      target: appSettings.key, set: { value, updatedAt: now },
+    });
+    return { notices, completedListens };
+  });
+
+  for (const notice of notices) {
+    try {
+      await notifier(notice);
+    } catch {
+      console.error("Spotify listen notification failed");
+    }
+  }
+  return { isPlaying: live.isPlaying, completedListens };
+}
+
+export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient, "getSavedAlbums">) {
+  let imported = 0;
+  let offset = 0;
+  for (;;) {
+    const page = await spotify.getSavedAlbums(50, offset);
+    for (const { album } of page.items) {
+      if (!album?.id) continue;
+      imported += await db.transaction(async (tx) => {
+        const existing = await findAlbum(tx, album.id);
+        if (existing) return 0;
+        const result = await importAlbum(tx, album);
+        if (!result.inserted) return 0;
+        await updateAlbumMetadataVector(tx, result.album.id);
+        return 1;
+      });
+    }
+    if (!page.next || !page.items.length) return { imported };
+    offset = page.offset + page.items.length;
+  }
+}

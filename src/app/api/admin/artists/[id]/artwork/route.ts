@@ -4,6 +4,7 @@ import { getDatabase } from "@/db";
 import { artists } from "@/db/schema";
 import { isRecordId } from "@/lib/admin-dashboard";
 import { adminJson, readBoundedJson, requireAdminApi, requireJsonContentType, requireSameOrigin } from "@/lib/auth";
+import { downloadImage } from "@/lib/enrichment/media-download";
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const blocked = (await requireAdminApi()) ?? requireSameOrigin(request) ?? requireJsonContentType(request);
@@ -26,17 +27,28 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   const expectedUrl = "pendingImageUrl" in body && typeof body.pendingImageUrl === "string"
     ? body.pendingImageUrl : undefined;
   const { db } = getDatabase();
-  const [artist] = await db.update(artists).set({
-    ...(approve ? { imageUrl: sql`${artists.pendingImageUrl}`, imagePath: null } : {}),
-    pendingImageUrl: null,
-    pendingImageDetectedAt: null,
-    updatedAt: new Date(),
-  }).where(and(
+  const canResolve = and(
     eq(artists.id, id),
     isNotNull(artists.pendingImageUrl),
     expectedUrl === undefined ? undefined : eq(artists.pendingImageUrl, expectedUrl),
     approve && !forced ? sql`${artists.lockedFields}->'image' is distinct from 'true'::jsonb` : undefined,
-  )).returning({ id: artists.id, imageUrl: artists.imageUrl, pendingImageUrl: artists.pendingImageUrl });
+  );
+  const [pending] = approve ? await db.select({
+    url: artists.pendingImageUrl,
+    revision: sql<string>`${artists.updatedAt}::text`,
+  }).from(artists).where(canResolve) : [];
+  const imagePath = pending?.url ? await downloadImage(pending.url).catch(() => null) : null;
+  if (pending && !imagePath) return adminJson({ error: "Artwork could not be downloaded. Try again." }, 502);
+  const [artist] = !approve || pending ? await db.update(artists).set({
+    ...(pending && { imageUrl: pending.url, imagePath }),
+    pendingImageUrl: null,
+    pendingImageDetectedAt: null,
+    updatedAt: new Date(),
+  }).where(and(canResolve,
+    pending ? sql`${artists.updatedAt} = ${pending.revision}::timestamptz and ${artists.pendingImageUrl} = ${pending.url}` : undefined,
+  )).returning({
+    id: artists.id, imageUrl: artists.imageUrl, imagePath: artists.imagePath, pendingImageUrl: artists.pendingImageUrl,
+  }) : [];
 
   if (artist) return adminJson({ artist });
 

@@ -15,6 +15,7 @@ export const providerLabels = {
   explicit: "Explicit release", totalTracks: "Track count", lengthMs: "Length", coverUrl: "Cover art",
   coverPath: "Cover art", artists: "Artists", genres: "Genres", tracks: "Tracklist",
   spotifyUrl: "Spotify URL", lastfmUrl: "Last.fm URL", mbid: "MusicBrainz ID",
+  discogsId: "Discogs ID", appleMusicId: "Apple Music ID",
 } satisfies Record<typeof albumProviderFields[number], string>;
 
 export type AlbumProviderField = keyof typeof providerLabels;

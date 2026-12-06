@@ -4,6 +4,8 @@ import { getDatabase } from "@/db";
 import { albums, inProgressTracks, listenEvents, tracks } from "@/db/schema";
 import { albumProgress, isRecordId } from "@/lib/admin-dashboard";
 import { adminJson, requireAdminApi, requireSameOrigin } from "@/lib/auth";
+import { notifyAlbumPendingReview } from "@/lib/discord";
+import { albumCredits } from "@/lib/enrichment/catalog";
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const blocked = (await requireAdminApi()) ?? requireSameOrigin(request);
@@ -31,6 +33,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         firstListenedAt: albums.firstListenedAt,
         lastListenedAt: albums.lastListenedAt,
         totalTracks: albums.totalTracks,
+        coverUrl: albums.coverUrl,
       });
 
     if (!album) {
@@ -61,10 +64,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     });
     await tx.delete(inProgressTracks).where(eq(inProgressTracks.albumId, id));
 
-    return { album };
+    const credits = await albumCredits(tx, album.id);
+    return { album, artistName: credits.map(({ name }) => name).join(", ") };
   });
 
-  if (result.album) return adminJson({ album: result.album });
+  if (result.album) {
+    const { coverUrl, ...album } = result.album;
+    await notifyAlbumPendingReview({ albumId: album.id, title: album.title, artistName: result.artistName, coverUrl });
+    return adminJson({ album });
+  }
   return result.status === 404
     ? adminJson({ error: "Album not found." }, 404)
     : adminJson({ error: "This album is already published." }, 409);

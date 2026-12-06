@@ -30,6 +30,8 @@ services:
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
       SPOTIFY_REDIRECT_URI: ${SPOTIFY_REDIRECT_URI:-}
+      SPOTIFY_REFRESH_TOKEN: ${SPOTIFY_REFRESH_TOKEN:-}
+      SPOTIFY_ACCESS_TOKEN: ${SPOTIFY_ACCESS_TOKEN:-}
       LASTFM_API_KEY: ${LASTFM_API_KEY:-}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       DISCOGS_TOKEN: ${DISCOGS_TOKEN:-}
@@ -48,7 +50,16 @@ services:
   embedder:
     build: ./embedder
     profiles: ["embedder"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-albumlog}:${POSTGRES_PASSWORD:-albumlog}@postgres:5432/${POSTGRES_DB:-albumlog}}
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      EMBEDDER_PORT: "8100"
+      MODEL_CACHE_DIR: /cache/models
+    volumes:
+      - embedder_cache:/cache/models
 
 volumes:
   pgdata:
   media:
+  embedder_cache:

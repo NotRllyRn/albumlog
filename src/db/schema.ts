@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   check,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -100,6 +101,7 @@ export const albums = pgTable(
     wpPostId: integer("wp_post_id").unique(),
     lockedFields: jsonb("locked_fields").$type<Record<string, boolean>>().notNull().default({}),
     providerMeta: jsonb("provider_meta").$type<Record<string, unknown>>().notNull().default({}),
+    emptyDiscoveryFetchedAt: timestampWithTimezone("empty_discovery_fetched_at"),
     metadataVec: vector("metadata_vec", { dimensions: 384 }),
     effnetVec: vector("effnet_vec", { dimensions: 1280 }),
     clapVec: vector("clap_vec", { dimensions: 512 }),
@@ -114,6 +116,28 @@ export const albums = pgTable(
     check("albums_rating_range", sql`${table.rating} between 0 and 10`),
   ],
 );
+
+export const albumSimilarityEdges = pgTable(
+  "album_similarity_edges",
+  {
+    sourceAlbumId: uuid("source_album_id").notNull(),
+    targetAlbumId: uuid("target_album_id").notNull(),
+    mode: text().notNull(),
+    includeHidden: boolean("include_hidden").notNull(),
+    rank: integer().notNull(),
+    score: doublePrecision().notNull(),
+    scores: jsonb().notNull(),
+  },
+  (table) => [
+    primaryKey({ name: "album_similarity_edges_pk", columns: [table.mode, table.includeHidden, table.sourceAlbumId, table.rank] }),
+    index("album_similarity_edges_read_idx").on(table.mode, table.includeHidden, table.rank),
+  ],
+);
+
+export const albumSimilarityCoverage = pgTable("album_similarity_coverage", {
+  albumId: uuid("album_id").primaryKey(),
+  models: integer().notNull(),
+});
 
 export const tracks = pgTable(
   "tracks",

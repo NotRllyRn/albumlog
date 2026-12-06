@@ -8,6 +8,13 @@
       "when": 1796557714616,
       "tag": "0000_init",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796563717320,
+      "tag": "0001_graph_edges",
+      "breakpoints": true
     }
   ]
 }

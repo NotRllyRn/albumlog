@@ -1,0 +1,39 @@
+import { afterEach, expect, it, vi } from "vitest";
+
+import { register } from "@/instrumentation";
+
+import { queueMissingMetadataVectors, runCatalogJobs } from "./catalog-jobs";
+import { runDailyArtistArtworkCheck } from "./enrichment/artist-artwork";
+import { getAlbumGraphJson, refreshAlbumSimilarityGraph } from "./similarity";
+import { pollSpotifyPlayback, syncSavedLibrary } from "./tracker";
+
+vi.mock("@/db", () => ({ getDatabase: () => ({ db: {} }) }));
+vi.mock("./catalog-jobs", () => ({ queueMissingMetadataVectors: vi.fn(), runCatalogJobs: vi.fn() }));
+vi.mock("./enrichment/artist-artwork", () => ({ runDailyArtistArtworkCheck: vi.fn() }));
+vi.mock("./similarity", () => ({
+  refreshAlbumSimilarityGraph: vi.fn(), getAlbumGraphJson: vi.fn(), similarityModes: ["hybrid"],
+}));
+vi.mock("./tracker", () => ({ pollSpotifyPlayback: vi.fn(), syncSavedLibrary: vi.fn() }));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
+
+it("runs artwork, catalog jobs and graph refresh even when playback polling is disabled", async () => {
+  vi.useFakeTimers();
+  vi.stubEnv("NEXT_RUNTIME", "nodejs");
+  vi.stubEnv("NEXT_PHASE", undefined);
+  vi.stubEnv("DATABASE_URL", "postgresql://unused");
+  vi.stubEnv("SPOTIFY_POLLING_ENABLED", "false");
+
+  await register();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(runCatalogJobs).toHaveBeenCalledTimes(1);
+  expect(runDailyArtistArtworkCheck).toHaveBeenCalledTimes(1);
+  expect(queueMissingMetadataVectors).toHaveBeenCalledExactlyOnceWith({});
+  expect(refreshAlbumSimilarityGraph).toHaveBeenCalledTimes(1);
+  expect(getAlbumGraphJson).toHaveBeenCalledExactlyOnceWith({}, { mode: "hybrid" });
+  expect(pollSpotifyPlayback).not.toHaveBeenCalled();
+  expect(syncSavedLibrary).not.toHaveBeenCalled();
+});
