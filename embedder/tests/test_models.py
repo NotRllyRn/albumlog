@@ -65,10 +65,6 @@ class FakeClap(FakeModel):
     name = "clap"
 
 
-class FakeMert(FakeModel):
-    name = "mert"
-
-
 def configure_fake_inference(settings):
     settings.configure_process()
     assert os.environ["OMP_NUM_THREADS"] == os.environ["MKL_NUM_THREADS"] == "2"
@@ -80,7 +76,6 @@ def install_fake_models():
     models._configure_inference = configure_fake_inference
     models.EffNetEmbedder = FakeEffNet
     models.ClapEmbedder = FakeClap
-    models.MertEmbedder = FakeMert
 
 
 def album_worker(*args):
@@ -123,11 +118,11 @@ def test_album_models_load_one_at_a_time_in_a_reaped_child(model_runtime):
     result = manager.embed_album_with_genres([pcm([1, 0]), pcm([1, 2])])
     assert result.genres[0][0] == "synth-pop"
     assert result.genres[0][1] == pytest.approx(0.3)
-    np.testing.assert_allclose(result.vectors, [[2 ** -0.5, 2 ** -0.5]] * 3)
+    np.testing.assert_allclose(result.vectors, [[2 ** -0.5, 2 ** -0.5]] * 2)
     history = events()
     assert [tuple(event[1:]) for event in history] == [
         (operation, name)
-        for name in ("effnet", "clap", "mert")
+        for name in ("effnet", "clap")
         for operation in ("load", "audio", "audio", "unload")
     ]
     pid, = {event[0] for event in history}

@@ -1,6 +1,6 @@
 # Audio embedder
 
-The optional sidecar reads `embed_audio` jobs from PostgreSQL. It samples up to five tracks from iTunes and Deezer previews, then computes Discogs-EffNet, CLAP and MERT album vectors one model at a time. Preview files are deleted after decoding. Model checkpoints are cached on disk.
+The optional sidecar reads `embed_audio` jobs from PostgreSQL. It samples up to five tracks from iTunes and Deezer previews, then computes Discogs-EffNet and CLAP album vectors one model at a time. Preview files are deleted after decoding. Model checkpoints are cached on disk.
 
 ## Run
 
@@ -33,7 +33,7 @@ Use `EMBEDDER_URL=http://embedder:8100` from the web container. On the internal 
 | `NICENESS` | `10` |
 | `MODEL_CACHE_DIR` | `/cache/models` |
 
-The image uses the Linux x86-64 Essentia wheel. First inference downloads the model weights. Discogs-EffNet and MERT have noncommercial weight licenses.
+The image uses the Linux x86-64 Essentia wheel. First inference downloads the model weights. Discogs-EffNet has noncommercial weight licenses.
 
 ## Backfill
 
@@ -43,7 +43,7 @@ Run this in PostgreSQL to queue albums with missing audio vectors. Then run the 
 INSERT INTO jobs (type, payload)
 SELECT 'embed_audio', jsonb_build_object('albumId', a.id)
 FROM albums a
-WHERE (a.effnet_vec IS NULL OR a.clap_vec IS NULL OR a.mert_vec IS NULL)
+WHERE (a.effnet_vec IS NULL OR a.clap_vec IS NULL)
   AND NOT EXISTS (
     SELECT 1 FROM jobs j
     WHERE j.type = 'embed_audio' AND j.status IN ('pending', 'running')

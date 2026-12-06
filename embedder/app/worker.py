@@ -72,7 +72,7 @@ WHERE id = %s AND attempts = %s AND status = 'running'
 """
 
 SAVE_VECTORS = """
-UPDATE albums SET effnet_vec = %s::vector, clap_vec = %s::vector, mert_vec = %s::vector,
+UPDATE albums SET effnet_vec = %s::vector, clap_vec = %s::vector,
                   updated_at = now()
 WHERE id = %s
 """

@@ -6,19 +6,19 @@ import { albumArtists, albumGenres, albums, albumSimilarityCoverage, albumSimila
 
 import { computeMetadataVector } from "./metadata-vec";
 
-const models = ["metadata", "effnet", "clap", "mert"] as const;
+const models = ["metadata", "effnet", "clap"] as const;
 export const similarityModes = ["hybrid", ...models] as const;
 export type SimilarityMode = typeof similarityModes[number];
 
 type Database = ReturnType<typeof getDatabase>["db"];
 type Scores = Record<SimilarityMode, number | null>;
-const graphGenerationKey = "album_similarity_generation";
+const graphGenerationKey = "album_similarity_generation_v2";
 type AlbumSummary = Pick<typeof albums.$inferSelect, "id" | "slug" | "title" | "status" | "coverPath" | "coverUrl">;
 type Match = { similarity: number; scores: Scores };
 type SimilarAlbum = Match & AlbumSummary;
 type GraphEdge = Match & { source: string; target: string };
 
-const hybridWeights = { metadata: 0.25, effnet: 0.30, clap: 0.25, mert: 0.20 };
+const hybridWeights = [["metadata", 0.20], ["effnet", 0.80]] as const;
 const source = alias(albums, "source_album");
 const candidate = alias(albums, "candidate");
 
@@ -53,10 +53,10 @@ const perModelScores = sql.join(models.map((model) => sql`
   ${cosineSimilarity(candidate[`${model}Vec`], source[`${model}Vec`])} as ${sql.identifier(model)}
 `), sql`, `);
 
-const weightedSum = sql.join(models.map((model) =>
-  sql`coalesce(model_scores.${sql.identifier(model)}, 0) * ${hybridWeights[model]}`), sql` + `);
-const weightSum = sql.join(models.map((model) => sql`
-  case when model_scores.${sql.identifier(model)} is not null then ${hybridWeights[model]}::double precision else 0 end
+const weightedSum = sql.join(hybridWeights.map(([model, weight]) =>
+  sql`coalesce(model_scores.${sql.identifier(model)}, 0) * ${weight}`), sql` + `);
+const weightSum = sql.join(hybridWeights.map(([model, weight]) => sql`
+  case when model_scores.${sql.identifier(model)} is not null then ${weight}::double precision else 0 end
 `), sql` + `);
 function scoresJson(row: string) {
   const columns = sql.join(similarityModes.map((mode) =>
@@ -113,7 +113,12 @@ export async function refreshAlbumSimilarityGraph(db: Database) {
     if (!lock.rows[0]?.acquired) return;
     const dirty = await tx.select({ key: appSettings.key, value: appSettings.value }).from(appSettings)
       .where(sql`starts_with(${appSettings.key}, 'album_similarity_dirty:')`);
-    if (!dirty.length) return;
+    if (!dirty.length) {
+      // Rebuild older graph generations even if no album has changed.
+      const [generation] = await tx.select({ key: appSettings.key }).from(appSettings)
+        .where(eq(appSettings.key, graphGenerationKey));
+      if (generation) return;
+    }
 
     // Materialize the vectors once to avoid repeated TOAST reads for the all-pairs refresh.
     const vectors = sql.join(models.map((model) => {
@@ -136,7 +141,7 @@ export async function refreshAlbumSimilarityGraph(db: Database) {
         from ${albums}
         where ${publicAlbums(albums, true)} and
           (${albums.metadataVec} is not null or ${albums.effnetVec} is not null or
-            ${albums.clapVec} is not null or ${albums.mertVec} is not null)
+            ${albums.clapVec} is not null)
       )
       select ${source.id}, nearest.id, nearest.mode, nearest.include_hidden, nearest.rank, nearest.score, nearest.scores
       from catalog as source_album
@@ -171,7 +176,7 @@ export async function refreshAlbumSimilarityGraph(db: Database) {
     await tx.insert(appSettings).values({ key: graphGenerationKey, value: sql`to_jsonb(gen_random_uuid())` })
       .onConflictDoUpdate({ target: appSettings.key, set: { value: sql`excluded.value`, updatedAt: new Date() } });
     // Keep changes that landed after this refresh started queued for the next run.
-    await tx.execute(sql`
+    if (dirty.length) await tx.execute(sql`
       delete from ${appSettings}
       using jsonb_to_recordset(${JSON.stringify(dirty)}::jsonb) as observed(key text, value jsonb)
       where ${appSettings.key} = observed.key and ${appSettings.value} = observed.value
@@ -196,6 +201,7 @@ export async function getAlbumGraphData(
       similarity: edge.score,
       scores: sql<Scores>`${edge.scores}`,
     }).from(edge).where(and(
+      sql`exists (select 1 from ${appSettings} where ${appSettings.key} = ${graphGenerationKey})`,
       eq(edge.mode, mode),
       eq(edge.includeHidden, includeHidden),
       sql`${edge.rank} <= ${Math.min(k, 20)}`,
@@ -204,7 +210,7 @@ export async function getAlbumGraphData(
     return [catalog, cachedEdges] as const;
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 
-  const modelCoverage = { metadata: 0, effnet: 0, clap: 0, mert: 0 };
+  const modelCoverage = { metadata: 0, effnet: 0, clap: 0 };
   const nodes = catalog.map(({ coverage, ...node }) => {
     models.forEach((model, index) => {
       if ((coverage ?? 0) & (1 << index)) modelCoverage[model]++;

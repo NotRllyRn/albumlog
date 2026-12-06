@@ -29,8 +29,6 @@ EFFNET_URL = f"https://essentia.upf.edu/models/feature-extractors/discogs-effnet
 EFFNET_SHA256 = "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c"
 CLAP_ID = "laion/larger_clap_music"
 CLAP_REVISION = "a0b4534a14f58e20944452dff00a22a06ce629d1"
-MERT_ID = "m-a-p/MERT-v1-95M"
-MERT_REVISION = "12af15fef9d0ac838c3f475bfbbf26d2060dd4f5"
 SPAWN = get_context("spawn")
 
 
@@ -207,30 +205,6 @@ class ClapEmbedder:
             return mean_pool([features[0].cpu().numpy()], self.dimensions)
 
 
-class MertEmbedder:
-    name = "MERT-v1-95M"
-    dimensions = 768
-
-    def __init__(self, settings: Settings):
-        import torch
-        from transformers import AutoModel, Wav2Vec2FeatureExtractor
-
-        checkpoint = {"cache_dir": settings.model_cache_dir, "revision": MERT_REVISION}
-        self.torch = torch
-        self.processor = Wav2Vec2FeatureExtractor.from_pretrained(MERT_ID, **checkpoint)
-        self.model = AutoModel.from_pretrained(
-            MERT_ID, trust_remote_code=True, **checkpoint,
-        ).eval()
-
-    def embed_audio(self, audio: np.ndarray) -> np.ndarray:
-        rate = self.processor.sampling_rate
-        samples = _resample(audio, rate)
-        inputs = self.processor(samples, sampling_rate=rate, return_tensors="pt")
-        with self.torch.inference_mode():
-            frames = self.model(**inputs).last_hidden_state
-            return frames.mean(dim=1)[0].cpu().numpy()
-
-
 def _configure_inference(settings: Settings) -> None:
     settings.configure_process()
 
@@ -250,7 +224,7 @@ def _run_album(connection: Connection, settings: Settings, pcm_clips: list[bytes
             clips = [np.frombuffer(pcm, dtype="<f4") for pcm in pcm_clips]
             vectors = []
             genres = []
-            for embedder in (EffNetEmbedder, ClapEmbedder, MertEmbedder):
+            for embedder in (EffNetEmbedder, ClapEmbedder):
                 model = embedder(settings)
                 connection.send(("loaded", (embedder.name,)))
                 try:

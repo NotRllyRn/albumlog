@@ -11,7 +11,7 @@ import * as schema from "@/db/schema";
 import { computeMetadataVector, updateAlbumMetadataVector } from "./metadata-vec";
 import { getAlbumGraphData, getAlbumGraphJson, getSimilarAlbums, refreshAlbumSimilarityGraph, searchByClapVibe } from "./similarity";
 
-const { albumArtists, albumGenres, albums, artists, genres } = schema;
+const { albumArtists, albumGenres, albums, appSettings, artists, genres } = schema;
 const databaseUrl = process.env.ALBUMLOG_TEST_SIMILARITY_DATABASE_URL;
 
 function axis(dimensions: number, index = 0, value = 1) {
@@ -33,7 +33,7 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
   const inProgress = randomUUID();
   const artistId = randomUUID();
   const genreId = randomUUID();
-  const vectors = { metadataVec: axis(384), effnetVec: axis(1280), clapVec: axis(512), mertVec: axis(768) };
+  const vectors = { metadataVec: axis(384), effnetVec: axis(1280), clapVec: axis(512) };
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: databaseUrl });
@@ -44,7 +44,7 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
         { id: metadataOnly, slug: metadataOnly, title: "Metadata", metadataVec: axis(384), effnetVec: axis(1280, 0, 0) },
         {
           id: mixed, slug: mixed, title: "Mixed", status: "pending_review",
-          metadataVec: axis(384, 1), effnetVec: axis(1280), mertVec: axis(768, 0, -1),
+          metadataVec: axis(384, 1), effnetVec: axis(1280),
         },
         {
           id: complete, slug: complete, title: "Complete",
@@ -83,12 +83,12 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
 
   it("renormalizes available weights and includes per-model scores", async () => {
     const matches = (await getSimilarAlbums(db, reference))!;
-    expect(matches.map(({ id }) => id)).toEqual([metadataOnly, complete, mixed]);
-    expect(matches[0].scores).toEqual({ hybrid: 1, metadata: 1, effnet: null, clap: null, mert: null });
-    expect(matches[1].scores).toMatchObject({ metadata: 0, effnet: -1, clap: 1, mert: 1 });
-    expect(matches[1].similarity).toBeCloseTo(0.15);
-    expect(matches[2].scores).toMatchObject({ metadata: 0, effnet: 1, clap: null, mert: -1 });
-    expect(matches[2].similarity).toBeCloseTo((0.30 - 0.20) / (0.25 + 0.30 + 0.20));
+    expect(matches.map(({ id }) => id)).toEqual([metadataOnly, mixed, complete]);
+    expect(matches[0].scores).toEqual({ hybrid: 1, metadata: 1, effnet: null, clap: null });
+    expect(matches[1].scores).toMatchObject({ metadata: 0, effnet: 1, clap: null });
+    expect(matches[1].similarity).toBeCloseTo(0.80);
+    expect(matches[2].scores).toMatchObject({ metadata: 0, effnet: -1, clap: 1 });
+    expect(matches[2].similarity).toBeCloseTo(-0.80);
   });
 
   it("uses the requested model and skips albums missing a usable vector for it", async () => {
@@ -100,7 +100,6 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
     expect(await getSimilarAlbums(db, metadataOnly, { mode: "effnet" })).toEqual([]);
     expect(await getSimilarAlbums(db, reference, { mode: "metadata", limit: 1 })).toMatchObject([{ id: metadataOnly }]);
     expect(await getSimilarAlbums(db, reference, { mode: "clap" })).toMatchObject([{ id: complete }]);
-    expect(await getSimilarAlbums(db, reference, { mode: "mert" })).toMatchObject([{ id: complete }, { id: mixed }]);
   });
 
   it("returns null for missing, hidden and in-progress sources by default", async () => {
@@ -120,8 +119,20 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
     ]);
     expect(edges.every(({ similarity }) => similarity >= 0.2)).toBe(true);
     expect(new Set(edges.map(({ source }) => source)).size).toBe(edges.length);
-    expect(modelCoverage).toEqual({ metadata: 4, effnet: 3, clap: 2, mert: 3 });
+    expect(modelCoverage).toEqual({ metadata: 4, effnet: 3, clap: 2 });
     expect((await getAlbumGraphData(db, { includeHidden: true })).nodes).toContainEqual(expect.objectContaining({ id: hidden }));
+  });
+
+  it("replaces older cached edges even when no album is dirty", async () => {
+    await refreshAlbumSimilarityGraph(db);
+    await db.delete(appSettings)
+      .where(eq(appSettings.key, "album_similarity_generation_v2"));
+    expect((await getAlbumGraphData(db)).edges).toEqual([]);
+
+    await refreshAlbumSimilarityGraph(db);
+    expect((await getAlbumGraphData(db)).edges).toContainEqual(expect.objectContaining({
+      source: reference, target: mixed, similarity: 0.8,
+    }));
   });
 
   it("refreshes cached edges after audio vector and visibility changes", async () => {

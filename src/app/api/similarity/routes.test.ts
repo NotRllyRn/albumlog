@@ -49,13 +49,14 @@ describe("similarity routes", () => {
     expect((await graph(request("graph?k=0"))).status).toBe(400);
     expect((await graph(request("graph?minSimilarity=1.1"))).status).toBe(400);
     expect((await graph(request("graph?minSimilarity="))).status).toBe(400);
+    expect((await graph(request("graph?mode=mert"))).status).toBe(400);
     expect(getDatabase).not.toHaveBeenCalled();
 
-    const data = { nodes: [], edges: [], modelCoverage: { metadata: 0, effnet: 0, clap: 0, mert: 0 } };
+    const data = { nodes: [], edges: [], modelCoverage: { metadata: 0, effnet: 0, clap: 0 } };
     vi.mocked(getAlbumGraphJson).mockResolvedValueOnce(JSON.stringify(data));
-    const result = await graph(request("graph?mode=mert&k=2&minSimilarity=0.5&includeHidden=true"));
+    const result = await graph(request("graph?mode=clap&k=2&minSimilarity=0.5&includeHidden=true"));
     expect(await result.json()).toEqual(data);
-    expect(getAlbumGraphJson).toHaveBeenCalledWith(db, { mode: "mert", k: 2, minSimilarity: 0.5 });
+    expect(getAlbumGraphJson).toHaveBeenCalledWith(db, { mode: "clap", k: 2, minSimilarity: 0.5 });
   });
 
   it("rejects missing, empty, or oversized vibe queries and invalid limits", async () => {

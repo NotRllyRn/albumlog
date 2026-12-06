@@ -10,10 +10,9 @@ export type Release = Json<Awaited<ReturnType<typeof fetchExternalDiscovery>>>[n
 export type Mode = SimilarityMode;
 
 export const modes: { value: Mode; label: string; detail: string }[] = [
-  { value: "hybrid", label: "Hybrid", detail: "Weighted blend of every model" },
+  { value: "hybrid", label: "Hybrid", detail: "80% EffNet, 20% Metadata when both are available" },
   { value: "effnet", label: "EffNet", detail: "Discogs-EffNet audio style" },
   { value: "clap", label: "CLAP", detail: "CLAP audio–text space" },
-  { value: "mert", label: "MERT", detail: "MERT-v1 musical structure" },
   { value: "metadata", label: "Metadata", detail: "Genres, artists and notes" },
 ];
 

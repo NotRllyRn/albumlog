@@ -797,7 +797,7 @@ async function backfill(tx: Transaction, albumIds: string[], changedInputs: Set<
       select 'embed_audio', jsonb_build_object('albumId', ${albums.id})
       from ${albums}
       where ${inArray(albums.id, albumIds)}
-        and (${albums.effnetVec} is null or ${albums.clapVec} is null or ${albums.mertVec} is null)
+        and (${albums.effnetVec} is null or ${albums.clapVec} is null)
         and not exists (
           select 1 from ${jobs} where ${jobs.type} = 'embed_audio'
             and ${jobs.payload}->>'albumId' = ${albums.id}::text

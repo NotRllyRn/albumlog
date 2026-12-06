@@ -33,7 +33,7 @@ def queue(monkeypatch):
     monkeypatch.setattr(previews, "fetch_previews", AsyncMock(return_value=[b"clip"]))
     model = MagicMock()
     model.embed_album_with_genres.return_value = AlbumEmbedding(
-        tuple([1.0] * size for size in (1280, 512, 768)), [],
+        tuple([1.0] * size for size in (1280, 512)), [],
     )
     consumer = worker.Worker(Settings("unused"), model)
     return consumer, conn, statements, results, job, album_id
@@ -52,8 +52,8 @@ def test_claim_and_complete_audio_job(queue):
     assert previews.fetch_previews.call_args.args[1:] == ("Album", "Artist", ["Track 1", "Track 2"], 5)
     assert statements_by_sql[worker.COMPLETE_JOB] == (job["id"], 1)
     saved = statements_by_sql[worker.SAVE_VECTORS]
-    assert [vector.count("1.0") for vector in saved[:3]] == [1280, 512, 768]
-    assert saved[3] == album_id
+    assert [vector.count("1.0") for vector in saved[:2]] == [1280, 512]
+    assert saved[2] == album_id
     assert conn.transaction.call_count == 2
 
 
