@@ -8,12 +8,13 @@ import { updateAlbumMetadataVector } from "@/lib/metadata-vec";
 import { getSpotifyClient, isSpotifyAlbumId, spotifyCatalogConfigured } from "@/lib/spotify";
 
 import * as apple from "./apple-music";
+import { canonicalizeGenre, getCanonicalGenreAllowlist, normalizeGenreKey } from "./canonical-genres";
 import { AlbumNotFound, albumCredits, type Database, primaryArtist, type Transaction } from "./catalog";
 import * as discogs from "./discogs";
 import * as lastfm from "./lastfm";
 import { fetchRemoteImage } from "./media-download";
 import * as musicbrainz from "./musicbrainz";
-import { httpsUrl, identity, releaseDate as validReleaseDate, type WeightedTag } from "./provider-utils";
+import { httpsUrl, releaseDate as validReleaseDate, type WeightedTag } from "./provider-utils";
 
 export { fetchExternalDiscovery } from "./discovery";
 
@@ -41,13 +42,12 @@ const albumFields = {
 type Provider = "spotify" | "lastfm" | "musicbrainz" | "discogs" | "apple_music";
 type Genre = WeightedTag & { source: Provider };
 
-function combineGenres(groups: [Provider, WeightedTag[] | undefined][]) {
+function collectGenres(source: Provider, group: WeightedTag[] | undefined, allowlist: Map<string, string>) {
   const tags = new Map<string, Genre>();
-  for (const [source, group] of groups) {
-    for (const tag of group ?? []) {
-      const slug = identity(tag.name).replaceAll(" ", "-").slice(0, 230).replace(/-$/, "");
-      if (slug && !tags.has(slug)) tags.set(slug, { ...tag, source });
-    }
+  for (const { name: raw, weight } of group ?? []) {
+    const name = canonicalizeGenre(raw, allowlist) ?? raw;
+    const slug = normalizeGenreKey(name).replaceAll(" ", "-").slice(0, 230).replace(/-$/, "");
+    if (slug && weight > (tags.get(slug)?.weight ?? -1)) tags.set(slug, { name, weight, source });
   }
   return [...tags].sort(([left], [right]) => left.localeCompare(right));
 }
@@ -78,17 +78,17 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
   const [album] = await db.select(albumFields).from(albums).where(eq(albums.id, albumId));
   if (!album) throw new AlbumNotFound();
 
-  const [credits, existingGenres] = await Promise.all([
+  const [credits, allowlist] = await Promise.all([
     albumCredits(db, album.id),
-    db.select({ genreId: albumGenres.genreId }).from(albumGenres).where(eq(albumGenres.albumId, album.id)).limit(1),
+    getCanonicalGenreAllowlist(db),
   ]);
   const artist = primaryArtist(credits);
-  const providersUsed: Provider[] = [];
+  const providersUsed = new Set<Provider>();
   const warnings: string[] = [];
   async function lookup<T>(provider: Provider, fetch: () => Promise<T | null>) {
     try {
       const data = await fetch();
-      if (data) providersUsed.push(provider);
+      if (data) providersUsed.add(provider);
       return data;
     } catch {
       warnings.push(`${provider} metadata request failed.`);
@@ -96,12 +96,19 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
     }
   }
 
+  async function lookupMusicBrainz() {
+    if (album.mbid) return lookup("musicbrainz", () => musicbrainz.getReleaseGroup(album.mbid!));
+    if (!artist) return null;
+    const match = await lookup("musicbrainz", () => musicbrainz.searchReleaseGroup(artist.name, album.title));
+    if (!match) return null;
+    const details = await lookup("musicbrainz", () => musicbrainz.getReleaseGroup(match.mbid));
+    return { ...match, genres: details?.genres ?? [] };
+  }
+
   let spotifyError: unknown;
   const [lastfmInfo, musicBrainzInfo, spotifyAlbum] = await Promise.all([
-    artist ? lookup("lastfm", () => lastfm.getAlbumInfo(artist.name, album.title)) : null,
-    album.mbid
-      ? lookup("musicbrainz", () => musicbrainz.getReleaseGroup(album.mbid!))
-      : artist ? lookup("musicbrainz", () => musicbrainz.searchReleaseGroup(artist.name, album.title)) : null,
+    artist ? lookup("lastfm", () => lastfm.getAlbumInfo(artist.name, album.title, allowlist)) : null,
+    lookupMusicBrainz(),
     isSpotifyAlbumId(album.spotifyId) && await spotifyCatalogConfigured(db) ? lookup("spotify", async () => {
       try {
         return await getSpotifyClient().getAlbum(album.spotifyId!);
@@ -115,10 +122,8 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
   const spotifyDate = validReleaseDate(spotifyAlbum?.release_date);
   const spotifyCover = httpsUrl(spotifyAlbum?.images[0]?.url);
 
-  const coreTags: [Provider, WeightedTag[] | undefined][] = [
-    ["lastfm", lastfmInfo?.tags], ["musicbrainz", musicBrainzInfo?.tags],
-  ];
-  const needsGenres = !existingGenres.length && !combineGenres(coreTags).length;
+  const musicBrainzGenres = collectGenres("musicbrainz", musicBrainzInfo?.genres, allowlist);
+  const needsGenres = !isProviderFieldLocked(album.lockedFields, "genres") && !musicBrainzGenres.length;
   const coverUnlocked = !isProviderFieldLocked(album.lockedFields, "coverPath");
   const localCover = coverUnlocked && album.coverPath && (!spotifyCover || spotifyCover === album.coverUrl)
     ? await readImage(album.coverPath) : null;
@@ -136,30 +141,28 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
 
   await tryCover(spotifyCover ?? httpsUrl(album.coverUrl));
   await tryCover(lastfmInfo?.coverUrl);
-  const needsFallbacks =
+  const needsFallbacks = options.includeFallbacks ||
     (coverUnlocked && !localCover && !cover) ||
-    (!isProviderFieldLocked(album.lockedFields, "genres") && needsGenres) ||
     (!isProviderFieldLocked(album.lockedFields, "releaseDate") && !album.releaseDate && !musicBrainzInfo?.releaseDate && !spotifyDate);
-  const [discogsInfo, appleInfo] = artist && (options.includeFallbacks || needsFallbacks) ? await Promise.all([
-    lookup("discogs", () => discogs.searchRelease(artist.name, album.title)),
-    lookup("apple_music", () => apple.searchRelease(artist.name, album.title)),
-  ]) : [null, null];
+  const [discogsInfo, appleInfo] = await Promise.all([
+    artist && (needsFallbacks || needsGenres) ? lookup("discogs", () => discogs.searchRelease(artist.name, album.title)) : null,
+    artist && needsFallbacks ? lookup("apple_music", () => apple.searchRelease(artist.name, album.title)) : null,
+  ]);
   await tryCover(appleInfo?.coverUrl);
   await tryCover(discogsInfo?.coverUrl);
 
   const fallbackDate = appleInfo?.releaseDate ??
     (discogsInfo?.releaseYear ? String(discogsInfo.releaseYear).padStart(4, "0") : undefined);
-  if (options.includeFallbacks || needsGenres) {
-    coreTags.push(["discogs", discogsInfo?.tags], ["apple_music", appleInfo?.tags]);
-  }
-  const tags = combineGenres(coreTags);
+  const discogsGenres = collectGenres("discogs", discogsInfo?.tags, allowlist);
+  const tags = musicBrainzGenres.length ? musicBrainzGenres
+    : discogsGenres.length ? discogsGenres : collectGenres("lastfm", lastfmInfo?.tags, allowlist);
 
   // Recheck identity and locks under the same row lock used by CMS edits, after network I/O.
   const result = await db.transaction(async (tx) => {
     const [current] = await tx.select(albumFields).from(albums).where(eq(albums.id, album.id)).for("update");
     if (!current) throw new AlbumNotFound();
     const currentCredits = await albumCredits(tx, album.id);
-    const result = { appliedFields: [] as string[], skippedLockedFields: [] as string[], providersUsed: providersUsed.sort(), warnings };
+    const result = { appliedFields: [] as string[], skippedLockedFields: [] as string[], providersUsed: [...providersUsed].sort(), warnings };
     if (current.title !== album.title || JSON.stringify(currentCredits) !== JSON.stringify(credits)) {
       warnings.push("Album title or artist credits changed during enrichment. Retry the refresh.");
       return result;

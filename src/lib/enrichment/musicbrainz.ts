@@ -12,29 +12,33 @@ type Group = {
   "primary-type"?: string;
   "secondary-types"?: string[];
   "artist-credit"?: { name?: string; artist?: { name?: string } }[];
-  tags?: { name: string; count?: number }[];
+  genres?: { name: string; count?: number }[];
 };
 
 let previousRequest = Promise.resolve();
 let nextRequestAt = 0;
 let queuedRequests = 0;
 
-async function request<T>(path: string, query: Record<string, string>) {
-  const url = new URL(`https://musicbrainz.org/ws/2/release-group${path}`);
-  url.search = new URLSearchParams({ ...query, fmt: "json" }).toString();
+export async function fetchMusicBrainz(url: URL, accept: string) {
   if (queuedRequests >= 8) throw new Error("MusicBrainz request queue is full.");
   queuedRequests++;
   // Serialize request starts, including concurrent callers within the same web process.
   const start = previousRequest.then(async () => {
     const delay = nextRequestAt - Date.now();
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    const response = fetchProvider(url, { "User-Agent": "albumlog/0.1 (https://github.com/NotRllyRn/albumlog)", Accept: "application/json" });
+    const response = fetchProvider(url, { "User-Agent": "albumlog/0.1 (https://github.com/NotRllyRn/albumlog)", Accept: accept });
     nextRequestAt = Date.now() + 1_100;
     queuedRequests--;
     return { response };
   });
   previousRequest = start.then(() => {});
-  const response = await (await start).response;
+  return (await start).response;
+}
+
+async function request<T>(path: string, query: Record<string, string>) {
+  const url = new URL(`https://musicbrainz.org/ws/2/release-group${path}`);
+  url.search = new URLSearchParams({ ...query, fmt: "json" }).toString();
+  const response = await fetchMusicBrainz(url, "application/json");
   return response.status === 404 ? null : providerJson<T>(response);
 }
 
@@ -64,7 +68,7 @@ function release(group: Group) {
     releaseDate: date,
     releaseYear: date ? Number(date.slice(0, 4)) : undefined,
     releaseType: typeOf(group),
-    tags: weightedTags(Array.isArray(group.tags) ? group.tags : []).filter(({ weight }) => weight > 0),
+    genres: weightedTags(Array.isArray(group.genres) ? group.genres : []).filter(({ weight }) => weight > 0),
   };
 }
 
@@ -92,7 +96,7 @@ export async function searchReleaseGroup(artist: string, title: string) {
 export async function getReleaseGroup(mbid: string) {
   const id = musicBrainzId(mbid);
   if (!id) return null;
-  const group = await request<Group>(`/${id}`, { inc: "tags" });
+  const group = await request<Group>(`/${id}`, { inc: "tags+genres" });
   return group && musicBrainzId(group.id) === id ? release(group) : null;
 }
 

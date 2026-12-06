@@ -2,6 +2,7 @@ import { getDatabase } from "@/db";
 import { queueMissingMetadataVectors, runCatalogJobs } from "@/lib/catalog-jobs";
 import { notifyAlbumPendingReview } from "@/lib/discord";
 import { runDailyArtistArtworkCheck } from "@/lib/enrichment/artist-artwork";
+import { refreshCanonicalGenres } from "@/lib/enrichment/canonical-genres";
 import { getAlbumGraphJson, refreshAlbumSimilarityGraph, similarityModes } from "@/lib/similarity";
 import { getSpotifyClient, isSpotifyError, type SpotifyClient } from "@/lib/spotify";
 import { pollSpotifyPlayback, syncSavedLibrary } from "@/lib/tracker";
@@ -64,6 +65,7 @@ export function startScheduler() {
     for (const mode of similarityModes) await getAlbumGraphJson(db, { mode });
   }, 60_000);
   startLoop("Artist artwork check", () => runDailyArtistArtworkCheck(getDatabase().db), 15 * 60_000);
+  startLoop("MusicBrainz genre refresh", () => refreshCanonicalGenres(getDatabase().db), 60 * 60_000);
   if (process.env.SPOTIFY_POLLING_ENABLED === "true") {
     startLoop("Spotify playback poll", runSpotifyPoll, 30_000);
     startLoop("Spotify library sync", runSpotifyLibrarySync, 30 * 60_000);

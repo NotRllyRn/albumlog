@@ -1,8 +1,8 @@
+import { bundledGenreAllowlist, canonicalizeGenre } from "./canonical-genres";
 import {
   type DiscoveryRelease, fetchProvider, httpsUrl, matchesName, musicBrainzId, providerJson, providerText, weightedTags,
 } from "./provider-utils";
 
-const nonGenreTag = /^(?:\d{4}|aoty|best of \d{4}|seen live|favorites?|under \d+)$/i;
 const placeholderImage = /\/(?:2a96cbd8b46e442fc41c2b86b821562f|4128a6eb29f94943c9d206c08e625904)\./i;
 type Image = { "#text"?: string };
 type Artist = { name?: string; mbid?: string; match?: string | number };
@@ -46,16 +46,17 @@ function score(value: Artist["match"]) {
   return Number.isFinite(number) && number >= 0 && number <= 1 ? number : undefined;
 }
 
-export async function getAlbumInfo(artist: string, album: string) {
+export async function getAlbumInfo(artist: string, album: string, allowlist = bundledGenreAllowlist) {
   const result = (await request<{ album?: Album }>("album.getInfo", { artist, album }))?.album;
   const artistName = typeof result?.artist === "string" ? result.artist : result?.artist?.name;
   if (!result || !matchesName(result.name, album) || !matchesName(artistName, artist)) return null;
 
   const tags = Array.isArray(result.tags?.tag) ? result.tags.tag : [];
   return {
-    tags: weightedTags(tags.filter((tag) => {
-      const name = providerText(tag?.name);
-      return name && !nonGenreTag.test(name);
+    tags: weightedTags(tags.flatMap((tag) => {
+      const raw = providerText(tag?.name);
+      const name = raw && canonicalizeGenre(raw, allowlist);
+      return name ? [{ ...tag, name }] : [];
     })),
     coverUrl: cover(result.image),
     lastfmPlaycount: playcount(result.playcount),

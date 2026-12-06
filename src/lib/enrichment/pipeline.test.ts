@@ -29,7 +29,8 @@ const mbid = "b3dfbd8d-9645-46f3-83c2-a9c8fe2e1686";
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
 const group = (artist: string, title: string) => ({
   id: mbid, title, "artist-credit": [{ name: artist }], "first-release-date": "1999-04-02",
-  "primary-type": "Album", "secondary-types": ["Live"], tags: [{ name: "Post-Rock", count: 5 }],
+  "primary-type": "Album", "secondary-types": ["Live"],
+  genres: [{ name: "Post-Rock", count: 5 }], tags: [{ name: "2010s", count: 100 }],
 });
 
 function mockHttp(handler: (url: URL, headers: Headers) => unknown) {
@@ -55,7 +56,7 @@ describe("metadata providers", () => {
       return { album: {
         name: "An album", artist: "The Artist", mbid, playcount: "9876543210123", url: "https://www.last.fm/music/album",
         tags: { tag: [
-          ...["2001", "aoty", "Best Of 1999", "Seen LIVE", "favorites", "under 500", "favorite"]
+          ...["2001", "aoty", "Best Of 1999", "Seen LIVE", "favorites", "under 500", "favorite", "21 savage"]
             .map((name) => ({ name, count: "1000" })),
           { name: "shoegaze", count: "10" }, { name: "noise pop", count: "3" },
         ] },
@@ -82,7 +83,7 @@ describe("metadata providers", () => {
       expect(headers.get("user-agent")).toBe("albumlog/0.1 (https://github.com/NotRllyRn/albumlog)");
       started.push(Date.now());
       if (url.pathname.endsWith(mbid)) {
-        expect(url.searchParams.get("inc")).toBe("tags");
+        expect(url.searchParams.get("inc")).toBe("tags+genres");
         return { ...group("Elán", 'A "title"'), "first-release-date": "1999-04" };
       }
       expect(url.searchParams.get("query")).toContain('releasegroup:"A \\"title\\""');
@@ -94,9 +95,9 @@ describe("metadata providers", () => {
     const [matched, details] = await Promise.all([searchReleaseGroup("Elan", 'A "title"'), getReleaseGroup(mbid)]);
     expect(matched).toEqual({
       mbid, releaseDate: "1999-04-02", releaseYear: 1999, releaseType: "live",
-      tags: [{ name: "Post-Rock", weight: 1 }],
+      genres: [{ name: "Post-Rock", weight: 1 }],
     });
-    expect(details?.releaseDate).toBe("1999-04");
+    expect(details).toMatchObject({ releaseDate: "1999-04", genres: [{ name: "Post-Rock", weight: 1 }] });
     expect(started[1] - started[0]).toBeGreaterThanOrEqual(1_100);
   });
 
@@ -194,12 +195,16 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     const { db, album, artist } = await seedAlbum(original);
     await db.insert(tracks).values({ title: "Highlight", trackNumber: 1, highlight: true, albumId: album.id });
     vi.stubEnv("LASTFM_API_KEY", "lastfm-test");
-    const fetch = mockHttp((url) => url.hostname === "musicbrainz.org" ? {
-      "release-groups": [group(artist.name, album.title)],
-    } : { album: {
-      artist: artist.name, name: album.title, playcount: "99", url: "https://www.last.fm/music/album",
-      image: [{ "#text": "https://example.com/provider.jpg" }],
-    } });
+    const fetch = mockHttp((url) => {
+      if (url.hostname === "musicbrainz.org") {
+        const match = group(artist.name, album.title);
+        return url.pathname.endsWith(mbid) ? match : { "release-groups": [{ ...match, genres: undefined }] };
+      }
+      return { album: {
+        artist: artist.name, name: album.title, playcount: "99", url: "https://www.last.fm/music/album",
+        image: [{ "#text": "https://example.com/provider.jpg" }],
+      } };
+    });
     const result = await enrichAlbum(db, album.id);
     expect(result.providersUsed).toEqual(["lastfm", "musicbrainz"]);
     expect(result.appliedFields).toEqual(["lastfmUrl", "mbid"]);
@@ -211,7 +216,7 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     expect(await db.select().from(tracks).where(eq(tracks.albumId, album.id))).toMatchObject([{ title: "Highlight", highlight: true }]);
     expect(await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id))).toEqual([]);
     expect(fetchRemoteImage).not.toHaveBeenCalled();
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("fills missing fields from fallbacks, stores artwork, and refreshes providers explicitly", { timeout: 10_000 }, async () => {
@@ -250,12 +255,44 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
       expect(await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id)))
         .toMatchObject([{ weight: 1, source: "discogs" }]);
       fetch.mockClear();
-      expect((await enrichAlbum(db, album.id)).providersUsed).toEqual([]);
-      expect(fetch.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(["musicbrainz.org"]);
+      expect((await enrichAlbum(db, album.id)).providersUsed).toEqual(["discogs"]);
+      expect(fetch.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(["musicbrainz.org", "api.discogs.com"]);
       expect((await enrichAlbum(db, album.id, { includeFallbacks: true })).providersUsed).toEqual(["apple_music", "discogs"]);
     } finally {
       await rm(media, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    { musicBrainz: true, withDiscogs: true, source: "musicbrainz", name: "post-rock" },
+    { musicBrainz: false, withDiscogs: true, source: "discogs", name: "indie rock" },
+    { musicBrainz: false, withDiscogs: false, source: "lastfm", name: "r&b" },
+  ])("uses $source genres in priority order", async ({ musicBrainz, withDiscogs, source, name }) => {
+    const { db, album, artist } = await seedAlbum({ mbid, releaseDate: "1999", lockedFields: { coverPath: true } });
+    const [existing] = await db.select({ id: genres.id }).from(genres).where(eq(genres.name, name));
+    if (!existing) genreNames.push(name);
+    vi.stubEnv("LASTFM_API_KEY", "lastfm-test");
+    vi.stubEnv("DISCOGS_TOKEN", withDiscogs ? "discogs-test" : undefined);
+    vi.stubEnv("APPLE_MUSIC_TOKEN", undefined);
+    mockHttp((url) => {
+      if (url.hostname === "musicbrainz.org") {
+        return { ...group(artist.name, album.title), genres: musicBrainz ? [{ name: "Post-Rock", count: 5 }] : [] };
+      }
+      if (url.hostname === "api.discogs.com") {
+        return { results: [{ id: 101, title: `${artist.name} - ${album.title}`, genre: ["Indie Rock"], style: ["indie-rock"] }] };
+      }
+      if (url.hostname === "itunes.apple.com") {
+        return { results: [{ collectionId: 202, artistName: artist.name, collectionName: album.title, primaryGenreName: "Jazz" }] };
+      }
+      return { album: { artist: artist.name, name: album.title, tags: { tag: [
+        { name: "420", count: 200 }, { name: "rnb", count: 5 }, { name: "R&B", count: 10 },
+      ] } } };
+    });
+
+    await enrichAlbum(db, album.id, { includeFallbacks: true });
+    expect(await db.select({ source: albumGenres.source, name: genres.name, weight: albumGenres.weight })
+      .from(albumGenres).innerJoin(genres, eq(genres.id, albumGenres.genreId))
+      .where(eq(albumGenres.albumId, album.id))).toEqual([{ source, name, weight: 1 }]);
   });
 
   it("hydrates Spotify tracks and IDs, preserves highlights and locks, and refreshes metadata vectors", async () => {

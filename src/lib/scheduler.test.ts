@@ -4,12 +4,14 @@ import { register } from "@/instrumentation";
 
 import { queueMissingMetadataVectors, runCatalogJobs } from "./catalog-jobs";
 import { runDailyArtistArtworkCheck } from "./enrichment/artist-artwork";
+import { refreshCanonicalGenres } from "./enrichment/canonical-genres";
 import { getAlbumGraphJson, refreshAlbumSimilarityGraph } from "./similarity";
 import { pollSpotifyPlayback, syncSavedLibrary } from "./tracker";
 
 vi.mock("@/db", () => ({ getDatabase: () => ({ db: {} }) }));
 vi.mock("./catalog-jobs", () => ({ queueMissingMetadataVectors: vi.fn(), runCatalogJobs: vi.fn() }));
 vi.mock("./enrichment/artist-artwork", () => ({ runDailyArtistArtworkCheck: vi.fn() }));
+vi.mock("./enrichment/canonical-genres", () => ({ refreshCanonicalGenres: vi.fn() }));
 vi.mock("./similarity", () => ({
   refreshAlbumSimilarityGraph: vi.fn(), getAlbumGraphJson: vi.fn(), similarityModes: ["hybrid"],
 }));
@@ -20,7 +22,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it("runs artwork, catalog jobs and graph refresh even when playback polling is disabled", async () => {
+it("runs catalog maintenance even when playback polling is disabled", async () => {
   vi.useFakeTimers();
   vi.stubEnv("NEXT_RUNTIME", "nodejs");
   vi.stubEnv("NEXT_PHASE", undefined);
@@ -31,6 +33,7 @@ it("runs artwork, catalog jobs and graph refresh even when playback polling is d
   await vi.advanceTimersByTimeAsync(1);
   expect(runCatalogJobs).toHaveBeenCalledTimes(1);
   expect(runDailyArtistArtworkCheck).toHaveBeenCalledTimes(1);
+  expect(refreshCanonicalGenres).toHaveBeenCalledExactlyOnceWith({});
   expect(queueMissingMetadataVectors).toHaveBeenCalledExactlyOnceWith({});
   expect(refreshAlbumSimilarityGraph).toHaveBeenCalledTimes(1);
   expect(getAlbumGraphJson).toHaveBeenCalledExactlyOnceWith({}, { mode: "hybrid" });
