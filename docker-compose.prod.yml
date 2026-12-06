@@ -7,5 +7,7 @@ services:
 
   web:
     restart: unless-stopped
+    environment:
+      TRUST_PROXY: "true"
     ports: !override
       - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-3000}:3000"

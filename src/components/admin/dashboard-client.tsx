@@ -1,0 +1,377 @@
+"use client";
+
+import { ArrowRight, Check, ChevronDown, ChevronRight, LockKeyhole, Send } from "lucide-react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useState, useTransition, type ReactNode } from "react";
+
+import { AdminArtwork } from "@/components/admin/admin-artwork";
+import { Button } from "@/components/ui/button";
+import { adminLoginPath } from "@/lib/admin-path";
+import type { AdminDashboardData } from "@/lib/admin-dashboard";
+import { cn } from "@/lib/utils";
+
+type ProgressAlbum = AdminDashboardData["inProgress"][number];
+type PendingAlbum = AdminDashboardData["pendingReview"][number];
+type PendingArtist = AdminDashboardData["pendingArtistArtwork"][number];
+
+const panel = "rounded-lg border border-border bg-card";
+const chip = "inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-muted-foreground";
+const lockedChip = "bg-[var(--admin-amber-bg)] text-[var(--admin-amber)]";
+const readyChip = "bg-[var(--admin-green-bg)] text-[var(--admin-green)]";
+const publishThreshold = 0.9;
+
+const dateFormat = new Intl.DateTimeFormat("en", {
+  month: "short", day: "numeric", timeZone: "UTC",
+});
+const timeFormat = new Intl.DateTimeFormat("en", {
+  hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC",
+});
+
+function DashboardSection({ title, count, children }: {
+  title: string; count: number; children: ReactNode;
+}) {
+  return (
+    <section className="min-w-0">
+      <div className="mb-3 flex items-baseline gap-2.5">
+        <h2 className="text-lg font-semibold tracking-tight">{title}</h2>
+        <span className="font-mono text-xs tabular-nums text-muted-foreground">{count}</span>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function EmptyQueue({ children }: { children: ReactNode }) {
+  return <p className={cn(panel, "px-4 py-6 text-sm text-muted-foreground")}>{children}</p>;
+}
+
+function WorkerStrip({ summary, artworkCount }: {
+  summary: AdminDashboardData["jobsSummary"]; artworkCount: number;
+}) {
+  const pollTime = summary.playback?.lastPolledAt;
+  const pollLabel = !summary.enabled ? "Off" : summary.live ? "Live" : "Waiting";
+  const delayed = summary.enabled && !summary.live;
+  const attention = summary.failed > 0 || delayed;
+  const cells = [
+    {
+      label: "Spotify poller",
+      value: pollLabel,
+      detail: pollTime ? `Polled ${timeFormat.format(pollTime)} UTC` : "No polls yet",
+    },
+    {
+      label: "Audio embedder",
+      value: summary.audioRunning ? `${summary.audioRunning} running` : "Idle",
+      detail: `${summary.audioPending} queued, ${summary.audioFailed} failed`,
+    },
+    {
+      label: "Job queue",
+      value: `${summary.pending} pending`,
+      detail: `${summary.running} running, ${summary.failed} failed`,
+    },
+    {
+      label: "Artwork monitor",
+      value: `${artworkCount} to review`,
+      detail: summary.lastArtworkCheck
+        ? `Checked ${dateFormat.format(summary.lastArtworkCheck)}`
+        : "No checks yet",
+    },
+  ];
+  const workerCells = (
+    <dl className="grid grid-cols-2 divide-border md:grid-cols-4 md:divide-x">
+      {cells.map(({ label, value, detail }) => (
+        <div key={label} className="min-w-0 border-t border-border px-3.5 py-3 md:border-t-0">
+          <dt className="text-xs text-muted-foreground">{label}</dt>
+          <dd className="mt-1 font-mono text-sm tabular-nums">{value}</dd>
+          <dd className={cn("mt-0.5 text-xs text-muted-foreground", label === "Job queue" && summary.failed > 0 && "text-destructive")}>
+            {detail}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+
+  return (
+    <section aria-label="Background workers">
+      <div className={cn(panel, "hidden md:block")}>{workerCells}</div>
+      <details open={attention || undefined} className={cn(panel, "group md:hidden")}>
+        <summary className="flex min-h-11 list-none items-center gap-2 px-3.5 text-xs font-medium">
+          <span aria-hidden className={cn(
+            "size-1.5 rounded-full bg-muted-foreground",
+            attention ? "bg-[var(--admin-amber)]" : summary.live && "bg-[var(--admin-green)]",
+          )} />
+          {summary.failed ? `${summary.failed} failed ${summary.failed === 1 ? "job" : "jobs"}`
+            : delayed ? "Waiting for Spotify poller"
+            : summary.enabled ? "Workers healthy" : "Spotify poller off"}
+          <span className="ml-auto font-mono text-muted-foreground">{summary.pending} queued</span>
+          <ChevronDown aria-hidden size={15} className="group-open:rotate-180" />
+        </summary>
+        {workerCells}
+      </details>
+    </section>
+  );
+}
+
+function PendingReviewRow({ album }: { album: PendingAlbum }) {
+  const vectorsReady = album.hasMetadataVec && album.hasAudioVecs;
+  const vectorLabel = vectorsReady ? "Vectors ready"
+    : album.hasMetadataVec ? "Audio vectors pending"
+    : album.hasAudioVecs ? "Metadata vector pending" : "Vectors pending";
+
+  return (
+    <li>
+      <Link
+        href={`/admin/albums/${album.id}`}
+        className="group grid grid-cols-[2.75rem_minmax(0,1fr)_auto] items-center gap-3 px-3 py-3 transition-colors hover:bg-muted sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] sm:px-4"
+      >
+        <AdminArtwork url={album.coverUrl} className="w-full self-start sm:self-center" />
+        <div className="min-w-0">
+          <div className="font-semibold break-words">{album.title}</div>
+          {album.artistName && <div className="text-sm break-words text-muted-foreground">{album.artistName}</div>}
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+            {album.listenCount > 0 && (
+              <span className={chip}>
+                {album.listenCount === 1 ? "1st listen" : `Relisten #${album.listenCount}`}
+              </span>
+            )}
+            {album.rating !== null && <span className={cn(chip, "font-mono")}>Draft {album.rating.toFixed(1)}</span>}
+            {album.lockedFieldCount > 0 && (
+              <span className={cn(chip, lockedChip)}><LockKeyhole size={11} aria-hidden />{album.lockedFieldCount} locked</span>
+            )}
+            <span className={cn(chip, vectorsReady && readyChip)}>{vectorLabel}</span>
+            {album.lastListenedAt && (
+              <time
+                dateTime={album.lastListenedAt.toISOString()}
+                className="font-mono tabular-nums text-muted-foreground"
+              >{dateFormat.format(album.lastListenedAt)}</time>
+            )}
+          </div>
+        </div>
+        <ChevronRight aria-hidden size={17} className="text-muted-foreground group-hover:text-primary" />
+      </Link>
+    </li>
+  );
+}
+
+function ListeningCard({ album, playback, disabled, publish }: {
+  album: ProgressAlbum;
+  playback: AdminDashboardData["jobsSummary"]["playback"];
+  disabled: boolean;
+  publish: () => void;
+}) {
+  const ready = album.completionRatio >= publishThreshold;
+  const percentage = Math.floor((album.completionRatio + Number.EPSILON) * 100);
+  const nowPlaying = playback?.albumId === album.id && playback.isPlaying;
+  const segments = Array.from({ length: album.totalTracks }, (_, i) => album.trackProgress[i] ?? 0);
+
+  return (
+    <article className={cn(panel, "flex min-w-0 flex-col gap-3.5 p-3.5")}>
+      <div className="flex items-start gap-3">
+        <AdminArtwork url={album.coverUrl} className="w-14" />
+        <div className="min-w-0">
+          <h3 className="font-semibold break-words">{album.title}</h3>
+          {album.artistName && <p className="break-words text-muted-foreground">{album.artistName}</p>}
+          {nowPlaying && (
+            <p className="mt-1 flex items-center gap-1.5 text-xs text-[var(--admin-green)]">
+              <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-current" />
+              <span className="truncate">{playback.trackTitle ? `Playing ${playback.trackTitle}` : "Now playing"}</span>
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="mt-auto">
+        <div className="relative h-4 font-mono text-[0.65rem] text-primary" aria-hidden>
+          <span className="absolute left-[90%] -translate-x-1/2">{publishThreshold * 100}%</span>
+        </div>
+        <div
+          className="relative flex h-2 gap-px sm:gap-0.5"
+          role="progressbar"
+          aria-label={`${album.title} listening progress`}
+          aria-valuenow={percentage}
+        >
+          {segments.map((fraction, index) => (
+            <span key={index} className="min-w-0 flex-1 overflow-hidden rounded-sm bg-muted" aria-hidden>
+              <span className="block h-full rounded-sm bg-foreground" style={{ width: `${fraction * 100}%` }} />
+            </span>
+          ))}
+          <span aria-hidden className="absolute -inset-y-0.5 left-[90%] w-0.5 bg-primary" />
+        </div>
+        <p className="mt-2 flex justify-between gap-2 text-xs text-muted-foreground">
+          <span className="font-mono tabular-nums text-foreground">{percentage}% listened</span>
+          <span>{album.totalTracks > 0 ? `${album.tracksPlayed} of ${album.totalTracks} tracks` : "Track count unknown"}</span>
+        </p>
+      </div>
+      <Button
+        type="button"
+        variant={ready ? "default" : "outline"}
+        className="h-11 w-full"
+        disabled={disabled}
+        onClick={publish}
+        aria-label={`Publish now: ${album.title}`}
+      >
+        <Send aria-hidden />Publish now
+      </Button>
+    </article>
+  );
+}
+
+function ArtworkDiff({ artist, disabled, choose }: {
+  artist: PendingArtist;
+  disabled: boolean;
+  choose: (action: "approve" | "reject") => void;
+}) {
+  return (
+    <article className={cn(panel, "grid gap-3.5 p-3.5")}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h3 className="min-w-0 font-semibold break-words">{artist.name}</h3>
+        {artist.pendingImageDetectedAt && (
+          <time dateTime={artist.pendingImageDetectedAt.toISOString()} className="font-mono text-xs text-muted-foreground">
+            {dateFormat.format(artist.pendingImageDetectedAt)}
+          </time>
+        )}
+      </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2.5">
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-muted-foreground">Current</p>
+          <AdminArtwork portrait url={artist.imageUrl} alt={`Current portrait of ${artist.name}`} />
+        </div>
+        <ArrowRight size={15} aria-hidden className="mt-5 text-muted-foreground" />
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-primary">New</p>
+          <AdminArtwork portrait url={artist.pendingImageUrl} alt={`New portrait of ${artist.name}`} className="ring-1 ring-primary" />
+        </div>
+      </div>
+      {artist.imageLocked && (
+        <p className="flex items-center gap-1.5 text-xs text-[var(--admin-amber)]">
+          <LockKeyhole size={12} aria-hidden />Current artwork is locked
+        </p>
+      )}
+      <div className="grid grid-cols-2 gap-2">
+        <Button type="button" variant="outline" className="h-11 px-2" disabled={disabled}
+          aria-label={`Keep current artwork for ${artist.name}`} onClick={() => choose("reject")}>
+          Keep current
+        </Button>
+        <Button type="button" className="h-11 px-2" disabled={disabled || artist.imageLocked}
+          aria-label={`Approve artwork for ${artist.name}`} onClick={() => choose("approve")}>
+          <Check aria-hidden />Approve
+        </Button>
+      </div>
+    </article>
+  );
+}
+
+export function DashboardClient({ data }: { data: AdminDashboardData }) {
+  const { pendingReview, inProgress, pendingArtistArtwork, jobsSummary } = data;
+  const nextAlbum = pendingReview[0];
+  const router = useRouter();
+  const [busy, setBusy] = useState(false);
+  const [refreshing, startRefresh] = useTransition();
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (!busy && document.visibilityState === "visible") router.refresh();
+    }, 20_000);
+    return () => window.clearInterval(interval);
+  }, [busy, router]);
+
+  async function decide(path: string, successMessage: string, body?: object) {
+    if (busy || refreshing) return;
+    setBusy(true);
+    setError("");
+    setStatus("");
+
+    try {
+      const response = await fetch(path, {
+        method: "POST",
+        ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+      });
+      if (response.status === 401) {
+        window.location.assign(adminLoginPath("/admin"));
+        return;
+      }
+      if (response.ok) {
+        setStatus(successMessage);
+      } else {
+        const payload = await response.json().catch(() => null);
+        setError(payload?.error ?? "The change couldn’t be saved. Try again.");
+      }
+      if (response.ok || response.status === 409) startRefresh(() => router.refresh());
+    } catch {
+      setError("Couldn’t reach albumlog. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="grid gap-6">
+      <header className="flex flex-wrap items-end justify-between gap-3.5">
+        <div>
+          <h1 className="admin-display text-5xl leading-none md:text-[3.5rem]">Dashboard</h1>
+          <p className="mt-1.5 text-muted-foreground">
+            {pendingReview.length === 0 ? "Review inbox is clear"
+              : `${pendingReview.length} ${pendingReview.length === 1 ? "album" : "albums"} waiting for review`}
+          </p>
+        </div>
+        {nextAlbum && (
+          <Button className="h-11" asChild>
+            <Link href={`/admin/albums/${nextAlbum.id}`}>Review next album<ArrowRight aria-hidden /></Link>
+          </Button>
+        )}
+      </header>
+
+      <WorkerStrip summary={jobsSummary} artworkCount={pendingArtistArtwork.length} />
+      <div role="status" className={cn("text-sm text-[var(--admin-green)]", !status && "sr-only")}>{status}</div>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,0.53fr)]">
+        <div className="grid gap-7">
+          <DashboardSection title="Pending review" count={pendingReview.length}>
+            {nextAlbum ? (
+              <ul className={cn(panel, "divide-y divide-border overflow-hidden")}>
+                {pendingReview.map((album) => <PendingReviewRow key={album.id} album={album} />)}
+              </ul>
+            ) : <EmptyQueue>No albums are waiting for review.</EmptyQueue>}
+          </DashboardSection>
+
+          <DashboardSection title="In progress" count={inProgress.length}>
+            {inProgress.length ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                {inProgress.map((album) => (
+                  <ListeningCard
+                    key={album.id}
+                    album={album}
+                    playback={jobsSummary.live ? jobsSummary.playback : null}
+                    disabled={busy || refreshing}
+                    publish={() => decide(`/api/admin/albums/${album.id}/publish`, `${album.title} moved to Pending review.`)}
+                  />
+                ))}
+              </div>
+            ) : <EmptyQueue>No listens are being tracked.</EmptyQueue>}
+          </DashboardSection>
+        </div>
+
+        <DashboardSection title="Artist artwork" count={pendingArtistArtwork.length}>
+          {pendingArtistArtwork.length ? (
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
+              {pendingArtistArtwork.map((artist) => (
+                <ArtworkDiff
+                  key={artist.id}
+                  artist={artist}
+                  disabled={busy || refreshing}
+                  choose={(action) => decide(
+                    `/api/admin/artists/${artist.id}/artwork`,
+                    action === "approve" ? `Approved new artwork for ${artist.name}.` : `Kept current artwork for ${artist.name}.`,
+                    { action, pendingImageUrl: artist.pendingImageUrl },
+                  )}
+                />
+              ))}
+            </div>
+          ) : <EmptyQueue>No artwork changes to review.</EmptyQueue>}
+        </DashboardSection>
+      </div>
+    </div>
+  );
+}
