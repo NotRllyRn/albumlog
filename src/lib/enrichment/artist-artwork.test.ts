@@ -4,12 +4,14 @@ import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { getDatabase } from "@/db";
-import { appSettings, artists, jobs } from "@/db/schema";
+import { albumArtists, albums, appSettings, artists, jobs } from "@/db/schema";
 import { saveArtist } from "@/lib/admin-cms";
 import { SpotifyClient, SpotifyError } from "@/lib/spotify";
 
-import { checkArtistArtworkUpdates, runDailyArtistArtworkCheck } from "./artist-artwork";
-import { fetchSpotifyArtistImage, findSpotifyArtistArtwork } from "./spotify-artwork";
+import {
+  backfillMissingArtistArtwork, backfillMissingArtistSpotifyIds, checkArtistArtworkUpdates, runDailyArtistArtworkCheck,
+} from "./artist-artwork";
+import { fetchSpotifyArtistImage, findSpotifyArtistArtwork, resolveSpotifyArtistArtwork } from "./spotify-artwork";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -96,6 +98,165 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
       await pool.end();
       vi.unstubAllEnvs();
     }
+  });
+
+  describe("artist backfill", () => {
+    const albumIds: string[] = [];
+    const imagePath = "/media/artist.webp";
+    const requestDelayMs = 0;
+
+    async function linkReviewedAlbum(artistId: string) {
+      const { db } = connection();
+      const slug = randomUUID();
+      const [album] = await db.insert(albums).values({
+        slug, title: slug, status: "reviewed", spotifyId: slug.replaceAll("-", ""),
+      }).returning();
+      albumIds.push(album.id);
+      await db.insert(albumArtists).values({ albumId: album.id, artistId, position: 0 });
+      return album;
+    }
+
+    function spotifyAlbum(id: string, credits: { id: string; name: string }[]) {
+      return { id, name: id, album_type: "album" as const, artists: credits, images: [], total_tracks: 0, tracks: [] };
+    }
+
+    afterEach(async () => {
+      const { db } = connection();
+      await db.delete(albums).where(inArray(albums.id, albumIds.splice(0)));
+      const ids = artistIds.splice(0);
+      await db.delete(artists).where(inArray(artists.id, ids));
+      await db.delete(appSettings).where(inArray(appSettings.key,
+        ids.flatMap((id) => ["artist_artwork_miss:" + id, "artist_spid_miss:" + id])));
+    });
+
+    it("fills missing artwork from a linked album and skips artists with images or locks", async () => {
+      const { db } = connection();
+      const missing = await seedArtist({ spotifyId: null, imageUrl: null, pendingImageUrl: original });
+      const album = await linkReviewedAlbum(missing.id);
+      await Promise.all([
+        seedArtist(),
+        seedArtist({ imageUrl: null, imagePath }),
+        seedArtist({ imageUrl: null, lockedFields: { image: true } }),
+      ]);
+      const getAlbum = vi.fn(async (id: string) => spotifyAlbum(id, [{ id: "resolvedArtist", name: missing.name }]));
+      const getArtist = vi.fn(async () => ({ images: [{ url: replacement }] }));
+      const searchArtists = vi.fn(async () => []);
+      const resolveArtwork: typeof resolveSpotifyArtistArtwork = (artist, _spotify, linkedIds) =>
+        resolveSpotifyArtistArtwork(artist, { getAlbum, getArtist, searchArtists }, linkedIds);
+      const storeRemoteImage = vi.fn(async () => imagePath);
+      await backfillMissingArtistArtwork(db, { requestDelayMs, resolveArtwork, storeRemoteImage });
+
+      expect(getAlbum).toHaveBeenCalledExactlyOnceWith(album.spotifyId);
+      expect(getArtist).toHaveBeenCalledExactlyOnceWith("resolvedArtist");
+      expect(searchArtists).not.toHaveBeenCalled();
+      expect(storeRemoteImage).toHaveBeenCalledExactlyOnceWith(replacement);
+      const [saved] = await db.select().from(artists).where(eq(artists.id, missing.id));
+      expect(saved).toMatchObject({
+        imagePath, imageUrl: replacement, spotifyId: "resolvedArtist", pendingImageUrl: null, pendingImageDetectedAt: null,
+      });
+    });
+
+    it("records misses, skips them during cooldown and retries them after expiry", async () => {
+      const { db } = connection();
+      const missing = await seedArtist({ imageUrl: null });
+      const key = "artist_artwork_miss:" + missing.id;
+      const resolveArtwork = vi.fn(async () => ({ imageUrl: null, spotifyId: null }));
+      const storeRemoteImage = vi.fn(async () => imagePath);
+      const options = { requestDelayMs, resolveArtwork, storeRemoteImage };
+
+      await backfillMissingArtistArtwork(db, options);
+      const [miss] = await db.select().from(appSettings).where(eq(appSettings.key, key));
+      expect(miss?.updatedAt).toBeInstanceOf(Date);
+      await backfillMissingArtistArtwork(db, options);
+      expect(resolveArtwork).toHaveBeenCalledTimes(1);
+      expect(storeRemoteImage).not.toHaveBeenCalled();
+
+      await db.update(appSettings).set({ updatedAt: sql`now() - interval '15 days'` }).where(eq(appSettings.key, key));
+      await backfillMissingArtistArtwork(db, { ...options, resolveArtwork: async () => ({
+        imageUrl: replacement, spotifyId: null,
+      }) });
+      expect(storeRemoteImage).toHaveBeenCalledExactlyOnceWith(replacement);
+      expect(await db.select().from(appSettings).where(eq(appSettings.key, key))).toEqual([]);
+    });
+
+    it("caps the batch and prioritizes artists with reviewed albums", async () => {
+      const { db } = connection();
+      await seedArtist({ imageUrl: null });
+      const reviewed = await seedArtist({ imageUrl: null });
+      await linkReviewedAlbum(reviewed.id);
+      const resolveArtwork = vi.fn(async () => ({ imageUrl: null, spotifyId: null }));
+      await backfillMissingArtistArtwork(db, { batchSize: 1, requestDelayMs, resolveArtwork });
+      expect(resolveArtwork).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: reviewed.id }), undefined, []);
+    });
+
+    it("honors Retry-After and stops the batch if the retry fails", async () => {
+      const { db } = connection();
+      await seedArtist({ imageUrl: null });
+      const limited = await seedArtist({ imageUrl: null });
+      await linkReviewedAlbum(limited.id);
+      let retryAt = 0;
+      let retriedAt = 0;
+      const resolveArtwork = vi.fn(async () => {
+        if (retryAt) {
+          retriedAt = Date.now();
+          throw new SpotifyError("Still limited.", 429, retryAt);
+        }
+        retryAt = Date.now() + 20;
+        throw new SpotifyError("Try later.", 429, retryAt);
+      });
+      await backfillMissingArtistArtwork(db, { requestDelayMs, resolveArtwork });
+      expect(retriedAt).toBeGreaterThanOrEqual(retryAt);
+      expect(resolveArtwork.mock.calls).toHaveLength(2);
+      for (const call of [1, 2]) {
+        expect(resolveArtwork).toHaveBeenNthCalledWith(call, expect.objectContaining({ id: limited.id }), undefined, []);
+      }
+      expect(await db.select().from(appSettings).where(eq(appSettings.key, "artist_artwork_miss:" + limited.id))).toEqual([]);
+    });
+
+    it("fills a missing Spotify ID on an artist with an existing picture using matching album credits", async () => {
+      const { db } = connection();
+      const unlinked = await seedArtist({ spotifyId: null });
+      const artist = await seedArtist({ name: " Café ", spotifyId: null });
+      const album = await linkReviewedAlbum(artist.id);
+      const getAlbum = vi.fn(async (id: string) => spotifyAlbum(id, [
+        { id: "anotherArtist", name: "Another artist" },
+        { id: "resolvedArtist", name: "CAFE\u0301" },
+      ]));
+      await backfillMissingArtistSpotifyIds(db, { requestDelayMs, spotify: { getAlbum } });
+
+      expect(getAlbum).toHaveBeenCalledExactlyOnceWith(album.spotifyId);
+      const [saved] = await db.select().from(artists).where(eq(artists.id, artist.id));
+      expect(saved).toMatchObject({ spotifyId: "resolvedArtist", imageUrl: original });
+      const [skipped] = await db.select().from(artists).where(eq(artists.id, unlinked.id));
+      expect(skipped.spotifyId).toBeNull();
+    });
+
+    it("cools down Spotify ID misses and duplicate IDs while saving other artists", async () => {
+      const { db } = connection();
+      const owner = await seedArtist({ spotifyId: "ownedId" });
+      const duplicate = await seedArtist({ spotifyId: null });
+      const unmatched = await seedArtist({ spotifyId: null });
+      const matched = await seedArtist({ spotifyId: null });
+      const [duplicateAlbum, unmatchedAlbum] = await Promise.all([
+        linkReviewedAlbum(duplicate.id), linkReviewedAlbum(unmatched.id), linkReviewedAlbum(matched.id),
+      ]);
+      const getAlbum = vi.fn(async (id: string) => spotifyAlbum(id, id === duplicateAlbum.spotifyId
+        ? [{ id: "ownedId", name: duplicate.name }]
+        : id === unmatchedAlbum.spotifyId
+          ? [{ id: "other1", name: "Other 1" }, { id: "other2", name: "Other 2" }]
+          : [{ id: "newId", name: matched.name }]));
+      const options = { requestDelayMs, spotify: { getAlbum } };
+      await backfillMissingArtistSpotifyIds(db, options);
+      const rows = await db.select().from(artists).where(inArray(artists.id, [owner.id, duplicate.id, unmatched.id, matched.id]));
+      expect(new Map(rows.map((row) => [row.id, row.spotifyId]))).toEqual(new Map([
+        [owner.id, "ownedId"], [duplicate.id, null], [unmatched.id, null], [matched.id, "newId"],
+      ]));
+      const keys = [duplicate.id, unmatched.id].map((id) => "artist_spid_miss:" + id);
+      const misses = await db.select().from(appSettings).where(inArray(appSettings.key, keys));
+      expect(misses.map(({ key }) => key).sort()).toEqual(keys.sort());
+      await backfillMissingArtistSpotifyIds(db, options);
+      expect(getAlbum).toHaveBeenCalledTimes(3);
+    });
   });
 
   it("queues changed images once and skips locked, missing, and unchanged images", async () => {

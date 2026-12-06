@@ -3,6 +3,30 @@ import { getSpotifyClient, isSpotifyError, type SpotifyClient } from "@/lib/spot
 
 import { httpsUrl, providerText } from "./provider-utils";
 
+type ArtistIdentity = { spotifyId: string | null; name: string };
+
+export async function* linkedSpotifyArtistIds(
+  artist: ArtistIdentity,
+  spotify: Pick<SpotifyClient, "getAlbum">,
+  linkedAlbumSpotifyIds: string[],
+) {
+  const exactName = artist.name.trim().normalize("NFC").toLowerCase();
+  for (const albumSpotifyId of linkedAlbumSpotifyIds.slice(0, 5)) {
+    if (!/^[0-9a-z]+$/i.test(albumSpotifyId)) continue;
+    try {
+      const album = await spotify.getAlbum(albumSpotifyId);
+      const credits = album?.artists ?? [];
+      const matched = credits.find((credit) =>
+        providerText(credit?.name)?.normalize("NFC").toLowerCase() === exactName,
+      ) ?? (credits.length === 1 ? credits[0] : undefined);
+      if (matched?.id && /^[0-9a-z]+$/i.test(matched.id)) yield matched.id;
+    } catch (error) {
+      if (isSpotifyError(error) && error.status === 404) continue;
+      throw error;
+    }
+  }
+}
+
 function largestImage(artist: Awaited<ReturnType<SpotifyClient["getArtist"]>>) {
   if (!Array.isArray(artist?.images)) return null;
   return [...artist.images].sort((left, right) => (right?.width ?? 0) - (left?.width ?? 0))
@@ -15,7 +39,7 @@ export async function fetchSpotifyArtistImage(spotifyId: string, spotify?: Pick<
 }
 
 export async function findSpotifyArtistArtwork(
-  artist: { spotifyId: string | null; name: string },
+  artist: ArtistIdentity,
   spotify: Pick<SpotifyClient, "getArtist" | "searchArtists"> & Partial<Pick<SpotifyClient, "getAlbum">> = getSpotifyClient(),
   linkedAlbumSpotifyIds: string[] = [],
 ): Promise<string | null> {
@@ -24,7 +48,7 @@ export async function findSpotifyArtistArtwork(
 }
 
 export async function resolveSpotifyArtistArtwork(
-  artist: { spotifyId: string | null; name: string },
+  artist: ArtistIdentity,
   spotify: Pick<SpotifyClient, "getArtist" | "searchArtists"> & Partial<Pick<SpotifyClient, "getAlbum">> = getSpotifyClient(),
   linkedAlbumSpotifyIds: string[] = [],
 ): Promise<{ imageUrl: string | null; spotifyId: string | null }> {
@@ -44,23 +68,9 @@ export async function resolveSpotifyArtistArtwork(
 
   // Prefer resolving the exact Spotify artist ID from the artist's linked albums instead of guessing by name.
   if (spotify.getAlbum && linkedAlbumSpotifyIds.length > 0) {
-    for (const albumSpotifyId of linkedAlbumSpotifyIds.slice(0, 5)) {
-      if (!/^[0-9a-z]+$/i.test(albumSpotifyId)) continue;
-      try {
-        const album = await spotify.getAlbum(albumSpotifyId);
-        const credits = album?.artists ?? [];
-        const matched = credits.find((credit) =>
-          providerText(credit?.name)?.normalize("NFC").toLowerCase() === exactName,
-        ) ?? (credits.length === 1 ? credits[0] : undefined);
-        const id = matched?.id && /^[0-9a-z]+$/i.test(matched.id) ? matched.id : null;
-        if (id) {
-          const found = await lookupById(id);
-          if (found.imageUrl || found.spotifyId) return found;
-        }
-      } catch (error) {
-        if (isSpotifyError(error) && error.status === 404) continue;
-        throw error;
-      }
+    for await (const id of linkedSpotifyArtistIds(artist, { getAlbum: spotify.getAlbum.bind(spotify) }, linkedAlbumSpotifyIds)) {
+      const found = await lookupById(id);
+      if (found.imageUrl || found.spotifyId) return found;
     }
   }
 
