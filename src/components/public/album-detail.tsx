@@ -267,7 +267,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
               <span className="fav-badge"><Star aria-hidden="true" fill="currentColor" /> Favorite</span>
             )}
             {detail
-              ? <LikeButton key={album.id} albumId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
+              ? <LikeButton key={album.id} targetType="album" targetId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
               : <span className="like-btn is-placeholder" aria-hidden="true" />}
           </div>
         </div>

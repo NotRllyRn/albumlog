@@ -31,10 +31,10 @@ export function CoverArt({ album, artists, eager = false, sizes }: {
   if (!src || failed === src) {
     const hue = albumHue(album.slug);
     return (
-      <div className="cover-fallback" style={{ "--hue": hue } as React.CSSProperties} aria-hidden="true">
+      <span className="cover-fallback" style={{ "--hue": hue } as React.CSSProperties} aria-hidden="true">
         <span className="cover-fallback-title">{album.title}</span>
         <span className="cover-fallback-artist">{artistLine(artists)}</span>
-      </div>
+      </span>
     );
   }
   return (

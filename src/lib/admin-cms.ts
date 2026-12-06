@@ -71,7 +71,8 @@ export async function listAlbums({
   );
   const [items, total] = await Promise.all([
     db.select({
-      ...adminAlbumFields, lockedFields: albums.lockedFields, hidden: albums.hidden,
+      ...adminAlbumFields, slug: albums.slug, rating: albums.rating, releaseYear: albums.releaseYear,
+      lockedFields: albums.lockedFields, hidden: albums.hidden,
     }).from(albums).where(where).orderBy(desc(albums.updatedAt), asc(albums.id)).limit(limit).offset((page - 1) * limit),
     db.$count(albums, where),
   ]);

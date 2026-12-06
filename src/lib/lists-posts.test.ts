@@ -7,13 +7,15 @@ import * as adminList from "@/app/api/admin/lists/[id]/route";
 import * as adminLists from "@/app/api/admin/lists/route";
 import * as adminPost from "@/app/api/admin/posts/[id]/route";
 import * as adminPosts from "@/app/api/admin/posts/route";
+import { POST as previewPost } from "@/app/api/admin/posts/preview/route";
 import { GET as getList } from "@/app/api/lists/[slug]/route";
 import { GET as getLists } from "@/app/api/lists/route";
 import { GET as getPost } from "@/app/api/posts/[slug]/route";
 import { GET as getPosts } from "@/app/api/posts/route";
 import { getDatabase } from "@/db";
-import { albumArtists, albums, artists } from "@/db/schema";
-import { parseAlbumEmbeds } from "@/lib/lists-posts";
+import { albumArtists, albums, artists, likes } from "@/db/schema";
+import { getPublicListArchive, getPublicPostArchive } from "@/lib/lists-posts";
+import { parseAlbumEmbeds } from "@/lib/post-embeds";
 
 const { auth } = vi.hoisted(() => ({ auth: { signedIn: false } }));
 vi.mock("@/lib/auth", async (importOriginal) => {
@@ -145,6 +147,7 @@ describe.skipIf(!dbUrl)("list and post routes with PostgreSQL", () => {
     const publicRequest = () => request("GET", "lists/staff-picks");
     expect((await getList(publicRequest(), slug)).status).toBe(404);
     expect(await (await getLists()).json()).toEqual({ lists: [] });
+    expect(await getPublicListArchive()).toEqual([]);
     expect(await (await adminLists.GET(request("GET", "admin/lists"))).json()).toMatchObject({ lists: [{ id: list.id }] });
 
     expect((await adminList.PATCH(adminRequest("PATCH", { title: "Changed", items: [{ albumId: randomUUID(), position: 0 }] }), context))
@@ -159,6 +162,9 @@ describe.skipIf(!dbUrl)("list and post routes with PostgreSQL", () => {
         { blurb: "Archive pick", album: { slug: "archive-album", artists: [{ slug: "artist" }] } },
       ],
     });
+    expect(await getPublicListArchive()).toMatchObject([{
+      albumCount: 2, covers: [{ slug: "queue-album" }, { slug: "archive-album" }],
+    }]);
     const replaced = await adminList.PATCH(adminRequest("PATCH", { items: [{ albumId: visible.id, position: 7 }] }), context);
     expect(await replaced.json()).toMatchObject({ list: { items: [{ albumId: visible.id, position: 7, blurb: null }] } });
     expect(await (await adminList.DELETE(adminRequest("DELETE"), context)).json()).toEqual({ deleted: true });
@@ -192,6 +198,16 @@ describe.skipIf(!dbUrl)("list and post routes with PostgreSQL", () => {
       bodyMd, excerpt: "Intro", embeddedAlbums: { visible: { id: content[0].id } }, visitorLiked: false, likeCount: 0,
     });
     expect(Object.keys(result.embeddedAlbums)).toEqual(["visible"]);
+    const preview = await previewPost(request("POST", "admin/posts/preview", { slugs: ["visible", "hidden", "missing"] }));
+    expect(await preview.json()).toMatchObject({ albums: [{ slug: "visible" }] });
+
+    await db.insert(likes).values([
+      { postId: post.id, visitorHash: "visitor-one" },
+      { postId: post.id, visitorHash: "visitor-two" },
+      { postId: created.find(({ post: candidate }) => candidate.id !== post.id)!.post.id, visitorHash: "visitor-one" },
+      { albumId: content[0].id, visitorHash: "visitor-one" },
+    ]);
+    expect(await getPublicPostArchive()).toMatchObject([{ id: post.id, likeCount: 2 }]);
     const index = await (await getPosts()).json();
     expect(index.posts).toHaveLength(1);
     expect(index.posts[0]).toMatchObject({ id: post.id, excerpt: "Intro" });

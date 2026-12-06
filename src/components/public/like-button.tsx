@@ -13,12 +13,12 @@ export function bootstrapVisitor() {
   return visitorBootstrap;
 }
 
-async function toggleAlbumLike(albumId: string): Promise<{ liked: boolean; count: number }> {
+async function toggleLike(targetType: "album" | "post", targetId: string): Promise<{ liked: boolean; count: number }> {
   for (let attempt = 0; ; attempt++) {
     const response = await fetch("/api/likes", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ albumId }),
+      body: JSON.stringify(targetType === "album" ? { albumId: targetId } : { postId: targetId }),
     });
     // 409 means the server just set the visitor cookie; the retry carries it.
     if (response.status === 409 && attempt === 0) continue;
@@ -28,14 +28,15 @@ async function toggleAlbumLike(albumId: string): Promise<{ liked: boolean; count
   }
 }
 
-export function LikeButton({ albumId, liked: initialLiked, count: initialCount }: {
-  albumId: string; liked: boolean; count: number;
+export function LikeButton({ targetId, targetType, liked: initialLiked, count: initialCount }: {
+  targetType: "album" | "post"; targetId: string; liked: boolean; count: number;
 }) {
-  const [state, setState] = useState({ albumId, liked: initialLiked, count: initialCount });
+  const key = `${targetType}:${targetId}`;
+  const [state, setState] = useState({ key, liked: initialLiked, count: initialCount });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (state.albumId !== albumId) setState({ albumId, liked: initialLiked, count: initialCount });
+  if (state.key !== key) setState({ key, liked: initialLiked, count: initialCount });
 
   useEffect(() => {
     void bootstrapVisitor();
@@ -47,11 +48,11 @@ export function LikeButton({ albumId, liked: initialLiked, count: initialCount }
     setPending(true);
     setError(null);
     // Optimistic update; the server count replaces it when it answers.
-    setState({ albumId, liked: !previous.liked, count: Math.max(0, previous.count + (previous.liked ? -1 : 1)) });
+    setState({ key, liked: !previous.liked, count: Math.max(0, previous.count + (previous.liked ? -1 : 1)) });
     try {
       await bootstrapVisitor();
-      const next = await toggleAlbumLike(albumId);
-      setState({ albumId, ...next });
+      const next = await toggleLike(targetType, targetId);
+      setState({ key, ...next });
     } catch (caught) {
       setState(previous);
       setError(caught instanceof Error ? caught.message : "Couldn't save your like.");
@@ -64,7 +65,7 @@ export function LikeButton({ albumId, liked: initialLiked, count: initialCount }
     <span className="like-wrap">
       <button
         type="button" className="like-btn" aria-pressed={state.liked} onClick={toggle} aria-busy={pending}
-        aria-label={`${state.liked ? "Unlike" : "Like"} this album, ${state.count} ${state.count === 1 ? "like" : "likes"}`}
+        aria-label={`${state.liked ? "Unlike" : "Like"} this ${targetType}, ${state.count} ${state.count === 1 ? "like" : "likes"}`}
       >
         <Heart aria-hidden="true" fill={state.liked ? "currentColor" : "none"} />
         <span>{state.liked ? "Liked" : "Like"}</span>
