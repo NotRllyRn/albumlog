@@ -1,13 +1,14 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
-import { artists } from "@/db/schema";
+import { albumArtists, albums, artists } from "@/db/schema";
 import { isRecordId } from "@/lib/admin-dashboard";
 import { guardCms, invalidId, readCmsInput, CmsError, type IdContext } from "@/lib/cms-api";
 import { downloadImage } from "@/lib/enrichment/media-download";
-import { findSpotifyArtistArtwork } from "@/lib/enrichment/spotify-artwork";
+import { resolveSpotifyArtistArtwork } from "@/lib/enrichment/spotify-artwork";
 import { mediaUrl } from "@/lib/media-path";
+import { getSpotifyClient } from "@/lib/spotify";
 import { spotifyAdminResponse } from "@/lib/spotify-admin";
 
 const input = z.discriminatedUnion("apply", [
@@ -37,7 +38,16 @@ export async function POST(request: Request, { params }: IdContext) {
     const changed = () => new CmsError("Artist artwork changed. Fetch artwork again to review the latest version.", 409);
     if (body.apply && body.revision !== artist.revision) throw changed();
 
-    const candidateUrl = await findSpotifyArtistArtwork(artist);
+    const linkedAlbums = artist.spotifyId ? [] : await db.select({ spotifyId: albums.spotifyId })
+      .from(albumArtists)
+      .innerJoin(albums, eq(albumArtists.albumId, albums.id))
+      .where(and(eq(albumArtists.artistId, id), isNotNull(albums.spotifyId)))
+      .orderBy(desc(albums.lastListenedAt), desc(albums.updatedAt))
+      .limit(5);
+    const linkedSpotifyIds = linkedAlbums.flatMap((row) => row.spotifyId ? [row.spotifyId] : []);
+
+    const resolved = await resolveSpotifyArtistArtwork(artist, getSpotifyClient(), linkedSpotifyIds);
+    const candidateUrl = resolved.imageUrl;
     if (!candidateUrl) throw new CmsError("No Spotify artwork found for this artist.", 404);
     if (body.apply && body.imageUrl !== candidateUrl) throw changed();
     if (!body.apply && (artist.imagePath || artist.imageUrl)) {
@@ -52,11 +62,16 @@ export async function POST(request: Request, { params }: IdContext) {
     if (!imagePath) throw new CmsError("Spotify artwork could not be stored. Try again.", 502);
 
     const [updated] = await db.update(artists).set({
-      imagePath, imageUrl: candidateUrl, pendingImageUrl: null, pendingImageDetectedAt: null, updatedAt: new Date(),
+      imagePath,
+      imageUrl: candidateUrl,
+      ...(!artist.spotifyId && resolved.spotifyId ? { spotifyId: resolved.spotifyId } : {}),
+      pendingImageUrl: null,
+      pendingImageDetectedAt: null,
+      updatedAt: new Date(),
     }).where(and(
       eq(artists.id, id),
       sql`${artists.updatedAt} = ${artist.revision}::timestamptz`,
-    )).returning({ imagePath: artists.imagePath, imageUrl: artists.imageUrl });
+    )).returning({ imagePath: artists.imagePath, imageUrl: artists.imageUrl, spotifyId: artists.spotifyId });
     if (!updated) throw changed();
     return { artist: updated };
   });

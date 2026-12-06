@@ -1,6 +1,7 @@
 "use client";
 
 import { ChevronRight, LockKeyhole, Plus, RefreshCw } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { AdminArtwork } from "@/components/admin/admin-artwork";
@@ -15,7 +16,17 @@ type Artist = Pick<CmsArtist, "id" | "name" | "slug" | "imagePath" | "imageUrl" 
 type Genre = Pick<CmsGenre, "id" | "name" | "slug" | "colorToken">;
 type Item = Artist | Genre;
 type ArtworkPreview = { candidateUrl: string; currentUrl: string | null; revision: string };
-type ArtworkResult = { preview: ArtworkPreview } | { artist: Pick<Artist, "imagePath" | "imageUrl"> };
+type ArtworkResult = { preview: ArtworkPreview } | { artist: Pick<Artist, "imagePath" | "imageUrl" | "spotifyId"> };
+type LinkedAlbum = {
+  id: string; title: string; status: string; releaseYear: number | null;
+  coverPath: string | null; coverUrl: string | null; spotifyId: string | null;
+};
+const albumStatusLabel: Record<string, string> = {
+  reviewed: "Reviewed",
+  pending_review: "Pending review",
+  in_progress: "In progress",
+  listen_to: "Listen-to",
+};
 
 const blankArtist: Artist = {
   id: "", name: "", slug: "", imagePath: null, imageUrl: null, lockedFields: {}, spotifyId: null, mbid: null, lastfmUrl: null,
@@ -53,6 +64,7 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
   const [uploading, setUploading] = useState(false);
   const [fetchingArtwork, setFetchingArtwork] = useState(false);
   const [artworkPreview, setArtworkPreview] = useState<ArtworkPreview | null>(null);
+  const [linkedAlbumsState, setLinkedAlbumsState] = useState<{ artistId: string; items: LinkedAlbum[] } | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const artworkDialog = useRef<HTMLDialogElement>(null);
@@ -69,6 +81,17 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
   useEffect(() => {
     if (artworkPreview) artworkDialog.current?.showModal();
   }, [artworkPreview]);
+
+  const activeArtistId = draft && isArtist(draft) && draft.id ? draft.id : null;
+  const linkedAlbums = activeArtistId && linkedAlbumsState?.artistId === activeArtistId ? linkedAlbumsState.items : null;
+  useEffect(() => {
+    if (!activeArtistId) return;
+    let cancelled = false;
+    cmsRequest<{ albums?: LinkedAlbum[] }>(`/api/admin/artists/${activeArtistId}`, "GET")
+      .then((res) => { if (!cancelled) setLinkedAlbumsState({ artistId: activeArtistId, items: res.albums ?? [] }); })
+      .catch(() => { if (!cancelled) setLinkedAlbumsState({ artistId: activeArtistId, items: [] }); });
+    return () => { cancelled = true; };
+  }, [activeArtistId]);
 
   function select(item: Item | null) {
     setOriginal(item);
@@ -214,6 +237,40 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
                     </Field>
                   ))}
                 </div>
+                {draft.id && (
+                  <div className="space-y-2 border-t border-border pt-3">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <h3 className="text-sm font-semibold">Albums</h3>
+                      <span className="font-mono text-xs text-muted-foreground">
+                        {linkedAlbums === null ? "Loading…" : linkedAlbums.length}
+                      </span>
+                    </div>
+                    {linkedAlbums && linkedAlbums.length > 0 ? (
+                      <ul className="max-h-64 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-background">
+                        {linkedAlbums.map((album) => (
+                          <li key={album.id}>
+                            <Link
+                              href={`/admin/albums/${album.id}`}
+                              className="flex items-center gap-3 px-3 py-2 text-sm hover:bg-muted"
+                            >
+                              <AdminArtwork url={mediaUrl(album.coverPath) ?? album.coverUrl} className="w-9 shrink-0" />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium">{album.title}</div>
+                                <div className="text-xs text-muted-foreground">
+                                  {albumStatusLabel[album.status] ?? album.status}
+                                  {album.releaseYear ? ` · ${album.releaseYear}` : ""}
+                                </div>
+                              </div>
+                              <ChevronRight size={15} className="shrink-0 text-muted-foreground" aria-hidden />
+                            </Link>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : linkedAlbums && (
+                      <p className="text-xs text-muted-foreground">No albums linked to this artist yet.</p>
+                    )}
+                  </div>
+                )}
               </>
             ) : (
               <Field id="genre-color" label="Color token" hint="Use a token name or a hex color.">

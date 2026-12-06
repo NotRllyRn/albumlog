@@ -16,22 +16,58 @@ export async function fetchSpotifyArtistImage(spotifyId: string, spotify?: Pick<
 
 export async function findSpotifyArtistArtwork(
   artist: { spotifyId: string | null; name: string },
-  spotify: Pick<SpotifyClient, "getArtist" | "searchArtists"> = getSpotifyClient(),
-) {
-  if (artist.spotifyId) {
+  spotify: Pick<SpotifyClient, "getArtist" | "searchArtists"> & Partial<Pick<SpotifyClient, "getAlbum">> = getSpotifyClient(),
+  linkedAlbumSpotifyIds: string[] = [],
+): Promise<string | null> {
+  const resolved = await resolveSpotifyArtistArtwork(artist, spotify, linkedAlbumSpotifyIds);
+  return resolved.imageUrl;
+}
+
+export async function resolveSpotifyArtistArtwork(
+  artist: { spotifyId: string | null; name: string },
+  spotify: Pick<SpotifyClient, "getArtist" | "searchArtists"> & Partial<Pick<SpotifyClient, "getAlbum">> = getSpotifyClient(),
+  linkedAlbumSpotifyIds: string[] = [],
+): Promise<{ imageUrl: string | null; spotifyId: string | null }> {
+  const lookupById = async (id: string) => {
     try {
-      return await fetchSpotifyArtistImage(artist.spotifyId, spotify);
+      return { imageUrl: await fetchSpotifyArtistImage(id, spotify), spotifyId: id };
     } catch (error) {
-      if (isSpotifyError(error) && error.status === 404) return null;
+      if (isSpotifyError(error) && error.status === 404) return { imageUrl: null, spotifyId: null };
       throw error;
     }
-  }
+  };
+
+  if (artist.spotifyId) return lookupById(artist.spotifyId);
 
   const name = artist.name.trim();
   const exactName = name.normalize("NFC").toLowerCase();
+
+  // Prefer resolving the exact Spotify artist ID from the artist's linked albums instead of guessing by name.
+  if (spotify.getAlbum && linkedAlbumSpotifyIds.length > 0) {
+    for (const albumSpotifyId of linkedAlbumSpotifyIds.slice(0, 5)) {
+      if (!/^[0-9a-z]+$/i.test(albumSpotifyId)) continue;
+      try {
+        const album = await spotify.getAlbum(albumSpotifyId);
+        const credits = album?.artists ?? [];
+        const matched = credits.find((credit) =>
+          providerText(credit?.name)?.normalize("NFC").toLowerCase() === exactName,
+        ) ?? (credits.length === 1 ? credits[0] : undefined);
+        const id = matched?.id && /^[0-9a-z]+$/i.test(matched.id) ? matched.id : null;
+        if (id) {
+          const found = await lookupById(id);
+          if (found.imageUrl || found.spotifyId) return found;
+        }
+      } catch (error) {
+        if (isSpotifyError(error) && error.status === 404) continue;
+        throw error;
+      }
+    }
+  }
+
   const matches = (await spotify.searchArtists(name)).filter((result) =>
     providerText(result?.name)?.normalize("NFC").toLowerCase() === exactName,
   );
   if (matches.length > 1) throw new CmsError("Multiple Spotify artists have this name. Set the Spotify ID and try again.", 409);
-  return largestImage(matches[0] ?? null);
+  const picked = matches[0] ?? null;
+  return { imageUrl: largestImage(picked), spotifyId: picked?.id ?? null };
 }
