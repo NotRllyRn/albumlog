@@ -67,7 +67,7 @@ export function AlbumDialog({ album, detail, error, onClose, returnFocus, links,
     >
       {error ? (
         <div className="dialog-error" role="alert">
-          <p>{error}</p>
+          <p id="album-dialog-title">{error}</p>
           <button type="button" className="btn-secondary close-btn" onClick={onClose}>Back to the crate</button>
         </div>
       ) : (

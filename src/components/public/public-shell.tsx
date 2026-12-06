@@ -126,6 +126,17 @@ export function PublicShell({ children }: { children: ReactNode }) {
       )}
 
       <main id="main" className="site-main">{children}</main>
+      <footer className="site-footer">
+        <div className="site-footer-inner">
+          <div className="footer-brand">
+            <Wordmark />
+            <p>Every record played, rated out of ten, and logged.</p>
+          </div>
+          <nav className="footer-nav" aria-label="Footer">
+            {publicNav.map(({ href, label }) => <Link key={href} href={href} className="footer-link">{label}</Link>)}
+          </nav>
+        </div>
+      </footer>
     </div>
   );
 }

@@ -1,14 +1,16 @@
 "use client";
 
 import { Star } from "lucide-react";
-import { memo, useSyncExternalStore } from "react";
+import { memo, useSyncExternalStore, type CSSProperties } from "react";
 
 import { CoverArt, VinylDisc, artistLine } from "@/components/public/cover-art";
 import type { CatalogAlbum } from "@/components/public/types";
 import { formatRating } from "@/lib/catalog-filters";
 
-// Lane counts must match the .crate-grid breakpoints in public.css.
-const laneQueries = [["(max-width: 640px)", 3], ["(max-width: 1180px)", 5]] as const;
+// Lane counts must match the .crate breakpoints in public.css.
+const laneQueries = [
+  ["(max-width: 639px)", 2], ["(max-width: 959px)", 3], ["(max-width: 1199px)", 4], ["(max-width: 1679px)", 5],
+] as const;
 
 function readLanes() {
   return laneQueries.find(([query]) => window.matchMedia(query).matches)?.[1] ?? 7;
@@ -31,10 +33,12 @@ export function statusLabel(album: CatalogAlbum) {
 
 type SleeveState = "lifted" | "picked" | "pushed" | undefined;
 
-const Sleeve = memo(function Sleeve({ album, index, state, eager, onLift, onActivate, onBlur }: {
+const Sleeve = memo(function Sleeve({ album, index, state, front, eager, onLift, onActivate, onBlur }: {
   album: CatalogAlbum;
   index: number;
   state: SleeveState;
+  /** Front-most sleeve of its lane: fully exposed, so the art stays clean and the title sits below it. */
+  front: boolean;
   eager: boolean;
   onLift: (index: number, source: "pointer" | "focus") => void;
   onActivate: (index: number, target: HTMLButtonElement) => void;
@@ -44,7 +48,7 @@ const Sleeve = memo(function Sleeve({ album, index, state, eager, onLift, onActi
   const rating = formatRating(album.rating);
   const artists = artistLine(album.artists);
   return (
-    <div className="sleeve-slot" data-state={state} data-queued={album.status === "listen_to" || undefined}>
+    <div className="sleeve-slot" data-state={state} data-front={front || undefined} data-queued={album.status === "listen_to" || undefined}>
       <button
         type="button" className="sleeve" data-album-slug={album.slug}
         aria-label={`${album.title} by ${artists}${album.releaseYear ? `, ${album.releaseYear}` : ""}${status ? ` (${status})` : rating ? `, rated ${rating}` : ""}`}
@@ -58,7 +62,8 @@ const Sleeve = memo(function Sleeve({ album, index, state, eager, onLift, onActi
           <CoverArt album={album} artists={album.artists} eager={eager} />
           <span className="sleeve-spine">
             <span className="spine-title">{album.title}</span>
-            {status ? <span className={`spine-stamp ${album.status === "listen_to" ? "queued" : "pending"}`}>{status}</span>
+            {album.status === "listen_to" ? <span className="spine-stamp queued">Queued</span>
+              : album.status === "pending_review" ? <span className="spine-dot" title="Pending review" role="img" aria-label="Pending review" />
               : rating && (
                 <span className="spine-rating">
                   {album.favorite && <Star aria-hidden="true" fill="currentColor" />}{rating}
@@ -71,6 +76,12 @@ const Sleeve = memo(function Sleeve({ album, index, state, eager, onLift, onActi
           </span>
         </span>
       </button>
+      {front && (
+        <span className="sleeve-foot" aria-hidden="true">
+          <span className="foot-title">{album.title}</span>
+          <span className="foot-artist">{artists}</span>
+        </span>
+      )}
     </div>
   );
 });
@@ -85,6 +96,7 @@ export function Crate({ albums, lifted, picked, onLift, onActivate, onBlur, onLe
   onLeave: () => void;
 }) {
   const lanes = useLaneCount();
+  const frontFrom = albums.length - lanes;
   const stateOf = (index: number): SleeveState => {
     if (lifted === null) return undefined;
     if (index === lifted) return picked ? "picked" : "lifted";
@@ -95,12 +107,15 @@ export function Crate({ albums, lifted, picked, onLift, onActivate, onBlur, onLe
   return (
     <div className="crate" onPointerLeave={(event) => event.pointerType === "mouse" && onLeave()}>
       <div className="crate-lanes" aria-hidden="true">
-        {Array.from({ length: 7 }, (_, lane) => <div key={lane} className="crate-lane" />)}
+        {Array.from({ length: 7 }, (_, lane) => (
+          // Each lane is only as tall as its own stack, so shorter lanes don't leave empty crate below them.
+          <div key={lane} className="crate-lane" style={{ "--rows": Math.ceil(Math.max(0, albums.length - lane) / lanes) } as CSSProperties} />
+        ))}
       </div>
       <div className="crate-grid">
         {albums.map((album, index) => (
           <Sleeve
-            key={album.id} album={album} index={index} state={stateOf(index)} eager={index < 14}
+            key={album.id} album={album} index={index} state={stateOf(index)} front={index >= frontFrom} eager={index < 14}
             onLift={onLift} onActivate={onActivate} onBlur={onBlur}
           />
         ))}

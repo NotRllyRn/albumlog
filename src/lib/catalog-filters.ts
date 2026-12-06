@@ -53,7 +53,9 @@ function rating(value: string | null) {
 }
 
 function date(value: string | null) {
-  return value && datePattern.test(value) ? value : "";
+  if (!value || !datePattern.test(value) || value.startsWith("0000-")) return "";
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().startsWith(value) ? value : "";
 }
 
 export function filtersFromParams(params: URLSearchParams): CatalogFilters {
@@ -118,4 +120,21 @@ export function formatDuration(ms: number | null | undefined) {
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = String(total % 60).padStart(2, "0");
   return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
+}
+
+const dayFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const monthFormat = new Intl.DateTimeFormat("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+
+/** "Jun 15, 2024" for ISO dates or timestamps; partial release dates ("2024-06", "2024") keep their precision. */
+export function formatDate(value: string | null | undefined) {
+  if (!value) return "";
+  if (/^\d{4}$/.test(value)) return value;
+  const partialMonth = /^\d{4}-\d{2}$/.test(value);
+  const dateOnly = datePattern.test(value);
+  const day = partialMonth ? `${value}-01` : value;
+  if ((partialMonth || dateOnly) && !date(day)) return "";
+  // Stored timestamps carry an offset. Leave other legacy strings as plain text.
+  if (!partialMonth && !dateOnly && !/(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return value;
+  const parsed = new Date(partialMonth || dateOnly ? `${day}T00:00:00Z` : value);
+  return Number.isNaN(parsed.getTime()) ? "" : (partialMonth ? monthFormat : dayFormat).format(parsed);
 }

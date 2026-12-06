@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, Disc3, ExternalLink, Star, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Link2, Star, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
@@ -9,7 +9,7 @@ import { CoverArt, VinylDisc } from "@/components/public/cover-art";
 import { LikeButton } from "@/components/public/like-button";
 import { useReducedMotion } from "@/components/public/theme";
 import type { AlbumDetailData, CatalogAlbum } from "@/components/public/types";
-import { formatDuration, formatRating, releaseTypeLabels } from "@/lib/catalog-filters";
+import { formatDate, formatDuration, formatRating, releaseTypeLabels } from "@/lib/catalog-filters";
 
 const restSheen = { x: 32, y: 26 };
 
@@ -20,12 +20,6 @@ function SleeveStage({ album }: { album: CatalogAlbum }) {
   const motion = useRef({ tx: 0, ty: 0, x: 0, y: 0, gx: restSheen.x, gy: restSheen.y, frame: 0 });
   const reduced = useReducedMotion();
   const [pulled, setPulled] = useState(false);
-  const [pulledFor, setPulledFor] = useState(album.id);
-
-  if (pulledFor !== album.id) {
-    setPulledFor(album.id);
-    setPulled(false);
-  }
 
   useEffect(() => {
     const m = motion.current;
@@ -93,20 +87,27 @@ function SleeveStage({ album }: { album: CatalogAlbum }) {
 }
 
 function formatListen(iso: string) {
-  const date = new Date(iso);
-  return {
-    day: date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }),
-    time: date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" }),
-  };
+  const time = new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+  return { day: formatDate(iso), time };
 }
 
 const sourceLabels: Record<string, string> = { spotify: "Spotify", manual: "Logged by hand", wordpress_import: "Archive import" };
 
-function StatusBadges({ album }: { album: CatalogAlbum }) {
+/** One compact line of facts (`LP · Jun 15, 2024 · 25:30 · 1 spin`) followed by any status pills. */
+function MetaLine({ album, totalMs }: { album: CatalogAlbum; totalMs: number | null | undefined }) {
+  const facts = [
+    releaseTypeLabels[album.releaseType] ?? album.releaseType,
+    formatDate(album.releaseDate) || (album.releaseYear ? String(album.releaseYear) : ""),
+    formatDuration(totalMs),
+    album.listenCount ? `${album.listenCount} ${album.listenCount === 1 ? "spin" : "spins"}` : "",
+  ].filter(Boolean);
   return (
-    <div className="badge-row">
-      <span className="meta-badge">{releaseTypeLabels[album.releaseType] ?? album.releaseType}</span>
-      {album.releaseYear && <span className="meta-badge mono">{album.releaseYear}</span>}
+    <div className="meta-line">
+      <p className="meta-facts">
+        {facts.map((fact, index) => (
+          <span key={index} className="meta-fact">{index > 0 && <span className="meta-sep" aria-hidden="true">·</span>}{fact}</span>
+        ))}
+      </p>
       {album.status === "pending_review" && <span className="meta-badge pending">Pending review</span>}
       {album.status === "listen_to" && <span className="meta-badge queued">Queued</span>}
       {album.unreleased && <span className="meta-badge">Unreleased</span>}
@@ -115,10 +116,36 @@ function StatusBadges({ album }: { album: CatalogAlbum }) {
   );
 }
 
+function CopyLinkButton({ slug }: { slug: string }) {
+  const [message, setMessage] = useState("");
+  const timer = useRef(0);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  async function copyLink() {
+    const url = new URL(`/albums/${encodeURIComponent(slug)}`, window.location.origin).toString();
+    try {
+      await navigator.clipboard.writeText(url);
+      setMessage("Link copied");
+    } catch {
+      setMessage("Copy failed");
+    }
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setMessage(""), 1800);
+  }
+
+  return (
+    <button type="button" className="bar-btn" onClick={copyLink} aria-label="Copy link to album">
+      {message === "Link copied" ? <Check aria-hidden="true" /> : <Link2 aria-hidden="true" />}
+      <span className="bar-btn-label" aria-hidden="true">{message || "Copy link"}</span>
+      <span className="sr-only" role="status">{message}</span>
+    </button>
+  );
+}
+
 function Section({ title, meta, children }: { title: string; meta?: ReactNode; children: ReactNode }) {
   return (
     <section className="detail-section">
-      <h3 className="section-heading">{title}{meta && <span className="section-meta">{meta}</span>}</h3>
+      <h3 className="section-heading"><span className="section-label">{title}</span>{meta && <span className="section-meta">{meta}</span>}</h3>
       {children}
     </section>
   );
@@ -132,7 +159,7 @@ function Tracklist({ tracks }: { tracks: AlbumDetailData["tracks"] }) {
       <ol className="tracklist">
         {discTracks.map((track) => (
           <li key={track.id} className="track" data-highlight={track.highlight || undefined}>
-            <span className="track-num">{track.trackNumber}</span>
+            <span className="track-num">{String(track.trackNumber).padStart(2, "0")}</span>
             <span className="track-name">
               {track.title}
               {track.explicit && <span className="track-explicit" title="Explicit">E</span>}
@@ -196,22 +223,39 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
   onClose?: () => void;
 }) {
   const rating = formatRating(album.rating);
+  const reduced = useReducedMotion();
   const totalMs = detail?.tracks.reduce((sum, track) => sum + (track.durationMs ?? 0), 0) || album.lengthMs;
 
   return (
     <div className="detail-sheet">
-      <div className="detail-stage">
-        {nav && (
-          <div className="stage-top">
-            <button type="button" className="stage-btn" onClick={nav.prev} disabled={!nav.prev} aria-label="Previous album">
-              <ChevronLeft aria-hidden="true" />
-            </button>
-            <button type="button" className="stage-btn" onClick={nav.next} disabled={!nav.next} aria-label="Next album">
-              <ChevronRight aria-hidden="true" />
-            </button>
+      {(nav || onClose) && (
+        <div className="detail-bar">
+          {nav && (
+            <div className="bar-group">
+              <button type="button" className="bar-btn" onClick={nav.prev} disabled={!nav.prev} aria-label="Previous album">
+                <ChevronLeft aria-hidden="true" />
+              </button>
+              <button type="button" className="bar-btn" onClick={nav.next} disabled={!nav.next} aria-label="Next album">
+                <ChevronRight aria-hidden="true" />
+              </button>
+            </div>
+          )}
+          <div className="bar-group bar-end">
+            <CopyLinkButton key={album.slug} slug={album.slug} />
+            <Link className="bar-btn" href={`/albums/${encodeURIComponent(album.slug)}`} aria-label="Open album page">
+              <ArrowUpRight aria-hidden="true" />
+              <span className="bar-btn-label" aria-hidden="true">Open page</span>
+            </Link>
+            {onClose && (
+              <button type="button" className="bar-btn close-btn" onClick={onClose} aria-label="Close album">
+                <X aria-hidden="true" />
+              </button>
+            )}
           </div>
-        )}
-        <SleeveStage album={album} />
+        </div>
+      )}
+      <div className="detail-stage">
+        <SleeveStage key={album.id} album={album} />
         <div className="stage-metrics">
           <div className="rating-block">
             {album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
@@ -223,21 +267,17 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
               <span className="fav-badge"><Star aria-hidden="true" fill="currentColor" /> Favorite</span>
             )}
             {detail
-              ? <LikeButton albumId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
+              ? <LikeButton key={album.id} albumId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
               : <span className="like-btn is-placeholder" aria-hidden="true" />}
           </div>
         </div>
+        {!reduced && <p className="stage-hint">
+          <span className="stage-hint-mouse">Drag or move cursor across sleeve to inspect in 3D</span>
+          <span className="stage-hint-touch">Drag sleeve to inspect in 3D</span>
+        </p>}
       </div>
 
       <div className="detail-body">
-        <div className="detail-head">
-          <StatusBadges album={album} />
-          {onClose && (
-            <button type="button" className="icon-btn close-btn" onClick={onClose} aria-label="Close album">
-              <X aria-hidden="true" />
-            </button>
-          )}
-        </div>
         <h2 id={titleId} className="detail-title">{album.title}</h2>
         <p className="detail-artists">
           {album.artists.map((artist, index) => (
@@ -247,6 +287,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
             </span>
           ))}
         </p>
+        <MetaLine album={album} totalMs={totalMs} />
         {album.genres.length > 0 && (
           <div className="genre-row">
             {album.genres.map((genre) => (
@@ -256,12 +297,6 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
             ))}
           </div>
         )}
-        <dl className="detail-facts">
-          <div><dt>Released</dt><dd>{album.releaseDate || album.releaseYear || "—"}</dd></div>
-          <div><dt>Tracks</dt><dd>{album.totalTracks ?? "—"}</dd></div>
-          <div><dt>Length</dt><dd>{formatDuration(totalMs) || "—"}</dd></div>
-          <div><dt>Listens</dt><dd>{album.listenCount}</dd></div>
-        </dl>
         {album.spotifyUrl?.startsWith("https://") && (
           <a className="text-btn external" href={album.spotifyUrl} target="_blank" rel="noopener noreferrer">
             Open in Spotify <ExternalLink aria-hidden="true" />

@@ -46,7 +46,6 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
     initialAlbum && { album: initialAlbum, detail: initialAlbum, error: null, returnSlug: null },
   );
   const [shownAlbums, setShownAlbums] = useState(data.albums);
-  const details = useRef(new Map<string, AlbumDetailData>(initialAlbum ? [[initialAlbum.slug, initialAlbum]] : []));
   const searchInput = useRef<HTMLInputElement>(null);
   const pickTimer = useRef<number>(0);
 
@@ -128,15 +127,12 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   }, [preview]);
 
   const openAlbum = useCallback((album: CatalogAlbum) => {
-    const cached = details.current.get(album.slug) ?? null;
-    setOpen({ album, detail: cached, error: null, returnSlug: album.slug });
+    setOpen({ album, detail: null, error: null, returnSlug: album.slug });
     setPreview(null);
-    if (cached) return;
     fetch(`/api/albums/${encodeURIComponent(album.slug)}`, { cache: "no-store" })
       .then(async (response) => {
         if (!response.ok) throw new Error(response.status === 404 ? "This record is no longer in the crate." : "The sleeve didn't load.");
         const detail: AlbumDetailData = await response.json();
-        details.current.set(album.slug, detail);
         setOpen((current) => current?.album.slug === album.slug ? { ...current, album: detail, detail } : current);
       })
       .catch((error: Error) => {
@@ -247,7 +243,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
               {catalogSorts.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
             </select>
           </label>
-          <button type="button" className="ctrl-btn flip-btn" onClick={flipPick} disabled={!data.total}>
+          <button type="button" className="ctrl-btn flip-btn" onClick={flipPick} disabled={loading || !data.total}>
             <Dices aria-hidden="true" /> Flip pick
           </button>
         </div>
@@ -264,6 +260,9 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
               </>
             )}
           </p>
+          <button type="button" className="ctrl-btn flip-btn" onClick={flipPick} disabled={loading || !data.total}>
+            <Dices aria-hidden="true" /> Flip pick
+          </button>
           <ActiveChips chips={chips} update={update} />
         </div>
       </section>

@@ -49,6 +49,7 @@ export function LikeButton({ albumId, liked: initialLiked, count: initialCount }
     // Optimistic update; the server count replaces it when it answers.
     setState({ albumId, liked: !previous.liked, count: Math.max(0, previous.count + (previous.liked ? -1 : 1)) });
     try {
+      await bootstrapVisitor();
       const next = await toggleAlbumLike(albumId);
       setState({ albumId, ...next });
     } catch (caught) {
