@@ -77,11 +77,68 @@ UPDATE albums SET effnet_vec = %s::vector, clap_vec = %s::vector, mert_vec = %s:
 WHERE id = %s
 """
 
+GENRE_STATE = """
+SELECT NOT COALESCE((locked_fields->>'genres')::boolean, false) AS unlocked,
+       (SELECT count(*) FROM album_genres WHERE album_id = albums.id) AS genre_count
+FROM albums WHERE id = %s
+"""
+
+CANONICAL_GENRES = "SELECT value->'genres' AS names FROM app_settings WHERE key = 'canonical_genres'"
+
+FIND_GENRE_NAME = "SELECT id FROM genres WHERE lower(name) = lower(%s) ORDER BY id LIMIT 1"
+INSERT_GENRE = "INSERT INTO genres (slug, name) VALUES (%s, %s) ON CONFLICT (slug) DO NOTHING RETURNING id"
+FIND_GENRE_SLUG = "SELECT id FROM genres WHERE slug = %s"
+
+INSERT_ALBUM_GENRE = """
+INSERT INTO album_genres (album_id, genre_id, weight, source)
+VALUES (%s, %s, %s, 'discogs_effnet') ON CONFLICT (album_id, genre_id) DO NOTHING
+"""
+
+QUEUE_METADATA_VECTOR = """
+INSERT INTO jobs (type, payload)
+SELECT 'recompute_metadata_vec', jsonb_build_object('albumId', %(album_id)s::text)
+WHERE NOT EXISTS (
+    SELECT 1 FROM jobs WHERE type = 'recompute_metadata_vec'
+      AND status IN ('pending', 'running') AND payload->>'albumId' = %(album_id)s::text
+)
+"""
+
+MAX_AUTO_GENRES = 5
+
 FAIL_JOB = """
 UPDATE jobs SET status = %s::job_status, last_error = %s,
                 run_after = now() + %s * interval '1 second', updated_at = now()
 WHERE id = %s AND attempts = %s AND status = 'running'
 """
+
+
+def save_audio_genres(conn, album_id: UUID, predictions: list[tuple[str, float]]) -> None:
+    from .models import MAX_AUDIO_GENRES, genre_key
+
+    if not predictions:
+        return
+    state = conn.execute(GENRE_STATE, (album_id,)).fetchone()
+    if not state["unlocked"] or state["genre_count"] >= 2:
+        return
+    limit = min(MAX_AUDIO_GENRES, MAX_AUTO_GENRES - state["genre_count"])
+    settings = conn.execute(CANONICAL_GENRES).fetchone()
+    names = settings["names"] if settings else None
+    canonical = {genre_key(name): name for name in names if isinstance(name, str)} if isinstance(names, list) else {}
+    inserted = 0
+    for style, score in predictions:
+        key = genre_key(style)
+        name = canonical.get(key, style)
+        slug = key.replace(" ", "-")[:230].rstrip("-")
+        genre = conn.execute(FIND_GENRE_NAME, (name,)).fetchone()
+        if genre is None:
+            genre = conn.execute(INSERT_GENRE, (slug, name)).fetchone()
+        if genre is None:
+            genre = conn.execute(FIND_GENRE_SLUG, (slug,)).fetchone()
+        inserted += conn.execute(INSERT_ALBUM_GENRE, (album_id, genre["id"], round(score, 4))).rowcount
+        if inserted >= limit:
+            break
+    if inserted:
+        conn.execute(QUEUE_METADATA_VECTOR, {"album_id": album_id})
 
 
 class Worker:
@@ -161,7 +218,8 @@ class Worker:
         clips = asyncio.run(self._fetch_previews(album["title"], album["artist"], tracks))
         if not clips:
             raise ValueError("No usable iTunes or Deezer previews were available")
-        vectors = [str(vector) for vector in self.models.embed_album(clips)]
+        embedding = self.models.embed_album_with_genres(clips)
+        vectors = [str(vector) for vector in embedding.vectors]
 
         with conn.transaction():
             # Check that this attempt still owns the job before saving the album.
@@ -169,6 +227,8 @@ class Worker:
                 return
             if conn.execute(SAVE_VECTORS, (*vectors, album_id)).rowcount != 1:
                 raise ValueError(f"Album {album_id} was removed during embedding")
+            # SAVE_VECTORS holds the album row lock shared with CMS and enrichment.
+            save_audio_genres(conn, album_id, embedding.genres)
 
 
 def main() -> None:

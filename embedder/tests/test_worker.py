@@ -5,6 +5,7 @@ import pytest
 
 from embedder.app import previews, worker
 from embedder.app.config import Settings
+from embedder.app.models import AlbumEmbedding
 
 
 @pytest.fixture
@@ -31,7 +32,9 @@ def queue(monkeypatch):
     monkeypatch.setattr(worker, "psycopg", db)
     monkeypatch.setattr(previews, "fetch_previews", AsyncMock(return_value=[b"clip"]))
     model = MagicMock()
-    model.embed_album.return_value = tuple([1.0] * size for size in (1280, 512, 768))
+    model.embed_album_with_genres.return_value = AlbumEmbedding(
+        tuple([1.0] * size for size in (1280, 512, 768)), [],
+    )
     consumer = worker.Worker(Settings("unused"), model)
     return consumer, conn, statements, results, job, album_id
 
@@ -58,7 +61,7 @@ def test_claim_and_complete_audio_job(queue):
 def test_failed_job_uses_backoff_then_terminal_status(queue, attempt, status, delay):
     consumer, _, statements, _, job, _ = queue
     job["attempts"] = attempt
-    consumer.models.embed_album.side_effect = ValueError("bad audio")
+    consumer.models.embed_album_with_genres.side_effect = ValueError("bad audio")
     assert consumer.process_next()
     assert statements[-1] == (worker.FAIL_JOB, (status, "ValueError: bad audio", delay, job["id"], attempt))
     assert not {worker.COMPLETE_JOB, worker.SAVE_VECTORS}.intersection(dict(statements))
@@ -69,7 +72,7 @@ def test_no_due_jobs_exits_once(queue):
     results[worker.CLAIM_JOB] = None
     consumer.drain()
     assert [sql for sql, _ in statements] == [worker.RECOVER_JOBS, worker.CLAIM_JOB]
-    consumer.models.embed_album.assert_not_called()
+    consumer.models.embed_album_with_genres.assert_not_called()
 
 
 def test_no_previews_retries(queue):
@@ -77,7 +80,7 @@ def test_no_previews_retries(queue):
     previews.fetch_previews.return_value = []
     assert consumer.process_next()
     assert "No usable iTunes or Deezer previews" in dict(statements)[worker.FAIL_JOB][1]
-    consumer.models.embed_album.assert_not_called()
+    consumer.models.embed_album_with_genres.assert_not_called()
 
 
 def test_invalid_payload_is_a_failed_attempt(queue):
@@ -86,3 +89,83 @@ def test_invalid_payload_is_a_failed_attempt(queue):
     assert consumer.process_next()
     assert "payload.albumId" in dict(statements)[worker.FAIL_JOB][1]
     assert worker.FETCH_ALBUM not in dict(statements)
+
+
+@pytest.mark.parametrize("unlocked,count", [(False, 0), (True, 2)])
+def test_audio_genres_skip_locked_or_already_tagged_albums(queue, unlocked, count):
+    consumer, _, statements, results, _, album_id = queue
+    results[worker.GENRE_STATE] = {"unlocked": unlocked, "genre_count": count}
+    consumer.models.embed_album_with_genres.return_value.genres = [("synth-pop", 0.25)]
+    assert consumer.process_next()
+    assert statements[-1] == (worker.GENRE_STATE, (album_id,))
+
+
+def test_audio_genres_reuse_canonical_name_and_queue_metadata(queue):
+    consumer, _, statements, results, _, album_id = queue
+    genre_id = uuid4()
+    results[worker.GENRE_STATE] = {"unlocked": True, "genre_count": 1}
+    results[worker.CANONICAL_GENRES] = {"names": ["Synth Pop"]}
+    results[worker.FIND_GENRE_NAME] = {"id": genre_id}
+    consumer.models.embed_album_with_genres.return_value.genres = [("synth-pop", 0.25556)]
+    assert consumer.process_next()
+    assert statements[-3:] == [
+        (worker.FIND_GENRE_NAME, ("Synth Pop",)),
+        (worker.INSERT_ALBUM_GENRE, (album_id, genre_id, 0.2556)),
+        (worker.QUEUE_METADATA_VECTOR, {"album_id": album_id}),
+    ]
+
+
+@pytest.mark.parametrize("job_status", [None, "pending", "running", "completed"])
+def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
+    import os
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    url = os.environ.get("ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL")
+    if not url:
+        pytest.skip("Requires migrated PostgreSQL")
+    with psycopg.connect(url, row_factory=dict_row, client_encoding="UTF8") as conn, conn.transaction(force_rollback=True):
+        album_id = conn.execute(
+            "INSERT INTO albums (slug, title) VALUES (%s, 'Test Album') RETURNING id", (str(uuid4()),),
+        ).fetchone()["id"]
+        slug = str(uuid4())
+        style = "Test " + slug
+        conn.execute(
+            """INSERT INTO app_settings (key, value)
+               VALUES ('canonical_genres', jsonb_build_object('genres', jsonb_build_array(%s::text)))
+               ON CONFLICT (key) DO UPDATE SET value = excluded.value""", (style,),
+        )
+        genre_id = conn.execute(
+            "INSERT INTO genres (slug, name) VALUES (%s, %s) RETURNING id",
+            ("test-" + slug, style.upper()),
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO album_genres (album_id, genre_id, source) VALUES (%s, %s, 'musicbrainz')",
+            (album_id, genre_id),
+        )
+        if job_status:
+            conn.execute(
+                """INSERT INTO jobs (type, status, payload)
+                   VALUES ('recompute_metadata_vec', %s, jsonb_build_object('albumId', %s::text))""",
+                (job_status, album_id),
+            )
+
+        worker.save_audio_genres(conn, album_id, [(style.lower(), 0.5)])
+        pending = "SELECT status FROM jobs WHERE type = 'recompute_metadata_vec' AND payload->>'albumId' = %s"
+        assert len(conn.execute(pending, (str(album_id),)).fetchall()) == (1 if job_status else 0)
+
+        worker.save_audio_genres(conn, album_id, [(style.lower(), 0.5), ("tech house", 0.22227)])
+        worker.save_audio_genres(conn, album_id, [("rock", 0.99)])
+        rows = conn.execute(
+            """SELECT genres.name, album_genres.source, album_genres.weight
+               FROM album_genres JOIN genres ON genres.id = genre_id
+               WHERE album_id = %s ORDER BY source""", (album_id,),
+        ).fetchall()
+        assert rows == [
+            {"name": "tech house", "source": "discogs_effnet", "weight": pytest.approx(0.2223)},
+            {"name": style.upper(), "source": "musicbrainz", "weight": 1},
+        ]
+        statuses = [row["status"] for row in conn.execute(pending, (str(album_id),))]
+        expected = ["completed", "pending"] if job_status == "completed" else [job_status or "pending"]
+        assert sorted(statuses) == expected

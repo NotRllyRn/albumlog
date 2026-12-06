@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import gc
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from hashlib import sha256
 from math import gcd
 from multiprocessing import get_context
@@ -11,6 +14,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
+from unicodedata import category, normalize
 
 import httpx
 
@@ -30,7 +34,53 @@ MERT_REVISION = "12af15fef9d0ac838c3f475bfbbf26d2060dd4f5"
 SPAWN = get_context("spawn")
 
 
-def mean_pool(vectors: list[np.ndarray], dimensions: int) -> np.ndarray:
+EFFNET_CLASSES = tuple(json.loads(Path(__file__).with_name("discogs_effnet_classes.json").read_text(encoding="utf-8")))
+MAX_AUDIO_GENRES = 3
+
+
+@dataclass
+class AlbumEmbedding:
+    vectors: tuple[list[float], ...]
+    genres: list[tuple[str, float]]
+
+
+def genre_key(name: str) -> str:
+    normalized = normalize("NFKC", name).lower()
+    key = " ".join("".join(char if category(char)[0] in "LMN" else " " for char in normalized).split())
+    if key in {"rnb", "r n b", "r and b"}:
+        return "r b"
+    if key in {"drum bass", "drum n bass"}:
+        return "drum and bass"
+    return key
+
+
+def predict_genres(clip_activations: Sequence[np.ndarray]) -> list[tuple[str, float]]:
+    import numpy as np
+
+    activations = np.asarray(clip_activations, dtype=np.float32)
+    if (activations.ndim != 2 or activations.shape[1] != len(EFFNET_CLASSES)
+            or not np.isfinite(activations).all()):
+        raise ValueError("Expected finite Discogs-EffNet activations")
+    scores = activations.mean(axis=0)
+    predictions = {}
+    for index in np.argsort(-scores, kind="stable"):
+        score = scores[index]
+        if score < np.float32(0.08):
+            break
+        if score < np.float32(0.15) and predictions:
+            break
+        _, _, style = EFFNET_CLASSES[index].partition("---")
+        name = style.strip().lower()
+        key = genre_key(name)
+        if not key or key in predictions:
+            continue
+        predictions[key] = (name, float(score))
+        if score < np.float32(0.15) or len(predictions) == MAX_AUDIO_GENRES:
+            break
+    return list(predictions.values())
+
+
+def mean_pool(vectors: Sequence[np.ndarray], dimensions: int) -> np.ndarray:
     import numpy as np
 
     array = np.asarray(vectors, dtype=np.float32)
@@ -91,6 +141,9 @@ class EffNetEmbedder:
         self.mel = es.TensorflowInputMusiCNN()
 
     def embed_audio(self, audio: np.ndarray) -> np.ndarray:
+        return self.embed_audio_with_activations(audio)[0]
+
+    def embed_audio_with_activations(self, audio: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         import numpy as np
 
         audio = _resample(audio, 16_000)
@@ -102,12 +155,15 @@ class EffNetEmbedder:
         if len(mel) < 128:
             mel = np.pad(mel, ((0, 128 - len(mel)), (0, 0)), mode="edge")
         patches = np.stack([mel[start:start + 128] for start in range(0, len(mel) - 127, 62)])
-        outputs = []
+        activations = []
+        embeddings = []
         for start in range(0, len(patches), 8):
-            outputs.append(self.session.run(
-                ["embeddings"], {"melspectrogram": patches[start:start + 8]},
-            )[0])
-        return np.concatenate(outputs).mean(axis=0)
+            scores, vectors = self.session.run(
+                ["activations", "embeddings"], {"melspectrogram": patches[start:start + 8]},
+            )
+            activations.append(scores)
+            embeddings.append(vectors)
+        return np.concatenate(embeddings).mean(axis=0), np.concatenate(activations).mean(axis=0)
 
 
 class ClapEmbedder:
@@ -193,18 +249,22 @@ def _run_album(connection: Connection, settings: Settings, pcm_clips: list[bytes
 
             clips = [np.frombuffer(pcm, dtype="<f4") for pcm in pcm_clips]
             vectors = []
+            genres = []
             for embedder in (EffNetEmbedder, ClapEmbedder, MertEmbedder):
                 model = embedder(settings)
                 connection.send(("loaded", (embedder.name,)))
                 try:
-                    vectors.append(mean_pool(
-                        [model.embed_audio(clip) for clip in clips], embedder.dimensions,
-                    ).tolist())
+                    if embedder is EffNetEmbedder:
+                        embeddings, activations = zip(*(model.embed_audio_with_activations(clip) for clip in clips))
+                        genres = predict_genres(activations)
+                    else:
+                        embeddings = [model.embed_audio(clip) for clip in clips]
+                    vectors.append(mean_pool(embeddings, embedder.dimensions).tolist())
                 finally:
                     del model
                     gc.collect()
                 connection.send(("loaded", ()))
-            connection.send(("result", tuple(vectors)))
+            connection.send(("result", AlbumEmbedding(tuple(vectors), genres)))
         except Exception as exc:
             connection.send(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -290,13 +350,16 @@ class Models:
             self._unload_text()
 
     def embed_album(self, clips: list[bytes]) -> tuple[list[float], ...]:
+        return self.embed_album_with_genres(clips).vectors
+
+    def embed_album_with_genres(self, clips: list[bytes]) -> AlbumEmbedding:
         with self._lock:
             self._unload_text()
             process, connection = self._start_worker(_run_album, clips)
             try:
-                vectors = self._receive(connection)
+                result = self._receive(connection)
                 process.join(timeout=5)
-                return vectors
+                return result
             finally:
                 _stop_worker(process, connection)
                 self.loaded_models = ()

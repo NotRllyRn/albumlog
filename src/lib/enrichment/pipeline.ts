@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 
 import { albumGenres, albums, genres, tracks } from "@/db/schema";
 import { saveAlbumTracks } from "@/lib/admin-cms";
@@ -42,14 +42,30 @@ const albumFields = {
 type Provider = "spotify" | "lastfm" | "musicbrainz" | "discogs" | "apple_music";
 type Genre = WeightedTag & { source: Provider };
 
+export const MAX_AUTO_GENRES = 5;
+const audioGenreSource = "discogs_effnet";
+const autoGenreSources = ["musicbrainz", "discogs", "lastfm", audioGenreSource];
+
 function collectGenres(source: Provider, group: WeightedTag[] | undefined, allowlist: Map<string, string>) {
   const tags = new Map<string, Genre>();
-  for (const { name: raw, weight } of group ?? []) {
-    const name = canonicalizeGenre(raw, allowlist) ?? raw;
+  for (const { name: raw, weight } of [...(group ?? [])].sort((left, right) => right.weight - left.weight)) {
+    const canonical = canonicalizeGenre(raw, allowlist);
+    if (source === "lastfm" && !canonical) continue;
+    const name = canonical ?? raw;
     const slug = normalizeGenreKey(name).replaceAll(" ", "-").slice(0, 230).replace(/-$/, "");
-    if (slug && weight > (tags.get(slug)?.weight ?? -1)) tags.set(slug, { name, weight, source });
+    if (slug && !tags.has(slug)) tags.set(slug, { name, weight, source });
   }
-  return [...tags].sort(([left], [right]) => left.localeCompare(right));
+  return [...tags].sort(([left, a], [right, b]) =>
+    b.weight - a.weight || (source === "discogs" ? 0 : left.localeCompare(right)));
+}
+
+function selectGenres(...tiers: [string, Genre][][]) {
+  const selected = new Map<string, Genre>();
+  for (const [slug, tag] of tiers.flat()) {
+    if (selected.size >= MAX_AUTO_GENRES) break;
+    if (!selected.has(slug)) selected.set(slug, tag);
+  }
+  return [...selected];
 }
 
 async function saveGenres(tx: Transaction, albumId: string, tags: [string, Genre][]) {
@@ -67,9 +83,21 @@ async function saveGenres(tx: Transaction, albumId: string, tags: [string, Genre
   }
 
   if (links.length) {
+    const selected = new Set(links.map(({ genreId }) => genreId));
+    const existing = await tx.select().from(albumGenres).where(eq(albumGenres.albumId, albumId))
+      .orderBy(desc(albumGenres.weight), albumGenres.genreId);
+    const retainedAudio = existing.filter(({ genreId, source }) => source === audioGenreSource && !selected.has(genreId))
+      .slice(0, MAX_AUTO_GENRES - links.length);
+    for (const { genreId } of retainedAudio) selected.add(genreId);
+    const staleIds = existing.filter(({ genreId, source }) => !selected.has(genreId) && autoGenreSources.includes(source))
+      .map(({ genreId }) => genreId);
+    if (staleIds.length) {
+      await tx.delete(albumGenres).where(and(eq(albumGenres.albumId, albumId), inArray(albumGenres.genreId, staleIds)));
+    }
     await tx.insert(albumGenres).values(links).onConflictDoUpdate({
       target: [albumGenres.albumId, albumGenres.genreId],
       set: { weight: sql`excluded.weight`, source: sql`excluded.source` },
+      setWhere: inArray(albumGenres.source, autoGenreSources),
     });
   }
 }
@@ -123,7 +151,7 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
   const spotifyCover = httpsUrl(spotifyAlbum?.images[0]?.url);
 
   const musicBrainzGenres = collectGenres("musicbrainz", musicBrainzInfo?.genres, allowlist);
-  const needsGenres = !isProviderFieldLocked(album.lockedFields, "genres") && !musicBrainzGenres.length;
+  const needsGenres = !isProviderFieldLocked(album.lockedFields, "genres") && musicBrainzGenres.length < MAX_AUTO_GENRES;
   const coverUnlocked = !isProviderFieldLocked(album.lockedFields, "coverPath");
   const localCover = coverUnlocked && album.coverPath && (!spotifyCover || spotifyCover === album.coverUrl)
     ? await readImage(album.coverPath) : null;
@@ -154,8 +182,7 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
   const fallbackDate = appleInfo?.releaseDate ??
     (discogsInfo?.releaseYear ? String(discogsInfo.releaseYear).padStart(4, "0") : undefined);
   const discogsGenres = collectGenres("discogs", discogsInfo?.tags, allowlist);
-  const tags = musicBrainzGenres.length ? musicBrainzGenres
-    : discogsGenres.length ? discogsGenres : collectGenres("lastfm", lastfmInfo?.tags, allowlist);
+  const tags = selectGenres(musicBrainzGenres, discogsGenres, collectGenres("lastfm", lastfmInfo?.tags, allowlist));
 
   // Recheck identity and locks under the same row lock used by CMS edits, after network I/O.
   const result = await db.transaction(async (tx) => {

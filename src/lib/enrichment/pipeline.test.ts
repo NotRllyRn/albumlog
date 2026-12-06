@@ -71,6 +71,8 @@ describe("metadata providers", () => {
   it("makes no Last.fm or Discogs calls with missing credentials", async () => {
     vi.stubEnv("LASTFM_API_KEY", undefined);
     vi.stubEnv("DISCOGS_TOKEN", undefined);
+    vi.stubEnv("DISCOGS_CONSUMER_KEY", "test-key-without-secret");
+    vi.stubEnv("DISCOGS_CONSUMER_SECRET", undefined);
     const fetch = mockHttp(() => ({}));
     expect(await getAlbumInfo("Artist", "Album")).toBeNull();
     expect(await discogs.searchRelease("Artist", "Album")).toBeNull();
@@ -113,6 +115,8 @@ describe("metadata providers", () => {
 
   it("authenticates Discogs and chooses the earliest matching release", async () => {
     vi.stubEnv("DISCOGS_TOKEN", "discogs-key");
+    vi.stubEnv("DISCOGS_CONSUMER_KEY", "consumer-key");
+    vi.stubEnv("DISCOGS_CONSUMER_SECRET", "consumer-secret");
     mockHttp((url, headers) => {
       expect(url.hostname).toBe("api.discogs.com");
       expect(headers.get("authorization")).toBe("Discogs token=discogs-key");
@@ -124,8 +128,20 @@ describe("metadata providers", () => {
     });
     expect(await discogs.searchRelease("Artist", "Album")).toEqual({
       discogsId: "3", releaseYear: 1990, coverUrl: "https://example.com/art",
-      tags: [{ name: "Indie Rock", weight: 1 }, { name: "Rock", weight: 1 }],
+      tags: [{ name: "Indie Rock", weight: 1 }, { name: "Rock", weight: 0.85 }],
     });
+  });
+
+  it("authenticates Discogs with a consumer key and secret when the token is absent", async () => {
+    vi.stubEnv("DISCOGS_TOKEN", undefined);
+    vi.stubEnv("DISCOGS_CONSUMER_KEY", "consumer-key");
+    vi.stubEnv("DISCOGS_CONSUMER_SECRET", "consumer-secret");
+    const fetch = mockHttp((_url, headers) => {
+      expect(headers.get("authorization")).toBe("Discogs key=consumer-key, secret=consumer-secret");
+      return { results: [] };
+    });
+    expect(await discogs.searchRelease("Artist", "Album")).toBeNull();
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it.each([undefined, "apple-token"])("uses Apple Music or the public iTunes fallback (token %s)", async (token) => {
@@ -264,35 +280,76 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
   });
 
   it.each([
-    { musicBrainz: true, withDiscogs: true, source: "musicbrainz", name: "post-rock" },
-    { musicBrainz: false, withDiscogs: true, source: "discogs", name: "indie rock" },
-    { musicBrainz: false, withDiscogs: false, source: "lastfm", name: "r&b" },
-  ])("uses $source genres in priority order", async ({ musicBrainz, withDiscogs, source, name }) => {
+    {
+      label: "takes the strongest five MusicBrainz votes and skips Discogs",
+      mb: ["blues", "post-rock", "shoegaze", "jazz", "techno", "ambient"],
+      votes: [2, 10, 7, 2, 9, 8],
+      styles: ["indie rock"],
+      broad: [],
+      discogsCalled: false,
+      expected: { "ambient": "musicbrainz", "blues": "musicbrainz", "post-rock": "musicbrainz",
+        "shoegaze": "musicbrainz", "techno": "musicbrainz" },
+    },
+    {
+      label: "fills from Discogs, skipping a MusicBrainz overlap",
+      mb: ["post-rock", "shoegaze"],
+      votes: [5, 3],
+      styles: ["post rock", "indie rock", "noise pop"],
+      broad: ["blues"],
+      discogsCalled: true,
+      expected: { "post-rock": "musicbrainz", "shoegaze": "musicbrainz", "indie-rock": "discogs",
+        "noise-pop": "discogs", "blues": "discogs" },
+    },
+    {
+      label: "prefers Discogs styles over broad genres and breaks ties by listed order",
+      mb: ["post-rock", "shoegaze"],
+      votes: [5, 3],
+      styles: ["post rock", "indie rock", "noise pop", "art rock", "ambient"],
+      broad: ["blues"],
+      discogsCalled: true,
+      expected: { "post-rock": "musicbrainz", "shoegaze": "musicbrainz", "indie-rock": "discogs",
+        "noise-pop": "discogs", "art-rock": "discogs" },
+    },
+    {
+      label: "fills four remaining slots with the strongest allowlisted Last.fm tags",
+      mb: ["post-rock"],
+      votes: [5],
+      styles: [],
+      broad: [],
+      discogsCalled: true,
+      expected: { "post-rock": "musicbrainz", "ambient": "lastfm", "blues": "lastfm",
+        "r-b": "lastfm", "techno": "lastfm" },
+    },
+  ])("$label", async ({ mb, votes, styles, broad, discogsCalled, expected }) => {
     const { db, album, artist } = await seedAlbum({ mbid, releaseDate: "1999", lockedFields: { coverPath: true } });
-    const [existing] = await db.select({ id: genres.id }).from(genres).where(eq(genres.name, name));
-    if (!existing) genreNames.push(name);
     vi.stubEnv("LASTFM_API_KEY", "lastfm-test");
-    vi.stubEnv("DISCOGS_TOKEN", withDiscogs ? "discogs-test" : undefined);
-    vi.stubEnv("APPLE_MUSIC_TOKEN", undefined);
-    mockHttp((url) => {
+    vi.stubEnv("DISCOGS_TOKEN", "discogs-test");
+    const fetch = mockHttp((url) => {
       if (url.hostname === "musicbrainz.org") {
-        return { ...group(artist.name, album.title), genres: musicBrainz ? [{ name: "Post-Rock", count: 5 }] : [] };
+        return { ...group(artist.name, album.title), genres: mb.map((name, index) => ({ name, count: votes[index] })) };
       }
       if (url.hostname === "api.discogs.com") {
-        return { results: [{ id: 101, title: `${artist.name} - ${album.title}`, genre: ["Indie Rock"], style: ["indie-rock"] }] };
-      }
-      if (url.hostname === "itunes.apple.com") {
-        return { results: [{ collectionId: 202, artistName: artist.name, collectionName: album.title, primaryGenreName: "Jazz" }] };
+        return { results: [{ id: 101, title: `${artist.name} - ${album.title}`, style: styles, genre: broad }] };
       }
       return { album: { artist: artist.name, name: album.title, tags: { tag: [
-        { name: "420", count: 200 }, { name: "rnb", count: 5 }, { name: "R&B", count: 10 },
+        { name: "420", count: 200 }, { name: "post-rock", count: 12 }, { name: "jazz", count: 1 },
+        { name: "techno", count: 8 }, { name: "rnb", count: 10 }, { name: "blues", count: 8 },
+        { name: "ambient", count: 9 },
       ] } } };
     });
 
-    await enrichAlbum(db, album.id, { includeFallbacks: true });
-    expect(await db.select({ source: albumGenres.source, name: genres.name, weight: albumGenres.weight })
+    const stale = "Stale provider genre " + randomUUID();
+    genreNames.push(stale);
+    const [oldGenre] = await db.insert(genres).values({ name: stale, slug: stale }).returning();
+    await db.insert(albumGenres).values({ albumId: album.id, genreId: oldGenre.id, source: "lastfm" });
+
+    await enrichAlbum(db, album.id);
+    const links = await db.select({ source: albumGenres.source, slug: genres.slug })
       .from(albumGenres).innerJoin(genres, eq(genres.id, albumGenres.genreId))
-      .where(eq(albumGenres.albumId, album.id))).toEqual([{ source, name, weight: 1 }]);
+      .where(eq(albumGenres.albumId, album.id));
+    expect(links).toHaveLength(5);
+    expect(Object.fromEntries(links.map(({ slug, source }) => [slug, source]))).toEqual(expected);
+    expect(fetch.mock.calls.some(([url]) => new URL(url).hostname === "api.discogs.com")).toBe(discogsCalled);
   });
 
   it("hydrates Spotify tracks and IDs, preserves highlights and locks, and refreshes metadata vectors", async () => {

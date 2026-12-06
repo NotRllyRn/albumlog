@@ -1,5 +1,6 @@
 import json
 import os
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -53,6 +54,11 @@ class FakeModel:
 
 class FakeEffNet(FakeModel):
     name = "effnet"
+
+    def embed_audio_with_activations(self, clip):
+        scores = np.zeros(400, dtype=np.float32)
+        scores[models.EFFNET_CLASSES.index("Electronic---Synth-pop")] = 0.3 * clip[1]
+        return self.embed_audio(clip), scores
 
 
 class FakeClap(FakeModel):
@@ -114,8 +120,10 @@ def pcm(samples):
 
 def test_album_models_load_one_at_a_time_in_a_reaped_child(model_runtime):
     manager, events, _ = model_runtime
-    vectors = manager.embed_album([pcm([1, 0]), pcm([1, 2])])
-    np.testing.assert_allclose(vectors, [[2 ** -0.5, 2 ** -0.5]] * 3)
+    result = manager.embed_album_with_genres([pcm([1, 0]), pcm([1, 2])])
+    assert result.genres[0][0] == "synth-pop"
+    assert result.genres[0][1] == pytest.approx(0.3)
+    np.testing.assert_allclose(result.vectors, [[2 ** -0.5, 2 ** -0.5]] * 3)
     history = events()
     assert [tuple(event[1:]) for event in history] == [
         (operation, name)
@@ -184,3 +192,43 @@ def test_failed_text_worker_is_reaped_and_next_request_restarts_it(model_runtime
     assert not manager.loaded_models
     assert manager.embed_text("try again") == [0, 1]
     assert events()[-1][0] != text_pid
+
+
+def test_effnet_pools_both_outputs_across_batches(monkeypatch):
+    monkeypatch.setattr(models, "_resample", lambda audio, rate: audio)
+    net = object.__new__(models.EffNetEmbedder)
+    net.frame_generator = lambda *args, **kwargs: range(624)
+    net.mel = lambda frame: [frame]
+    net.session = Mock()
+    net.session.run.side_effect = [
+        (np.ones((8, 400)), np.ones((8, 1280))),
+        (np.zeros((1, 400)), np.zeros((1, 1280))),
+    ]
+    embedding, scores = net.embed_audio_with_activations(np.ones(1))
+    assert embedding.shape == (1280,)
+    assert scores.shape == (400,)
+    np.testing.assert_allclose(embedding, 8 / 9)
+    np.testing.assert_allclose(scores, 8 / 9)
+    assert [call.args[0] for call in net.session.run.call_args_list] == [["activations", "embeddings"]] * 2
+
+
+def test_effnet_predictions_rank_deduplicate_and_cap(monkeypatch):
+    assert len(models.EFFNET_CLASSES) == len(set(models.EFFNET_CLASSES)) == 400
+    assert "Electronic---Synth-pop" in models.EFFNET_CLASSES
+    assert "Hip Hop---Boom Bap" in models.EFFNET_CLASSES
+    monkeypatch.setattr(models, "EFFNET_CLASSES", (
+        "Electronic---Synth-pop", "Rock---Synth Pop", "Hip Hop---Boom Bap",
+        "Electronic---House", "Rock---Hard Rock",
+    ))
+    [first, second, third] = models.predict_genres([[0.4, 0.5, 0.3, 0.15, 0.15], [0.8, 0.5, 0.1, 0.15, 0.15]])
+    assert [name for name, _ in (first, second, third)] == ["synth-pop", "boom bap", "house"]
+    assert [score for _, score in (first, second, third)] == pytest.approx([0.6, 0.2, 0.15])
+    assert models.genre_key(" Ｒ＆Ｂ ") == "r b"
+    assert models.genre_key("Drum ’n’ Bass") == "drum and bass"
+    assert models.genre_key("Électro") == "électro"
+
+
+@pytest.mark.parametrize("score,expected", [(0.079, []), (0.08, ["house"]), (0.149, ["house"]), (0.15, ["house", "techno"])])
+def test_effnet_prediction_thresholds(monkeypatch, score, expected):
+    monkeypatch.setattr(models, "EFFNET_CLASSES", ("Electronic---House", "Electronic---Techno"))
+    assert [name for name, _ in models.predict_genres([[score, score]])] == expected
