@@ -268,10 +268,10 @@ export class GraphEngine {
 
   setForces(forces: GraphForces, reheat = true) {
     this.forces = {
-      centerStrength: clamp(forces.centerStrength, 0.001, 0.12),
-      repelStrength: clamp(forces.repelStrength, 30, 1600),
-      linkStrength: clamp(forces.linkStrength, 0.02, 1.5),
-      linkDistance: clamp(forces.linkDistance, 16, 280),
+      centerStrength: clamp(forces.centerStrength, 0.001, 0.25),
+      repelStrength: clamp(forces.repelStrength, 30, 6000),
+      linkStrength: clamp(forces.linkStrength, 0.02, 2.5),
+      linkDistance: clamp(forces.linkDistance, 16, 600),
     };
     if (reheat && this.list.length > 0) this.heat(0.65);
     else this.requestDraw();

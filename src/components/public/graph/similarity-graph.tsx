@@ -18,6 +18,9 @@ const legend: { kind: NodeKind; label: string }[] = [
   { kind: "external", label: "External discovery" },
 ];
 
+const DEFAULT_HYBRID_MIN_SIMILARITY = 0.55;
+const defaultMinSimilarity = (mode: Mode) => (mode === "hybrid" ? DEFAULT_HYBRID_MIN_SIMILARITY : 0);
+
 function kindOf(album: GraphAlbum): NodeKind {
   return album.status === "listen_to" ? "listen_to" : album.status === "pending_review" ? "pending_review" : "reviewed";
 }
@@ -113,7 +116,8 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hover, setHover] = useState<HoverInfo>(null);
   const [hidden, setHidden] = useState<Set<NodeKind>>(() => new Set());
-  const [minSimilarity, setMinSimilarity] = useState(0);
+  const [minSimilarity, setMinSimilarity] = useState(DEFAULT_HYBRID_MIN_SIMILARITY);
+  const [minCustomized, setMinCustomized] = useState(false);
   const [forces, setForces] = useState<GraphForces>(() => ({ ...DEFAULT_GRAPH_FORCES }));
   const [linksOpen, setLinksOpen] = useState(false);
   const [discoveries, setDiscoveries] = useState<Record<string, Discovery>>({});
@@ -219,13 +223,15 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
     [data.edges, minSimilarity],
   );
   const minPct = Math.round(minSimilarity * 100);
+  const defaultMin = defaultMinSimilarity(mode);
   const forcesCustomized = forces.centerStrength !== DEFAULT_GRAPH_FORCES.centerStrength
     || forces.repelStrength !== DEFAULT_GRAPH_FORCES.repelStrength
     || forces.linkStrength !== DEFAULT_GRAPH_FORCES.linkStrength
     || forces.linkDistance !== DEFAULT_GRAPH_FORCES.linkDistance;
-  const controlsCustomized = minPct > 0 || forcesCustomized;
+  const controlsCustomized = minPct !== Math.round(defaultMin * 100) || forcesCustomized;
   const resetControls = () => {
-    setMinSimilarity(0);
+    setMinSimilarity(defaultMin);
+    setMinCustomized(false);
     setForces({ ...DEFAULT_GRAPH_FORCES });
   };
   const modeInfo = modes.find(({ value }) => value === mode)!;
@@ -239,7 +245,11 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
             {modes.map(({ value, label, detail }) => (
               <button
                 key={value} type="button" className="model-btn" aria-pressed={mode === value} title={detail}
-                onClick={() => { setMode(value); if (failedMode === value) setFailedMode(null); }}
+                onClick={() => {
+                  setMode(value);
+                  if (!minCustomized) setMinSimilarity(defaultMinSimilarity(value));
+                  if (failedMode === value) setFailedMode(null);
+                }}
               >
                 {label}
                 {value !== "hybrid" && <span className="model-count num" title={`${data.modelCoverage[value]} albums embedded`}>{data.modelCoverage[value]}</span>}
@@ -303,12 +313,15 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                   type="range"
                   className="focus-range links-range"
                   min={0}
-                  max={90}
-                  step={5}
+                  max={99}
+                  step={1}
                   value={minPct}
                   aria-valuetext={minPct === 0 ? "All links" : `At least ${minPct} percent similarity`}
-                  style={{ "--fill": `${(minPct / 90) * 100}%` } as React.CSSProperties}
-                  onChange={(event) => setMinSimilarity(Number(event.target.value) / 100)}
+                  style={{ "--fill": `${(minPct / 99) * 100}%` } as React.CSSProperties}
+                  onChange={(event) => {
+                    setMinSimilarity(Number(event.target.value) / 100);
+                    setMinCustomized(true);
+                  }}
                 />
                 <div className="links-pop-foot">
                   <span className="num">{visibleEdges} of {data.edges.length} links</span>
@@ -326,10 +339,10 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                   type="range"
                   className="focus-range links-range"
                   min={0.001}
-                  max={0.08}
+                  max={0.25}
                   step={0.001}
                   value={forces.centerStrength}
-                  style={{ "--fill": `${((forces.centerStrength - 0.001) / (0.08 - 0.001)) * 100}%` } as React.CSSProperties}
+                  style={{ "--fill": `${((forces.centerStrength - 0.001) / (0.25 - 0.001)) * 100}%` } as React.CSSProperties}
                   onChange={(event) => setForces((cur) => ({ ...cur, centerStrength: Number(event.target.value) }))}
                 />
 
@@ -342,10 +355,10 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                   type="range"
                   className="focus-range links-range"
                   min={50}
-                  max={1600}
-                  step={10}
+                  max={6000}
+                  step={25}
                   value={forces.repelStrength}
-                  style={{ "--fill": `${((forces.repelStrength - 50) / (1600 - 50)) * 100}%` } as React.CSSProperties}
+                  style={{ "--fill": `${((forces.repelStrength - 50) / (6000 - 50)) * 100}%` } as React.CSSProperties}
                   onChange={(event) => setForces((cur) => ({ ...cur, repelStrength: Number(event.target.value) }))}
                 />
 
@@ -358,10 +371,10 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                   type="range"
                   className="focus-range links-range"
                   min={0.05}
-                  max={1.2}
+                  max={2.5}
                   step={0.05}
                   value={forces.linkStrength}
-                  style={{ "--fill": `${((forces.linkStrength - 0.05) / (1.2 - 0.05)) * 100}%` } as React.CSSProperties}
+                  style={{ "--fill": `${((forces.linkStrength - 0.05) / (2.5 - 0.05)) * 100}%` } as React.CSSProperties}
                   onChange={(event) => setForces((cur) => ({ ...cur, linkStrength: Number(event.target.value) }))}
                 />
 
@@ -374,10 +387,10 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                   type="range"
                   className="focus-range links-range"
                   min={20}
-                  max={240}
+                  max={600}
                   step={5}
                   value={forces.linkDistance}
-                  style={{ "--fill": `${((forces.linkDistance - 20) / (240 - 20)) * 100}%` } as React.CSSProperties}
+                  style={{ "--fill": `${((forces.linkDistance - 20) / (600 - 20)) * 100}%` } as React.CSSProperties}
                   onChange={(event) => setForces((cur) => ({ ...cur, linkDistance: Number(event.target.value) }))}
                 />
 
