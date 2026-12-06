@@ -10,7 +10,7 @@ import { albumArtists, albumGenres, albums, appSettings, artists, genres, jobs, 
 import type { Database, Transaction } from "@/lib/enrichment/catalog";
 import { fetchRemoteImage } from "@/lib/enrichment/media-download";
 import { isProviderFieldLocked } from "@/lib/field-locks";
-import { imageExtension, readImage } from "@/lib/media";
+import { imageExtension, maxImageBytes, readImage } from "@/lib/media";
 import { updateAlbumMetadataVector } from "@/lib/metadata-vec";
 import { refreshAlbumSimilarityGraph } from "@/lib/similarity";
 import { claimSlug } from "@/lib/slug";
@@ -623,14 +623,51 @@ async function saveTracks(tx: Transaction, albumId: string, source: Map<string, 
   return changed || missing.length > 0;
 }
 
-async function cacheImage(url: string) {
+async function fetchSameOriginWordPressImage(url: string, fetcher: typeof fetch): Promise<Buffer> {
+  const response = await fetcher(url, { redirect: "error", signal: AbortSignal.timeout(20_000) });
+  if (!response.ok || Number(response.headers.get("content-length")) > maxImageBytes) {
+    throw new LegacyImportError("WordPress artwork response is unavailable or exceeds 8 MiB.");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > maxImageBytes) throw new LegacyImportError("WordPress artwork response exceeds 8 MiB.");
+    return bytes;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const bytes = Buffer.from(value);
+      total += bytes.length;
+      if (total > maxImageBytes) {
+        await reader.cancel();
+        throw new LegacyImportError("WordPress artwork response exceeds 8 MiB.");
+      }
+      chunks.push(bytes);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+export async function cacheWordPressImage(url: string, wordpressOrigin: string, fetcher: typeof fetch = fetch) {
   const hash = createHash("sha256").update(url).digest("hex");
   for (const ext of [".jpg", ".png", ".webp"]) {
     const path = `wordpress-${hash}${ext}`;
     if (await readImage(path)) return { path, downloaded: false };
   }
 
-  const bytes = await fetchRemoteImage(url);
+  let bytes: Buffer;
+  try {
+    bytes = await fetchRemoteImage(url);
+  } catch (error) {
+    if (new URL(url).origin !== wordpressOrigin) throw error;
+    bytes = await fetchSameOriginWordPressImage(url, fetcher);
+  }
   const extension = imageExtension(bytes);
   if (!extension) throw new LegacyImportError("Unsupported WordPress artwork image.");
   const path = `wordpress-${hash}${extension}`;
@@ -806,13 +843,15 @@ export async function runLegacyImport(options: ImportOptions): Promise<Summary> 
 
   const cached = new Map<string, string>();
   if (!options.skipMedia) {
+    const wordpressOrigin = new URL(options.wordpress.url).origin;
+    const wordpressFetcher = options.wordpress.fetch ?? fetch;
     const urls = [...new Set([
       ...archive.map(({ values }) => values.coverUrl), ...artistTerms.map(({ imageUrl }) => imageUrl),
     ].filter((url): url is string => Boolean(url)))];
     for (let offset = 0; offset < urls.length; offset += 6) {
       await Promise.all(urls.slice(offset, offset + 6).map(async (url) => {
         try {
-          const { path, downloaded } = await cacheImage(url);
+          const { path, downloaded } = await cacheWordPressImage(url, wordpressOrigin, wordpressFetcher);
           cached.set(url, path);
           if (downloaded) summary.mediaDownloaded++;
         } catch {

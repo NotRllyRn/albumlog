@@ -12,7 +12,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@/db/schema";
 import { fetchRemoteImage } from "@/lib/enrichment/media-download";
 
-import { fetchWordPressCatalog, mapWordPressPost, readTrackerCatalog, runLegacyImport } from "./legacy-import";
+import {
+  cacheWordPressImage, fetchWordPressCatalog, mapWordPressPost, readTrackerCatalog, runLegacyImport,
+} from "./legacy-import";
 
 vi.mock("@/lib/enrichment/media-download", () => ({ fetchRemoteImage: vi.fn() }));
 
@@ -217,6 +219,32 @@ describe("legacy import", () => {
     });
     expect(fetchRemoteImage).not.toHaveBeenCalled();
     expect(await readdir(directory)).toEqual(["tracker.sqlite"]);
+  });
+
+  it("caches same-origin LAN WordPress artwork when public fetch blocks it, and still blocks other origins", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "albumlog-media-"));
+    temporaryPaths.push(directory);
+    vi.stubEnv("MEDIA_DIR", directory);
+    vi.mocked(fetchRemoteImage).mockRejectedValue(new Error("Artwork requires an HTTPS URL on the default port."));
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
+      expect(init?.redirect).toBe("error");
+      return new Response(jpeg, { status: 200, headers: { "content-length": String(jpeg.length) } });
+    });
+
+    const first = await cacheWordPressImage("http://10.17.3.90:8080/wp-content/uploads/cover.jpg", "http://10.17.3.90:8080", fetcher);
+    expect(first.downloaded).toBe(true);
+    expect(first.path).toMatch(/^wordpress-[0-9a-f]{64}\.jpg$/);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    const second = await cacheWordPressImage("http://10.17.3.90:8080/wp-content/uploads/cover.jpg", "http://10.17.3.90:8080", fetcher);
+    expect(second).toEqual({ path: first.path, downloaded: false });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    await expect(
+      cacheWordPressImage("http://10.17.3.91:8080/wp-content/uploads/other.jpg", "http://10.17.3.90:8080", fetcher),
+    ).rejects.toThrow("HTTPS URL");
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });
 
