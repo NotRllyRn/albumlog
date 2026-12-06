@@ -82,7 +82,8 @@ export function StatsView({ initial }: { initial: StatsData }) {
 
   // The hero's idle line uses the latest spin overall, not the selected year.
   const latest = initial.recentEvents[0];
-  const lastSpun: LastSpun = latest?.album ? { album: latest.album, listenedAt: latest.listenedAt } : null;
+  const lastSpun: LastSpun = initial.lastSpun
+    ?? (latest?.album ? { album: latest.album, listenedAt: latest.listenedAt, inProgress: false } : null);
 
   useEffect(() => {
     const cached = cache.current.get(year);

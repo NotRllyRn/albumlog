@@ -168,10 +168,10 @@ function ListeningCard({ album, playback, disabled, publish }: {
 
   return (
     <article className={cn(panel, "flex min-w-0 flex-col gap-3.5 p-3.5")}>
-      <div className="flex items-start gap-3">
+      <Link href={`/admin/albums/${album.id}`} className="group flex items-start gap-3 rounded-md -m-1 p-1 transition-colors hover:bg-muted">
         <AdminArtwork url={mediaUrl(album.coverPath) ?? album.coverUrl} className="w-14" />
         <div className="min-w-0">
-          <h3 className="font-semibold break-words">{album.title}</h3>
+          <h3 className="font-semibold break-words group-hover:underline">{album.title}</h3>
           {album.artistName && <p className="break-words text-muted-foreground">{album.artistName}</p>}
           {nowPlaying && (
             <p className="mt-1 flex items-center gap-1.5 text-xs text-[var(--admin-green)]">
@@ -180,7 +180,7 @@ function ListeningCard({ album, playback, disabled, publish }: {
             </p>
           )}
         </div>
-      </div>
+      </Link>
       <div className="mt-auto">
         <div className="relative h-4 font-mono text-[0.65rem] text-primary" aria-hidden>
           <span className="absolute left-[90%] -translate-x-1/2">{publishThreshold * 100}%</span>
@@ -203,16 +203,21 @@ function ListeningCard({ album, playback, disabled, publish }: {
           <span>{album.totalTracks > 0 ? `${album.tracksPlayed} of ${album.totalTracks} tracks` : "Track count unknown"}</span>
         </p>
       </div>
-      <Button
-        type="button"
-        variant={ready ? "default" : "outline"}
-        className="h-11 w-full"
-        disabled={disabled}
-        onClick={publish}
-        aria-label={`Publish now: ${album.title}`}
-      >
-        <Send aria-hidden />Publish now
-      </Button>
+      <div className="grid grid-cols-2 gap-2">
+        <Button type="button" variant="outline" className="h-11 w-full" asChild>
+          <Link href={`/admin/albums/${album.id}`}>Edit / review</Link>
+        </Button>
+        <Button
+          type="button"
+          variant={ready ? "default" : "outline"}
+          className="h-11 w-full"
+          disabled={disabled}
+          onClick={publish}
+          aria-label={`Publish now: ${album.title}`}
+        >
+          <Send aria-hidden />Publish now
+        </Button>
+      </div>
     </article>
   );
 }

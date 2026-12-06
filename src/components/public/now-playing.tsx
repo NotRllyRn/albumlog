@@ -9,7 +9,11 @@ import { clockTime, httpsUrl, timeAgo, useClock, useNowPlaying } from "@/compone
 import type { NowPlayingData, StatsData } from "@/components/public/types";
 
 type Track = NonNullable<NowPlayingData["track"]>;
-export type LastSpun = { album: NonNullable<StatsData["recentEvents"][number]["album"]>; listenedAt: string } | null;
+export type LastSpun = {
+  album: NonNullable<StatsData["recentEvents"][number]["album"]>;
+  listenedAt: string;
+  inProgress?: boolean;
+} | null;
 
 const playbackTtlMs = 90_000;
 const spotifyId = /^[A-Za-z0-9]{22}$/;
@@ -254,7 +258,10 @@ export function NowPlayingHero({ lastSpun }: { lastSpun: LastSpun }) {
             <p className="np-sub">
               {lastSpun ? (
                 <>
-                  Last spun <Link href={`/albums/${lastSpun.album.slug}`}><b>{lastSpun.album.title}</b></Link>
+                  {lastSpun.inProgress ? "In progress " : "Last spun "}
+                  {lastSpun.inProgress
+                    ? <b>{lastSpun.album.title}</b>
+                    : <Link href={`/albums/${lastSpun.album.slug}`}><b>{lastSpun.album.title}</b></Link>}
                   {now ? <> {timeAgo(lastSpun.listenedAt, now)}</> : null}.
                 </>
               ) : "No listens logged yet."}

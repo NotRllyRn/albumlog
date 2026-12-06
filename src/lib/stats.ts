@@ -2,7 +2,7 @@ import { and, asc, avg, count, countDistinct, desc, eq, gt, isNotNull, lte, sql,
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, appSettings, artists, genres, listenEvents, playbackState } from "@/db/schema";
+import { albumArtists, albumGenres, albums, appSettings, artists, genres, inProgressTracks, listenEvents, playbackState } from "@/db/schema";
 import type { Transaction } from "@/lib/enrichment/catalog";
 import { mediaUrl } from "@/lib/media-path";
 import {
@@ -79,9 +79,24 @@ export function getStats(year: z.infer<typeof statsYearInput>) {
     const recentAlbums = await withAlbumTaxonomy(tx, rows.map(({ album }) => album));
     const recentEvents = rows.map(({ event }, index) => ({ ...event, album: recentAlbums[index] }));
 
+    const lastTrackAt = sql<Date>`max(${inProgressTracks.updatedAt})`.mapWith(inProgressTracks.updatedAt);
+    const [latestInProgress] = year === "all"
+      ? await tx.select({ album: albumSummaryFields, listenedAt: lastTrackAt })
+        .from(inProgressTracks).innerJoin(albums, eq(inProgressTracks.albumId, albums.id))
+        .where(and(eq(albums.hidden, false), eq(albums.status, "in_progress")))
+        .groupBy(albums.id).orderBy(desc(lastTrackAt)).limit(1)
+      : [];
+    const latestCompleted = recentEvents[0];
+    let lastSpun: { album: typeof recentAlbums[number]; listenedAt: Date; inProgress: boolean } | null =
+      latestCompleted?.album ? { album: latestCompleted.album, listenedAt: latestCompleted.listenedAt, inProgress: false } : null;
+    if (latestInProgress && (!lastSpun || latestInProgress.listenedAt > lastSpun.listenedAt)) {
+      const [enriched] = await withAlbumTaxonomy(tx, [latestInProgress.album]);
+      if (enriched) lastSpun = { album: enriched, listenedAt: latestInProgress.listenedAt, inProgress: true };
+    }
+
     return {
       availableYears: yearRows.map((row) => row.year), summary, monthlyCadence,
-      ratingDistribution, topArtists, topGenres, releaseDecades, recentEvents,
+      ratingDistribution, topArtists, topGenres, releaseDecades, recentEvents, lastSpun,
     };
   }, readOnly);
 }
