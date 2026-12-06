@@ -1,0 +1,11 @@
+services:
+  postgres:
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for production}
+    ports: !reset []
+
+  web:
+    restart: unless-stopped
+    ports: !override
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-3000}:3000"
