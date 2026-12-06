@@ -10,6 +10,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ARG NEXT_PUBLIC_SITE_URL
 RUN pnpm build
 RUN pnpm exec esbuild src/db/migrate.ts --bundle --platform=node --external:pg-native --outfile=migrate.cjs
+RUN pnpm exec esbuild scripts/import-legacy.ts --bundle --platform=node --external:pg-native --external:node:sqlite --outfile=import-legacy.cjs
 
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
@@ -21,6 +22,7 @@ RUN mkdir -p /data/media && chown node:node /data/media
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/drizzle ./drizzle
 COPY --from=build --chown=node:node /app/migrate.cjs ./
+COPY --from=build --chown=node:node /app/import-legacy.cjs ./
 
 USER node
 EXPOSE 3000
