@@ -31,9 +31,11 @@ export function formatPlays(value: string | null) {
 
 /** Five-bar meter from the album's Last.fm rank inside the queue (level 0 = no play data). */
 export function PopularityMeter({ level, plays }: { level: number; plays: string | null }) {
-  const label = level ? `Popularity ${level} of 5${plays ? `, ${plays}` : ""}` : "No Last.fm play data";
+  const label = level
+    ? `Popularity ${level} of 5${plays ? ` · ${plays} on Last.fm` : ""}`
+    : "Popularity unknown · no Last.fm play data";
   return (
-    <span className="pop-meter" role="img" aria-label={label} title={label} data-level={level}>
+    <span className="pop-meter" role="img" aria-label={label} title={label} data-tooltip={label} data-level={level}>
       {[1, 2, 3, 4, 5].map((bar) => <span key={bar} data-on={bar <= level || undefined} />)}
     </span>
   );

@@ -1,6 +1,6 @@
 "use client";
 
-import { LayoutGrid, List, Orbit } from "lucide-react";
+import { LayoutGrid, List, Orbit, Shuffle } from "lucide-react";
 import Link from "next/link";
 import { useDeferredValue, useMemo, useState } from "react";
 
@@ -54,6 +54,7 @@ function describe(artist: PublicArtist) {
 export function ArtistsIndex({ artists }: { artists: PublicArtist[] }) {
   const [query, setQuery] = useState("");
   const [view, setView] = useState<View>("field");
+  const [shuffleKey, setShuffleKey] = useState(0);
   const deferred = useDeferredValue(query);
   const needle = normalizeName(deferred);
 
@@ -80,7 +81,20 @@ export function ArtistsIndex({ artists }: { artists: PublicArtist[] }) {
 
       <div className="index-toolbar">
         <IndexSearch value={query} onChange={setQuery} placeholder="Search artists…" label="Search artists" />
-        <ViewToggle value={view} options={views} onChange={setView} />
+        <div className="toolbar-actions">
+          {view === "field" && heaviest.length > 1 && (
+            <button
+              type="button"
+              className="reshuffle-btn"
+              onClick={() => setShuffleKey((count) => count + 1)}
+              aria-label="Reshuffle artist bubbles"
+            >
+              <Shuffle aria-hidden="true" />
+              <span>Reshuffle</span>
+            </button>
+          )}
+          <ViewToggle value={view} options={views} onChange={setView} />
+        </div>
       </div>
       <p className="index-hint" aria-live="polite">
         {needle ? `${plural(shown.length, "match")} for “${deferred.trim()}”` : view === "field"
@@ -91,13 +105,17 @@ export function ArtistsIndex({ artists }: { artists: PublicArtist[] }) {
       {!shown.length ? <IndexEmpty query={deferred.trim()} onClear={() => setQuery("")} /> : view === "field" ? (
         <BubbleField
           label="Artists, sized by album count"
+          reshuffleKey={shuffleKey}
           bubbles={heaviest.map((artist) => ({
             key: artist.id, href: artistHref(artist.slug), weight: artist.albumCount, className: "artist-bubble",
             label: `${artist.name}, ${describe(artist)}`,
             children: (
               <>
                 <span className="artist-bubble-face"><Portrait artist={artist} /></span>
-                <span className="artist-bubble-name">{artist.name}</span>
+                <span className="artist-bubble-name">
+                  <span className="artist-bubble-title">{artist.name}</span>
+                  <span className="artist-bubble-count num" aria-hidden="true">· {artist.albumCount}</span>
+                </span>
               </>
             ),
           }))}

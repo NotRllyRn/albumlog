@@ -1,6 +1,6 @@
 "use client";
 
-import { List, Orbit } from "lucide-react";
+import { List, Orbit, Shuffle } from "lucide-react";
 import Link from "next/link";
 import { useDeferredValue, useMemo, useState, type CSSProperties } from "react";
 
@@ -30,6 +30,7 @@ export function genreHref(slug: string) {
 export function GenresIndex({ genres }: { genres: PublicGenre[] }) {
   const [query, setQuery] = useState("");
   const [view, setView] = useState<View>("field");
+  const [shuffleKey, setShuffleKey] = useState(0);
   const deferred = useDeferredValue(query);
   const needle = normalizeName(deferred);
 
@@ -55,7 +56,20 @@ export function GenresIndex({ genres }: { genres: PublicGenre[] }) {
 
       <div className="index-toolbar">
         <IndexSearch value={query} onChange={setQuery} placeholder="Search genres…" label="Search genres" />
-        <ViewToggle value={view} options={views} onChange={setView} />
+        <div className="toolbar-actions">
+          {view === "field" && shown.length > 1 && (
+            <button
+              type="button"
+              className="reshuffle-btn"
+              onClick={() => setShuffleKey((count) => count + 1)}
+              aria-label="Reshuffle genre bubbles"
+            >
+              <Shuffle aria-hidden="true" />
+              <span>Reshuffle</span>
+            </button>
+          )}
+          <ViewToggle value={view} options={views} onChange={setView} />
+        </div>
       </div>
       <p className="index-hint" aria-live="polite">
         {needle ? `${plural(shown.length, "match")} for “${deferred.trim()}”` : view === "field"
@@ -66,6 +80,7 @@ export function GenresIndex({ genres }: { genres: PublicGenre[] }) {
       {!shown.length ? <IndexEmpty query={deferred.trim()} onClear={() => setQuery("")} /> : view === "field" ? (
         <BubbleField
           label="Genres, sized by album count"
+          reshuffleKey={shuffleKey}
           bubbles={shown.slice(0, fieldLimit).map((genre) => ({
             key: genre.id, href: genreHref(genre.slug), weight: genre.albumCount, className: "genre-bubble",
             label: `${genre.name}, ${plural(genre.albumCount, "album")}`,

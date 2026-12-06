@@ -12,23 +12,17 @@ import type { GraphAlbum, Mode, SimilarMatch } from "./types";
 
 type Scope = "all" | "near";
 
-let queueRequest: Promise<QueueAlbum[]> | null = null;
-function loadQueue() {
-  queueRequest ??= fetch("/api/listen-to").then(async (response) => {
-    if (!response.ok) throw new Error();
-    return (await response.json() as { albums: QueueAlbum[] }).albums;
-  }).catch((error) => { queueRequest = null; throw error; });
-  return queueRequest;
-}
-
 /** Weighted pick among queued albums near the selection: popularity curve times similarity. */
-async function pickNear(album: GraphAlbum, mode: Mode, focus: number) {
+async function pickNear(album: GraphAlbum, mode: Mode, focus: number, signal: AbortSignal) {
   const [similar, queue] = await Promise.all([
-    fetch(`/api/similarity/${album.id}?mode=${mode}&limit=100`).then((response) => {
+    fetch(`/api/similarity/${album.id}?mode=${mode}&limit=100`, { signal }).then((response) => {
       if (!response.ok) throw new Error();
       return response.json() as Promise<{ matches: SimilarMatch[] }>;
     }),
-    loadQueue(),
+    fetch("/api/listen-to", { signal, cache: "no-store" }).then(async (response) => {
+      if (!response.ok) throw new Error();
+      return (await response.json() as { albums: QueueAlbum[] }).albums;
+    }),
   ]);
   const queued = new Map(queue.map((item) => [item.id, item]));
   const pool = similar.matches.filter(({ id, status }) => status === "listen_to" && queued.has(id))
@@ -48,6 +42,7 @@ export function RandomDialog({ selected, mode, onClose, onLocate, canLocate }: {
   canLocate: (id: string) => boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const request = useRef<AbortController | null>(null);
   const [scope, setScope] = useState<Scope>(selected ? "near" : "all");
   const [focus, setFocus] = useState(50);
   const [busy, setBusy] = useState(false);
@@ -60,6 +55,7 @@ export function RandomDialog({ selected, mode, onClose, onLocate, canLocate }: {
     element.showModal();
     document.documentElement.classList.add("has-dialog");
     return () => {
+      request.current?.abort();
       element.close();
       document.documentElement.classList.remove("has-dialog");
       opener?.focus({ preventScroll: true });
@@ -67,26 +63,33 @@ export function RandomDialog({ selected, mode, onClose, onLocate, canLocate }: {
   }, []);
 
   async function roll() {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     setBusy(true);
     setError(null);
     try {
       if (scope === "near" && selected) {
-        const { album, poolSize } = await pickNear(selected, mode, focus);
+        const { album, poolSize } = await pickNear(selected, mode, focus, signal);
+        if (signal.aborted) return;
         setResult({
           album,
           note: album ? `From ${poolSize} queued record${poolSize === 1 ? "" : "s"} near “${selected.title}”.`
             : `Nothing in the queue sits near “${selected.title}” yet. Try the whole list.`,
         });
       } else {
-        const response = await fetch(`/api/listen-to/random?popularityFocus=${focus}`, { cache: "no-store" });
+        const response = await fetch(`/api/listen-to/random?popularityFocus=${focus}`, { cache: "no-store", signal });
         if (!response.ok) throw new Error();
         const body = await response.json() as { album: QueueAlbum | null; poolSize: number };
+        if (signal.aborted) return;
         setResult({ album: body.album, note: body.album ? `From all ${body.poolSize} queued records.` : "The queue is empty right now." });
       }
     } catch {
-      setError("Couldn’t reach the crate. Try again.");
+      if (!signal.aborted) setError("Couldn’t reach the crate. Try again.");
     } finally {
-      setBusy(false);
+      request.current = null;
+      if (!signal.aborted) setBusy(false);
     }
   }
 

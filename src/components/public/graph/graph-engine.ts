@@ -38,6 +38,7 @@ export class GraphEngine {
   private frame = 0;
   private tween: { from: View; to: View; start: number } | null = null;
   private hidden = new Set<NodeKind>();
+  private minSimilarity = 0;
   private matches = new Map<string, number>();
   private selected: string | null = null;
   private hovered: string | null = null;
@@ -58,6 +59,7 @@ export class GraphEngine {
     this.listen(canvas, "pointermove", this.onPointerMove);
     this.listen(canvas, "pointerup", this.onPointerUp);
     this.listen(canvas, "pointercancel", this.onPointerUp);
+    this.listen(canvas, "lostpointercapture", this.onPointerUp);
     this.listen(canvas, "pointerleave", this.onPointerLeave);
     this.listen(canvas, "wheel", this.onWheel, { passive: false });
     this.listen(canvas, "keydown", this.onKeyDown);
@@ -94,9 +96,9 @@ export class GraphEngine {
       const angle = index * 2.399963;
       const ring = 14 * Math.sqrt(index + 1);
       next.set(item.id, {
-        ...item, vx: 0, vy: 0, r: 5, degree: 0,
-        x: old?.x ?? (seed ? seed.x + Math.cos(angle) * 30 : Math.cos(angle) * ring),
-        y: old?.y ?? (seed ? seed.y + Math.sin(angle) * 30 : Math.sin(angle) * ring),
+        ...item, vx: 0, vy: 0, r: 7, degree: 0,
+        x: old?.x ?? (seed ? seed.x + Math.cos(angle) * 34 : Math.cos(angle) * ring),
+        y: old?.y ?? (seed ? seed.y + Math.sin(angle) * 34 : Math.sin(angle) * ring),
       });
     });
     // Keep discovery ghosts whose anchor album is still on the map.
@@ -125,7 +127,7 @@ export class GraphEngine {
       const angle = (index / Math.max(1, fresh.length)) * Math.PI * 2;
       const node: Node = {
         id: item.id, title: item.title, kind: "external", anchor: anchorId,
-        x: anchor.x + Math.cos(angle) * 70, y: anchor.y + Math.sin(angle) * 70, vx: 0, vy: 0, r: 5, degree: 0,
+        x: anchor.x + Math.cos(angle) * 76, y: anchor.y + Math.sin(angle) * 76, vx: 0, vy: 0, r: 8, degree: 0,
       };
       this.nodes.set(item.id, node);
       this.edges.push({ source: anchor, target: node, similarity: item.similarity ?? 0.5, external: true });
@@ -145,12 +147,17 @@ export class GraphEngine {
     this.list = [...this.nodes.values()];
     for (const node of this.list) node.degree = 0;
     for (const { source, target } of this.edges) { source.degree++; target.degree++; }
-    for (const node of this.list) node.r = node.kind === "external" ? 6 : 4.5 + Math.min(9, Math.sqrt(node.degree) * 1.9);
+    for (const node of this.list) node.r = node.kind === "external" ? 8 : 6.2 + Math.min(12.2, Math.sqrt(node.degree) * 2.55);
   }
 
   setHidden(kinds: Set<NodeKind>) {
     this.hidden = kinds;
     if (this.hovered && this.isHidden(this.nodes.get(this.hovered))) this.setHover(null);
+    this.requestDraw();
+  }
+
+  setMinSimilarity(value: number) {
+    this.minSimilarity = clamp(value, 0, 1);
     this.requestDraw();
   }
 
@@ -205,15 +212,62 @@ export class GraphEngine {
     this.wake();
   }
 
+  private labelText(title: string) {
+    return title.length > 28 ? `${title.slice(0, 26)}…` : title;
+  }
+
   fit(animate = true) {
     const visible = this.list.filter((node) => !this.isHidden(node));
-    if (!visible.length || !this.width) return;
+    if (!visible.length || !this.width || !this.height) return;
     this.fitted = true;
-    let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity];
-    for (const { x, y } of visible) { minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }
-    const pad = 56;
-    const k = clamp(Math.min((this.width - pad * 2) / Math.max(1, maxX - minX), (this.height - pad * 2) / Math.max(1, maxY - minY)), 0.15, 2.2);
-    const to = { k, x: this.width / 2 - ((minX + maxX) / 2) * k, y: this.height / 2 - ((minY + maxY) / 2) * k };
+    const palette = this.palette ??= this.readPalette();
+    const { ctx } = this;
+    ctx.font = `500 11px ${palette.sans}`;
+    const labelH = 16;
+    const measured = visible.map((node) => ({
+      node,
+      halfLabelW: (ctx.measureText(this.labelText(node.title)).width + 10) / 2,
+    }));
+
+    const marginX = 32;
+    const marginTop = 32;
+    const marginBottom = this.width < 640 ? 104 : 72;
+    const availW = Math.max(80, this.width - marginX * 2);
+    const availH = Math.max(80, this.height - marginTop - marginBottom);
+
+    const boundsAt = (k: number) => {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const { node, halfLabelW } of measured) {
+        const r = Math.max(3.5, node.r * Math.pow(k, 0.55));
+        const halfW = Math.max(r, halfLabelW);
+        const cx = node.x * k;
+        const cy = node.y * k;
+        minX = Math.min(minX, cx - halfW);
+        maxX = Math.max(maxX, cx + halfW);
+        minY = Math.min(minY, cy - r);
+        maxY = Math.max(maxY, cy + r + 5 + labelH);
+      }
+      return { minX, maxX, minY, maxY, w: maxX - minX, h: maxY - minY };
+    };
+
+    let lo = 0.15;
+    let hi = 2.2;
+    for (let step = 0; step < 16; step++) {
+      const mid = (lo + hi) / 2;
+      const box = boundsAt(mid);
+      if (box.w <= availW && box.h <= availH) lo = mid;
+      else hi = mid;
+    }
+    const k = clamp(lo, 0.15, 2.2);
+    const box = boundsAt(k);
+    const to = {
+      k,
+      x: marginX + (availW - box.w) / 2 - box.minX,
+      y: marginTop + (availH - box.h) / 2 - box.minY,
+    };
     if (animate) this.animateView(to);
     else { this.view = to; this.requestDraw(); }
   }
@@ -243,7 +297,7 @@ export class GraphEngine {
     this.alpha = Math.max(this.alpha, alpha);
     if (this.reduced || settleFirst) {
       // Solve most of the layout off-screen: instantly for reduced motion, partly on first paint.
-      const budget = clamp(Math.floor(2.5e7 / Math.max(1, this.list.length ** 2)), 15, this.reduced ? 320 : 160);
+      const budget = clamp(Math.floor(2.5e7 / Math.max(1, this.list.length ** 2)), 15, this.reduced ? 320 : 220);
       for (let step = 0; step < budget && this.alpha > alphaMin; step++) this.tick();
       if (!this.fitted || settleFirst) this.fit(false);
     }
@@ -262,10 +316,10 @@ export class GraphEngine {
         const dy = b.y - a.y;
         const d2 = dx * dx + dy * dy;
         if (d2 > 160000) continue;
-        const force = (-110 * alpha) / Math.max(d2, 25);
+        const force = (-140 * alpha) / Math.max(d2, 25);
         a.vx += dx * force; a.vy += dy * force;
         b.vx -= dx * force; b.vy -= dy * force;
-        const reach = a.r + b.r + 3;
+        const reach = a.r + b.r + 6;
         if (d2 < reach * reach) {
           const d = Math.sqrt(d2) || 0.01;
           const push = ((reach - d) / d) * 0.35;
@@ -277,7 +331,7 @@ export class GraphEngine {
       const dx = target.x - source.x || 0.01;
       const dy = target.y - source.y;
       const d = Math.hypot(dx, dy);
-      const rest = external ? 62 : 34 + (1 - clamp(similarity, 0, 1)) * 110;
+      const rest = external ? 76 : 46 + (1 - clamp(similarity, 0, 1)) * 118;
       const pull = ((d - rest) / d) * alpha * 0.32;
       const bias = source.degree / Math.max(1, source.degree + target.degree);
       target.vx -= dx * pull * bias; target.vy -= dy * pull * bias;
@@ -323,7 +377,7 @@ export class GraphEngine {
   }
 
   private radiusOnScreen(node: Node) {
-    return Math.max(2.5, node.r * Math.pow(this.view.k, 0.55));
+    return Math.max(3.5, node.r * Math.pow(this.view.k, 0.55));
   }
 
   private nodeAt(x: number, y: number) {
@@ -359,7 +413,7 @@ export class GraphEngine {
   }
 
   private onPointerDown(event: PointerEvent) {
-    if (event.button !== 0 && event.pointerType === "mouse") return;
+    if (this.pointers.size >= 2 || (event.button !== 0 && event.pointerType === "mouse")) return;
     const point = this.local(event);
     this.canvas.setPointerCapture(event.pointerId);
     this.pointers.set(event.pointerId, point);
@@ -388,7 +442,7 @@ export class GraphEngine {
       const [a, b] = [...this.pointers.values()];
       if (!a || !b) return;
       const distance = Math.hypot(a.x - b.x, a.y - b.y);
-      this.zoomBy(distance / (gesture.distance || distance), (a.x + b.x) / 2, (a.y + b.y) / 2);
+      if (distance > 0 && gesture.distance) this.zoomBy(distance / gesture.distance, (a.x + b.x) / 2, (a.y + b.y) / 2);
       gesture.distance = distance;
       return;
     }
@@ -409,7 +463,7 @@ export class GraphEngine {
   }
 
   private onPointerUp(event: PointerEvent) {
-    this.pointers.delete(event.pointerId);
+    if (!this.pointers.delete(event.pointerId)) return;
     const gesture = this.gesture;
     if (this.pointers.size) {
       // Pinch ended with one finger still down: continue as a pan from here.
@@ -420,7 +474,7 @@ export class GraphEngine {
     this.gesture = null;
     if (!gesture) return;
     if (gesture.node) gesture.node.pinned = false;
-    if (!gesture.moved) {
+    if (event.type === "pointerup" && !gesture.moved) {
       const id = gesture.node?.id ?? null;
       this.selected = id;
       this.callbacks.onSelect(id);
@@ -484,9 +538,10 @@ export class GraphEngine {
     const near = new Set<string>();
     if (focus) {
       near.add(focus);
-      for (const { source, target } of this.edges) {
-        if (source.id === focus) near.add(target.id);
-        if (target.id === focus) near.add(source.id);
+      for (const edge of this.edges) {
+        if (!edge.external && edge.similarity < this.minSimilarity) continue;
+        if (edge.source.id === focus) near.add(edge.target.id);
+        if (edge.target.id === focus) near.add(edge.source.id);
       }
     }
     const vibe = this.matches.size > 0;
@@ -500,13 +555,14 @@ export class GraphEngine {
     const loud: Edge[] = [];
     for (const edge of this.edges) {
       if (this.isHidden(edge.source) || this.isHidden(edge.target)) continue;
+      if (!edge.external && edge.similarity < this.minSimilarity) continue;
       if (edge.external || (focus && (edge.source.id === focus || edge.target.id === focus))) { loud.push(edge); continue; }
       ctx.moveTo(sx(edge.source), sy(edge.source));
       ctx.lineTo(sx(edge.target), sy(edge.target));
     }
     ctx.strokeStyle = palette.edge;
-    ctx.globalAlpha = focus || vibe ? 0.45 : 1;
-    ctx.lineWidth = clamp(view.k, 0.6, 1.2);
+    ctx.globalAlpha = focus || vibe ? 0.35 : 1;
+    ctx.lineWidth = clamp(view.k * 1.25, 1.0, 1.8);
     ctx.stroke();
     ctx.globalAlpha = 1;
     for (const edge of loud) {
@@ -516,8 +572,8 @@ export class GraphEngine {
       ctx.moveTo(sx(edge.source), sy(edge.source));
       ctx.lineTo(sx(edge.target), sy(edge.target));
       ctx.strokeStyle = edge.external ? palette.external : palette.focusEdge;
-      ctx.globalAlpha = focused || !focus ? 0.9 : 0.3;
-      ctx.lineWidth = edge.external ? 1.4 : 1 + clamp(edge.similarity, 0, 1) * 2;
+      ctx.globalAlpha = focused || !focus ? 0.92 : 0.32;
+      ctx.lineWidth = edge.external ? 1.6 : 1.4 + clamp(edge.similarity, 0, 1) * 2.2;
       ctx.stroke();
       if (focused && !edge.external && view.k >= 0.7) {
         const mx = (sx(edge.source) + sx(edge.target)) / 2;
@@ -537,13 +593,16 @@ export class GraphEngine {
     ctx.globalAlpha = 1;
 
     // Nodes
+    const circles: { id: string; x: number; y: number; r: number }[] = [];
     const labels: { node: Node; x: number; y: number; r: number; priority: number; alpha: number }[] = [];
+    const sparse = this.list.length <= 24;
     for (const node of this.list) {
       if (this.isHidden(node)) continue;
       const x = sx(node);
       const y = sy(node);
       if (!onScreen(x, y)) continue;
       const r = this.radiusOnScreen(node);
+      circles.push({ id: node.id, x, y, r });
       const color = this.nodeColor(node, palette);
       const selected = node.id === this.selected;
       const hovered = node.id === this.hovered;
@@ -570,44 +629,95 @@ export class GraphEngine {
         ctx.lineWidth = 1.4; ctx.stroke();
       } else if (node.kind === "pending_review") {
         ctx.fillStyle = palette.surface; ctx.fill();
-        ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.6, r * 0.38); ctx.stroke();
+        ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.8, r * 0.36); ctx.stroke();
       } else {
         ctx.fillStyle = color; ctx.fill();
-        ctx.strokeStyle = palette.surface; ctx.lineWidth = 1.4; ctx.stroke();
+        ctx.strokeStyle = palette.surface; ctx.lineWidth = 1.5; ctx.stroke();
         if (node.kind === "reviewed" && r > 4) {
-          ctx.beginPath(); ctx.arc(x, y, Math.max(1.2, r * 0.24), 0, Math.PI * 2); ctx.fillStyle = palette.surface; ctx.fill();
+          ctx.beginPath(); ctx.arc(x, y, Math.max(1.5, r * 0.24), 0, Math.PI * 2); ctx.fillStyle = palette.surface; ctx.fill();
         }
       }
       const priority = selected ? 1e7 : hovered ? 1e6 : node.kind === "external" ? 1e5 : match !== undefined ? 1e4 + match * 100
         : focus && near.has(node.id) ? 1e3 + node.degree : node.degree * 10 + node.r;
       // Every label competes for space; at far zoom only the important and well-connected ones are tried.
-      if (priority >= 1e3 || view.k >= labelZoom || node.degree >= 3) labels.push({ node, x, y, r, priority, alpha });
+      if (sparse || priority >= 1e3 || view.k >= labelZoom || node.degree >= 3) labels.push({ node, x, y, r, priority, alpha });
     }
     ctx.globalAlpha = 1;
 
-    // Greedy label placement: highest priority first, skip any label that would collide.
+    // Greedy label placement: highest priority first, trying below/above/right/left and avoiding both other labels and node circles.
     labels.sort((a, b) => b.priority - a.priority);
     const placed: { x: number; y: number; w: number; h: number }[] = [];
     const limit = 260;
+    const nodeHits = (box: { x: number; y: number; w: number; h: number }) => {
+      let hits = 0;
+      for (const circle of circles) {
+        const nx = clamp(circle.x, box.x, box.x + box.w);
+        const ny = clamp(circle.y, box.y, box.y + box.h);
+        const dx = circle.x - nx;
+        const dy = circle.y - ny;
+        const pad = circle.r + 3.5;
+        if (dx * dx + dy * dy < pad * pad) hits++;
+      }
+      return hits;
+    };
+    const labelClashes = (box: { x: number; y: number; w: number; h: number }) =>
+      placed.some((other) => box.x < other.x + other.w + 3 && box.x + box.w + 3 > other.x && box.y < other.y + other.h + 3 && box.y + box.h + 3 > other.y);
+
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     for (const label of labels.slice(0, 600)) {
       if (placed.length >= limit) break;
       const strong = label.priority >= 1e6;
-      const text = label.node.title.length > 28 ? `${label.node.title.slice(0, 26)}…` : label.node.title;
+      const text = this.labelText(label.node.title);
       ctx.font = `${strong ? 700 : 500} ${strong ? 12.5 : 11}px ${palette.sans}`;
-      const w = ctx.measureText(text).width + 10;
+      const w = Math.min(ctx.measureText(text).width + 10, width - 8);
+      if (w <= 10 || height < 26) continue;
       const h = strong ? 18 : 16;
-      const box = { x: label.x - w / 2, y: label.y + label.r + 4, w, h };
-      const clash = placed.some((other) => box.x < other.x + other.w && box.x + box.w > other.x && box.y < other.y + other.h && box.y + box.h > other.y);
-      if (clash && label.priority < 1e6) continue;
-      placed.push(box);
-      ctx.globalAlpha = label.alpha * 0.88;
+      const gap = 5;
+      const candidates = [
+        { x: label.x - w / 2, y: label.y + label.r + gap, w, h },
+        { x: label.x - w / 2, y: label.y - label.r - gap - h, w, h },
+        { x: label.x + label.r + gap + 1, y: label.y - h / 2, w, h },
+        { x: label.x - label.r - gap - 1 - w, y: label.y - h / 2, w, h },
+      ];
+      if (sparse) {
+        for (const rows of [1, 2, 3, 4]) {
+          for (const shift of [0, -w / 2, w / 2]) {
+            candidates.push(
+              { ...candidates[0], x: candidates[0].x + shift, y: candidates[0].y + rows * h },
+              { ...candidates[1], x: candidates[1].x + shift, y: candidates[1].y - rows * h },
+            );
+          }
+        }
+      }
+      for (const candidate of candidates) candidate.x = clamp(candidate.x, 4, width - w - 4);
+
+      let chosen: { x: number; y: number; w: number; h: number } | null = null;
+      for (const candidate of candidates) {
+        if (candidate.y < 4 || candidate.y + h > height - 4) continue;
+        if (nodeHits(candidate) > 0) continue;
+        if (labelClashes(candidate)) continue;
+        chosen = candidate;
+        break;
+      }
+      if (!chosen && strong) {
+        // Selected or hovered label still gets drawn, picking the candidate with fewest node overlaps.
+        let bestHits = Infinity;
+        for (const candidate of candidates) {
+          const clamped = { ...candidate, y: clamp(candidate.y, 4, height - h - 4) };
+          const hits = nodeHits(clamped);
+          if (hits < bestHits) { bestHits = hits; chosen = clamped; }
+        }
+      }
+      if (!chosen) continue;
+
+      placed.push(chosen);
+      ctx.globalAlpha = label.alpha * 0.9;
       ctx.fillStyle = palette.surface;
-      ctx.beginPath(); ctx.roundRect(box.x, box.y, w, h, 5); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(chosen.x, chosen.y, w, h, 5); ctx.fill();
       ctx.globalAlpha = label.alpha;
       ctx.fillStyle = label.node.kind === "external" ? palette.external : strong ? palette.ink : palette.ink2;
-      ctx.fillText(text, label.x, box.y + (strong ? 3 : 2.5));
+      ctx.fillText(text, chosen.x + w / 2, chosen.y + (strong ? 3 : 2.5), w - 10);
     }
     ctx.globalAlpha = 1;
   }

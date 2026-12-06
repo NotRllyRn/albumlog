@@ -1,6 +1,6 @@
 "use client";
 
-import { Dices, Maximize, Minus, Plus, Search, X } from "lucide-react";
+import { Dices, Maximize, Minus, Plus, Search, SlidersHorizontal, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CoverArt } from "@/components/public/cover-art";
@@ -39,12 +39,13 @@ function VibeSearch({ onPick, onMatches }: {
 
   const query = text.trim();
   useEffect(() => {
-    if (!query) { report.current([]); return; }
+    report.current([]);
+    if (!query) return;
     const abort = new AbortController();
     const timer = setTimeout(() => {
       fetch(`/api/similarity/vibe?${new URLSearchParams({ q: query, limit: "8" })}`, { signal: abort.signal })
         .then((response) => json<VibeResult>(response))
-        .then((data) => { setResult({ query, data, failed: false }); setActive(0); report.current(data.matches); })
+        .then((data) => { if (abort.signal.aborted) return; setResult({ query, data, failed: false }); setActive(0); report.current(data.matches); })
         .catch(() => { if (!abort.signal.aborted) setResult({ query, data: null, failed: true }); });
     }, 320);
     return () => { clearTimeout(timer); abort.abort(); };
@@ -66,9 +67,9 @@ function VibeSearch({ onPick, onMatches }: {
         onFocus={() => setOpen(true)}
         onChange={(event) => { setText(event.target.value); setOpen(true); }}
         onKeyDown={(event) => {
-          if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); setActive((index) => Math.min(index + 1, matches.length - 1)); }
+          if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); setActive((index) => Math.max(0, Math.min(index + 1, matches.length - 1))); }
           else if (event.key === "ArrowUp") { event.preventDefault(); setActive((index) => Math.max(index - 1, 0)); }
-          else if (event.key === "Enter" && matches[active]) { event.preventDefault(); pick(matches[active].id); }
+          else if (event.key === "Enter" && showList && matches[active]) { event.preventDefault(); pick(matches[active].id); }
           else if (event.key === "Escape") { if (open) setOpen(false); else setText(""); }
         }}
       />
@@ -112,6 +113,8 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hover, setHover] = useState<HoverInfo>(null);
   const [hidden, setHidden] = useState<Set<NodeKind>>(() => new Set());
+  const [minSimilarity, setMinSimilarity] = useState(0);
+  const [linksOpen, setLinksOpen] = useState(false);
   const [discoveries, setDiscoveries] = useState<Record<string, Discovery>>({});
   const [adds, setAdds] = useState<Record<string, AddState>>({});
   const [saveToSpotify, setSaveToSpotify] = useState(false);
@@ -143,13 +146,14 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
 
   useEffect(() => { engine.current?.invalidateTheme(); }, [theme]);
   useEffect(() => { engine.current?.setHidden(hidden); }, [hidden]);
+  useEffect(() => { engine.current?.setMinSimilarity(minSimilarity); }, [minSimilarity]);
 
   useEffect(() => {
     if (graphs[mode]) return;
     const abort = new AbortController();
     fetch(`/api/similarity/graph?mode=${mode}`, { signal: abort.signal })
       .then((response) => json<GraphData>(response))
-      .then((next) => setGraphs((current) => ({ ...current, [mode]: next })))
+      .then((next) => { if (!abort.signal.aborted) setGraphs((current) => ({ ...current, [mode]: next })); })
       .catch(() => { if (!abort.signal.aborted) setFailedMode(mode); });
     return () => abort.abort();
   }, [graphs, mode]);
@@ -204,6 +208,11 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
 
   const counts: Record<NodeKind, number> = { reviewed: 0, pending_review: 0, listen_to: 0, external: releases.size };
   for (const node of data.nodes) counts[kindOf(node)]++;
+  const visibleEdges = useMemo(
+    () => data.edges.filter(({ similarity }) => similarity >= minSimilarity).length,
+    [data.edges, minSimilarity],
+  );
+  const minPct = Math.round(minSimilarity * 100);
   const modeInfo = modes.find(({ value }) => value === mode)!;
 
   return (
@@ -262,10 +271,57 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
             </button>
           ))}
         </div>
-        <div className="graph-zoom" role="group" aria-label="Zoom">
-          <button type="button" className="icon-btn" aria-label="Zoom in" onClick={() => engine.current?.zoomBy(1.3)}><Plus aria-hidden="true" /></button>
-          <button type="button" className="icon-btn" aria-label="Zoom out" onClick={() => engine.current?.zoomBy(1 / 1.3)}><Minus aria-hidden="true" /></button>
-          <button type="button" className="icon-btn" aria-label="Fit graph to view" onClick={() => engine.current?.fit()}><Maximize aria-hidden="true" /></button>
+        <div className="graph-controls-br">
+          <div
+            className="links-control"
+            onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setLinksOpen(false); }}
+            onKeyDown={(event) => { if (event.key === "Escape" && linksOpen) { event.stopPropagation(); setLinksOpen(false); } }}
+          >
+            {linksOpen && (
+              <div id="links-threshold-panel" className="links-pop" role="region" aria-label="Link similarity threshold">
+                <div className="links-pop-head">
+                  <label htmlFor="links-threshold-range" className="links-pop-label">Min similarity</label>
+                  <span className="links-pop-value num">{minPct === 0 ? "All" : `≥ ${minPct}%`}</span>
+                </div>
+                <input
+                  id="links-threshold-range"
+                  type="range"
+                  className="focus-range links-range"
+                  min={0}
+                  max={90}
+                  step={5}
+                  value={minPct}
+                  aria-valuetext={minPct === 0 ? "All links" : `At least ${minPct} percent similarity`}
+                  style={{ "--fill": `${(minPct / 90) * 100}%` } as React.CSSProperties}
+                  onChange={(event) => setMinSimilarity(Number(event.target.value) / 100)}
+                />
+                <div className="links-pop-foot">
+                  <span className="num">{visibleEdges} of {data.edges.length} links</span>
+                  {minPct > 0 && (
+                    <button type="button" className="text-btn" onClick={() => setMinSimilarity(0)}>Reset</button>
+                  )}
+                </div>
+              </div>
+            )}
+            <button
+              type="button"
+              className="links-pill"
+              aria-expanded={linksOpen}
+              aria-controls="links-threshold-panel"
+              data-active={minPct > 0 || undefined}
+              onClick={() => setLinksOpen((open) => !open)}
+              title="Filter edges by minimum similarity"
+            >
+              <SlidersHorizontal aria-hidden="true" />
+              <span>Links</span>
+              {minPct > 0 && <span className="links-pill-val num">≥{minPct}%</span>}
+            </button>
+          </div>
+          <div className="graph-zoom" role="group" aria-label="Zoom">
+            <button type="button" className="icon-btn" aria-label="Zoom in" onClick={() => engine.current?.zoomBy(1.3)}><Plus aria-hidden="true" /></button>
+            <button type="button" className="icon-btn" aria-label="Zoom out" onClick={() => engine.current?.zoomBy(1 / 1.3)}><Minus aria-hidden="true" /></button>
+            <button type="button" className="icon-btn" aria-label="Fit graph to view" onClick={() => engine.current?.fit()}><Maximize aria-hidden="true" /></button>
+          </div>
         </div>
 
         {target && (

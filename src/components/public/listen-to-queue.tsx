@@ -15,11 +15,11 @@ function year(album: QueueAlbum) {
   return album.releaseYear ? String(album.releaseYear) : null;
 }
 
-export function PickedRecord({ album, title = "Tonight’s pick", onLocate }: {
-  album: QueueAlbum; title?: string; onLocate?: () => void;
+export function PickedRecord({ album, title = "Tonight’s pick", onLocate, compact = false }: {
+  album: QueueAlbum; title?: string; onLocate?: () => void; compact?: boolean;
 }) {
   return (
-    <div className="picked-record" aria-live="polite">
+    <div className={`picked-record${compact ? " is-compact" : ""}`} aria-live="polite">
       <div className="picked-art">
         <VinylDisc album={album} className="picked-vinyl" />
         <div className="picked-sleeve"><CoverArt album={album} artists={album.artists} eager /></div>
@@ -49,12 +49,19 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const timer = useRef(0);
+  const request = useRef<AbortController | null>(null);
   const levels = useMemo(() => popularityLevels(albums), [albums]);
 
-  useEffect(() => () => window.clearInterval(timer.current), []);
+  useEffect(() => () => {
+    request.current?.abort();
+    window.clearInterval(timer.current);
+  }, []);
 
   async function pickRandom() {
-    if (busy) return;
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     setBusy(true);
     setError(null);
     const reduced = prefersReducedMotion();
@@ -64,10 +71,11 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
       timer.current = window.setInterval(() => setShuffling(albums[Math.floor(Math.random() * albums.length)].id), 85);
     }
     try {
-      const response = await fetch(`/api/listen-to/random?popularityFocus=${focus}`, { cache: "no-store" });
+      const response = await fetch(`/api/listen-to/random?popularityFocus=${focus}`, { cache: "no-store", signal });
       if (!response.ok) throw new Error();
       const body = await response.json() as { album: QueueAlbum | null };
       if (!reduced) await new Promise((resolve) => setTimeout(resolve, Math.max(0, 900 - (performance.now() - started))));
+      if (signal.aborted) return;
       if (!body.album) setError("The queue is empty right now.");
       else {
         setPick({ album: body.album, focus });
@@ -75,35 +83,44 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
         card?.scrollIntoView({ block: "nearest", behavior: reduced ? "auto" : "smooth" });
       }
     } catch {
-      setError("Couldn’t reach the crate. Try again.");
+      if (!signal.aborted) setError("Couldn’t reach the crate. Try again.");
     } finally {
       window.clearInterval(timer.current);
-      setShuffling(null);
-      setBusy(false);
+      request.current = null;
+      if (!signal.aborted) {
+        setShuffling(null);
+        setBusy(false);
+      }
     }
   }
 
   return (
     <div className="queue-page">
-      <section className="queue-hero" aria-labelledby="queue-title">
-        <div className="queue-hero-copy">
-          <h1 id="queue-title" className="catalog-title">Listen-to</h1>
-          <p className="catalog-lede">
-            <span className="num">{albums.length.toLocaleString("en-US")}</span> records waiting for a first spin.
-            Let the picker choose one, weighted toward deep cuts or crowd favorites.
-          </p>
-        </div>
-        <div className="picker-card">
-          <PopularityFocus value={focus} onChange={setFocus} />
-          <button type="button" className="btn-primary pick-btn" onClick={pickRandom} disabled={busy || !albums.length}>
-            {busy ? <LoaderCircle className="spin" aria-hidden="true" /> : <Dices aria-hidden="true" />}
-            {busy ? "Digging…" : "Pick random"}
-          </button>
-          {error && <p className="picker-error" role="alert">{error}</p>}
-        </div>
-      </section>
+      <header className="catalog-intro">
+        <h1 id="queue-title" className="catalog-title">Listen-to</h1>
+        <p className="catalog-lede">
+          <span className="num">{albums.length.toLocaleString("en-US")}</span> records waiting for a first spin.
+          Weight the picker toward deep cuts or crowd favorites.
+        </p>
+      </header>
 
-      {pick && <PickedRecord key={pick.album.id} album={pick.album} />}
+      <section className="picker-strip" data-picked={pick ? "" : undefined} aria-label="Random record picker">
+        <div className="picker-strip-controls">
+          <PopularityFocus value={focus} onChange={setFocus} />
+          <div className="picker-strip-cta">
+            <button type="button" className="btn-primary pick-btn" onClick={pickRandom} disabled={busy || !albums.length}>
+              {busy ? <LoaderCircle className="spin" aria-hidden="true" /> : <Dices aria-hidden="true" />}
+              {busy ? "Digging…" : pick ? "Pick again" : "Pick random"}
+            </button>
+            {error && <p className="picker-error" role="alert">{error}</p>}
+          </div>
+        </div>
+        {pick && (
+          <div className="picker-strip-result">
+            <PickedRecord key={pick.album.id} album={pick.album} compact />
+          </div>
+        )}
+      </section>
 
       {!albums.length ? (
         <div className="empty-state">
@@ -119,7 +136,10 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
             return (
               <li key={album.id} data-queue-id={album.id} data-state={state} className="queue-item">
                 <Link href={`/albums/${album.slug}`} className="queue-card">
-                  <span className="queue-cover"><CoverArt album={album} artists={album.artists} sizes="220px" /></span>
+                  <span className="queue-cover">
+                    <CoverArt album={album} artists={album.artists} sizes="220px" />
+                    <span className="queue-stamp" aria-hidden="true">Queued</span>
+                  </span>
                   <span className="queue-title">{album.title}</span>
                   <span className="queue-artist">{artistLine(album.artists)}</span>
                   <span className="queue-meta">
