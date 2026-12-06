@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  Disc3, ExternalLink, FileText, LayoutDashboard, List, LogOut, PanelsTopLeft, Plus, UsersRound,
+  Disc3, ExternalLink, FileText, LayoutDashboard, List, LogOut, PanelsTopLeft, Plus, Tags, UsersRound,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -15,6 +15,7 @@ const destinations = [
   { href: "/admin", label: "Dashboard", icon: LayoutDashboard },
   { href: "/admin/albums", label: "Albums", icon: Disc3 },
   { href: "/admin/artists", label: "Artists", icon: UsersRound },
+  { href: "/admin/genres", label: "Genres", icon: Tags },
   { href: "/admin/lists", label: "Lists", icon: List },
   { href: "/admin/posts", label: "Posts", icon: FileText },
 ];
@@ -109,7 +110,7 @@ export function AdminShell({
           </Link>
         ))}
         <details key={pathname} className="relative">
-          <summary className={cn(tabLink, (isActive("/admin/lists") || isActive("/admin/posts")) && "text-primary", "list-none")}>
+          <summary className={cn(tabLink, destinations.slice(3).some(({ href }) => isActive(href)) && "text-primary", "list-none")}>
             <PanelsTopLeft size={18} aria-hidden />
             Content
           </summary>

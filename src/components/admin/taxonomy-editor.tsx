@@ -1,0 +1,230 @@
+"use client";
+
+import { ChevronRight, LockKeyhole, Plus } from "lucide-react";
+import { useState, type FormEvent } from "react";
+
+import { AdminArtwork } from "@/components/admin/admin-artwork";
+import { ArtworkField, cmsRequest, Field, LockButton } from "@/components/admin/cms-controls";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import type { CmsArtist, CmsGenre } from "@/lib/admin-cms";
+import { artistProviderFields, mergeManualLocks } from "@/lib/field-locks";
+import { mediaUrl } from "@/lib/media-path";
+
+type Artist = Pick<CmsArtist, "id" | "name" | "slug" | "imagePath" | "imageUrl" | "lockedFields" | "spotifyId" | "mbid" | "lastfmUrl">;
+type Genre = Pick<CmsGenre, "id" | "name" | "slug" | "colorToken">;
+type Item = Artist | Genre;
+
+const blankArtist: Artist = {
+  id: "", name: "", slug: "", imagePath: null, imageUrl: null, lockedFields: {}, spotifyId: null, mbid: null, lastfmUrl: null,
+};
+const blankGenre: Genre = { id: "", name: "", slug: "", colorToken: null };
+
+function isArtist(item: Item): item is Artist {
+  return "lockedFields" in item;
+}
+
+function editedItem(draft: Item, original: Item) {
+  const previous = new Map(Object.entries(original));
+  const changed = Object.fromEntries(Object.entries(draft).filter(([field, value]) => (
+    field !== "id" && field !== "lockedFields" && value !== previous.get(field)
+  )));
+
+  if (isArtist(draft) && isArtist(original)) {
+    const locks = artistProviderFields.flatMap((field) => {
+      const locked = draft.lockedFields[field] === true;
+      const edited = field === "image" ? "imagePath" in changed || "imageUrl" in changed : field in changed;
+      return edited || locked !== (original.lockedFields[field] === true) ? [[field, locked] as const] : [];
+    });
+    if (locks.length) changed.lockedFields = Object.fromEntries(locks);
+  }
+
+  return changed;
+}
+
+export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; items: Item[] }) {
+  const [rows, setRows] = useState(items);
+  const [original, setOriginal] = useState<Item | null>(null);
+  const [draft, setDraft] = useState<Item | null>(null);
+  const [search, setSearch] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const isArtists = kind === "artist";
+  const heading = isArtists ? "Artists" : "Genres";
+  const endpoint = `/api/admin/${kind}s`;
+  const disabled = busy || uploading;
+  const visible = rows.filter((row) => row.name.toLowerCase().includes(search.trim().toLowerCase()));
+
+  function select(item: Item | null) {
+    setOriginal(item);
+    setDraft(item);
+    setError("");
+    setNotice("");
+    if (item) requestAnimationFrame(() => document.getElementById("taxonomy-name")?.focus());
+  }
+
+  function lock(field: typeof artistProviderFields[number], label: string) {
+    if (!draft || !isArtist(draft) || !draft.id) return undefined;
+    const locked = draft.lockedFields[field] === true;
+    return (
+      <LockButton label={label.toLowerCase()} locked={locked} onToggle={() => {
+        setDraft({ ...draft, lockedFields: mergeManualLocks(draft.lockedFields, [], { [field]: !locked }) });
+      }} />
+    );
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!draft || !original || disabled) return;
+    setBusy(true);
+    setError("");
+    try {
+      const payload = editedItem(draft, original);
+      const result = await cmsRequest<{ artist?: Artist; genre?: Genre }>(
+        draft.id ? `${endpoint}/${draft.id}` : endpoint,
+        draft.id ? "PATCH" : "POST",
+        draft.id ? payload : { ...payload, name: draft.name },
+      );
+      const item = isArtists ? result.artist! : result.genre!;
+      setRows((current) => [...current.filter(({ id }) => id !== item.id), item]
+        .sort((a, b) => a.name.localeCompare(b.name)));
+      select(null);
+      setNotice(`${item.name} saved.`);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : `Couldn’t save ${kind}.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!draft?.id || disabled || !window.confirm(`Delete ${draft.name} and remove it from all linked albums?`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await cmsRequest(`${endpoint}/${draft.id}`, "DELETE");
+      setRows((current) => current.filter(({ id }) => id !== draft.id));
+      select(null);
+      setNotice(`${draft.name} deleted.`);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : `Couldn’t delete ${kind}.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section>
+      <header className="mb-5 flex flex-wrap items-end justify-between gap-3">
+        <h1 className="admin-display text-5xl leading-none">{heading}</h1>
+        <Button type="button" className="min-h-11" disabled={disabled || draft !== null}
+          onClick={() => select(isArtists ? blankArtist : blankGenre)}>
+          <Plus aria-hidden />Add {kind}
+        </Button>
+      </header>
+      {draft && (
+        <form className="admin-editor-panel mb-5" onSubmit={save}>
+          <fieldset className="min-w-0 space-y-3" disabled={disabled}>
+            <h2 className="admin-display text-3xl">{draft.id ? `Edit ${kind}` : `Add ${kind}`}</h2>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field id="taxonomy-name" label="Name" lock={lock("name", "Name")}>
+                <Input id="taxonomy-name" className="h-11" value={draft.name} required
+                  onChange={(event) => setDraft({
+                    ...draft, name: event.target.value,
+                    ...(isArtist(draft) && { lockedFields: mergeManualLocks(draft.lockedFields, ["name"]) }),
+                  })} />
+              </Field>
+              <Field id="taxonomy-slug" label="Slug">
+                <Input id="taxonomy-slug" className="h-11" value={draft.slug} required={Boolean(draft.id)}
+                  placeholder="Generated from name" onChange={(event) => setDraft({ ...draft, slug: event.target.value })} />
+              </Field>
+            </div>
+            {isArtist(draft) ? (
+              <>
+                <ArtworkField
+                  label="Artist image" path={draft.imagePath} url={draft.imageUrl} lock={lock("image", "Artist image")}
+                  portrait uploading={uploading} onUploading={setUploading} onError={setError}
+                  onChange={(imagePath, imageUrl) => setDraft({
+                    ...draft, imagePath, imageUrl, lockedFields: mergeManualLocks(draft.lockedFields, ["image"]),
+                  })}
+                />
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {([
+                    ["spotifyId", "Spotify ID"], ["mbid", "MusicBrainz ID"], ["lastfmUrl", "Last.fm URL"],
+                  ] as const).map(([field, label]) => (
+                    <Field key={field} id={`artist-${field}`} label={label}
+                      lock={field !== "spotifyId" ? lock(field, label) : undefined}>
+                      <Input id={`artist-${field}`} className="h-11" value={draft[field] ?? ""}
+                        onChange={(event) => setDraft({
+                          ...draft, [field]: event.target.value || null,
+                          lockedFields: mergeManualLocks(draft.lockedFields, [field]),
+                        })} />
+                    </Field>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <Field id="genre-color" label="Color token" hint="Use a token name or a hex color.">
+                <div className="flex items-center gap-2">
+                  <ColorSwatch token={draft.colorToken} />
+                  <Input id="genre-color" className="h-11" value={draft.colorToken ?? ""}
+                    onChange={(event) => setDraft({ ...draft, colorToken: event.target.value || null })} />
+                </div>
+              </Field>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+              {draft.id && <Button type="button" variant="ghost" className="min-h-11 text-destructive"
+                onClick={() => void remove()}>Delete {kind}</Button>}
+              <div className="ml-auto flex gap-2">
+                <Button type="button" variant="outline" className="min-h-11" onClick={() => select(null)}>Cancel</Button>
+                <Button type="submit" className="min-h-11">{busy ? "Saving…" : `Save ${kind}`}</Button>
+              </div>
+            </div>
+          </fieldset>
+          {error && <p role="alert" className="mt-3 text-destructive">{error}</p>}
+        </form>
+      )}
+      {notice && <p role="status" className="mb-3 text-muted-foreground">{notice}</p>}
+      <label htmlFor="taxonomy-search" className="sr-only">Search {heading.toLowerCase()}</label>
+      <Input id="taxonomy-search" type="search" className="mb-3 h-11" placeholder={`Search ${heading.toLowerCase()}`}
+        value={search} onChange={(event) => setSearch(event.target.value)} />
+      {visible.length ? (
+        <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
+          {visible.map((row) => (
+            <li key={row.id}>
+              <button type="button" disabled={disabled || draft !== null}
+                className="flex min-h-14 w-full items-center gap-3 px-3 py-2.5 text-left hover:bg-muted disabled:opacity-60"
+                onClick={() => select(row)}>
+                {isArtist(row) ? (
+                  <AdminArtwork portrait url={mediaUrl(row.imagePath) ?? row.imageUrl} className="w-10" />
+                ) : <ColorSwatch token={row.colorToken} />}
+                <div className="min-w-0 flex-1">
+                  <div className="break-words font-semibold">{row.name}</div>
+                  {!isArtist(row) && row.colorToken && <div className="break-words font-mono text-xs text-muted-foreground">{row.colorToken}</div>}
+                </div>
+                {isArtist(row) && row.lockedFields.image && (
+                  <span className="admin-cms-chip bg-[var(--admin-amber-bg)] text-[var(--admin-amber)]">
+                    <LockKeyhole size={12} aria-hidden />Image locked
+                  </span>
+                )}
+                <ChevronRight size={17} className="shrink-0 text-muted-foreground" aria-hidden />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="rounded-lg border border-border bg-card p-5 text-muted-foreground">
+          {search.trim() ? `No ${heading.toLowerCase()} match your search.` : `No ${heading.toLowerCase()} yet.`}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function ColorSwatch({ token }: { token: string | null }) {
+  const color = token && /^#(?:[a-f0-9]{3}|[a-f0-9]{4}|[a-f0-9]{6}|[a-f0-9]{8})$/i.test(token) ? token : undefined;
+  return <span aria-hidden className="size-6 shrink-0 rounded-full border border-border bg-muted"
+    style={{ backgroundColor: color }} />;
+}

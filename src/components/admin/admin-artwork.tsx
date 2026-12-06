@@ -4,6 +4,7 @@ import { Disc3, UserRound } from "lucide-react";
 import Image from "next/image";
 import { useState } from "react";
 
+import { isMediaPath } from "@/lib/media-path";
 import { cn } from "@/lib/utils";
 
 export function AdminArtwork({
@@ -16,7 +17,9 @@ export function AdminArtwork({
 }) {
   const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
   const Icon = portrait ? UserRound : Disc3;
-  const showImage = url && url !== brokenUrl && /^https?:\/\//i.test(url);
+  const showImage = url && url !== brokenUrl && (
+    /^https?:\/\//i.test(url) || (url.startsWith("/api/media/") && isMediaPath(url.slice("/api/media/".length)))
+  );
 
   return (
     <div className={cn("relative grid aspect-square shrink-0 place-items-center overflow-hidden rounded-md bg-muted", className)}>

@@ -181,7 +181,7 @@ function trustedOrigin(request: Request): string {
   return `${proto}://${host}`;
 }
 
-export function requireSameOrigin(request: Request): Response | null {
+export function requireSameOrigin(request: Request, allowNavigation = false): Response | null {
   const fetchSite = request.headers.get("sec-fetch-site");
   const origin = request.headers.get("origin");
   const expected = trustedOrigin(request);
@@ -197,7 +197,8 @@ export function requireSameOrigin(request: Request): Response | null {
     return null;
   }
 
-  if (fetchSite === "same-origin") {
+  if (fetchSite === "same-origin" ||
+    (allowNavigation && request.method === "GET" && (!fetchSite || fetchSite === "none"))) {
     return null;
   }
 
@@ -212,17 +213,17 @@ export function requireJsonContentType(request: Request): Response | null {
   return null;
 }
 
-export async function readBoundedJson(
+export async function readBoundedBody(
   request: Request,
-  maxBytes = maxJsonBodyBytes,
-): Promise<{ ok: true; data: unknown } | { ok: false; response: Response }> {
+  maxBytes: number,
+): Promise<{ ok: true; data: Uint8Array<ArrayBuffer> } | { ok: false; response: Response }> {
   const contentLength = Number(request.headers.get("content-length"));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     return { ok: false, response: adminJson({ error: "Request body too large." }, 413) };
   }
 
   if (!request.body) {
-    return { ok: false, response: adminJson({ error: "Invalid JSON body." }, 400) };
+    return { ok: false, response: adminJson({ error: "Invalid request body." }, 400) };
   }
 
   const reader = request.body.getReader();
@@ -241,12 +242,24 @@ export async function readBoundedJson(
       chunks.push(value);
     }
   } catch {
-    return { ok: false, response: adminJson({ error: "Invalid JSON body." }, 400) };
+    return { ok: false, response: adminJson({ error: "Invalid request body." }, 400) };
   }
 
-  const text = Buffer.concat(chunks).toString("utf8");
+  return { ok: true, data: Buffer.concat(chunks) };
+}
+
+export async function readBoundedJson(
+  request: Request,
+  maxBytes = maxJsonBodyBytes,
+): Promise<{ ok: true; data: unknown } | { ok: false; response: Response }> {
+  const body = await readBoundedBody(request, maxBytes);
+  if (!body.ok) {
+    return body.response.status === 400
+      ? { ok: false, response: adminJson({ error: "Invalid JSON body." }, 400) }
+      : body;
+  }
   try {
-    return { ok: true, data: JSON.parse(text) };
+    return { ok: true, data: JSON.parse(new TextDecoder().decode(body.data)) };
   } catch {
     return { ok: false, response: adminJson({ error: "Invalid JSON body." }, 400) };
   }

@@ -9,6 +9,7 @@ import { AdminArtwork } from "@/components/admin/admin-artwork";
 import { Button } from "@/components/ui/button";
 import { adminLoginPath } from "@/lib/admin-path";
 import type { AdminDashboardData } from "@/lib/admin-dashboard";
+import { mediaUrl } from "@/lib/media-path";
 import { cn } from "@/lib/utils";
 
 type ProgressAlbum = AdminDashboardData["inProgress"][number];
@@ -124,7 +125,7 @@ function PendingReviewRow({ album }: { album: PendingAlbum }) {
         href={`/admin/albums/${album.id}`}
         className="group grid grid-cols-[2.75rem_minmax(0,1fr)_auto] items-center gap-3 px-3 py-3 transition-colors hover:bg-muted sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] sm:px-4"
       >
-        <AdminArtwork url={album.coverUrl} className="w-full self-start sm:self-center" />
+        <AdminArtwork url={mediaUrl(album.coverPath) ?? album.coverUrl} className="w-full self-start sm:self-center" />
         <div className="min-w-0">
           <div className="font-semibold break-words">{album.title}</div>
           {album.artistName && <div className="text-sm break-words text-muted-foreground">{album.artistName}</div>}
@@ -167,7 +168,7 @@ function ListeningCard({ album, playback, disabled, publish }: {
   return (
     <article className={cn(panel, "flex min-w-0 flex-col gap-3.5 p-3.5")}>
       <div className="flex items-start gap-3">
-        <AdminArtwork url={album.coverUrl} className="w-14" />
+        <AdminArtwork url={mediaUrl(album.coverPath) ?? album.coverUrl} className="w-14" />
         <div className="min-w-0">
           <h3 className="font-semibold break-words">{album.title}</h3>
           {album.artistName && <p className="break-words text-muted-foreground">{album.artistName}</p>}
@@ -233,7 +234,7 @@ function ArtworkDiff({ artist, disabled, choose }: {
       <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2.5">
         <div>
           <p className="mb-1.5 text-xs font-medium text-muted-foreground">Current</p>
-          <AdminArtwork portrait url={artist.imageUrl} alt={`Current portrait of ${artist.name}`} />
+          <AdminArtwork portrait url={mediaUrl(artist.imagePath) ?? artist.imageUrl} alt={`Current portrait of ${artist.name}`} />
         </div>
         <ArrowRight size={15} aria-hidden className="mt-5 text-muted-foreground" />
         <div>

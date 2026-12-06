@@ -84,3 +84,117 @@
     padding-bottom: 3rem;
   }
 }
+
+.admin-editor-columns {
+  display: grid;
+  align-items: start;
+  gap: 1rem;
+}
+
+.admin-editor-panel {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  background: var(--card);
+  padding: clamp(0.875rem, 2vw, 1.25rem);
+}
+
+.admin-cms-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border-radius: 0.3rem;
+  padding: 0.15rem 0.4rem;
+  font-size: 0.75rem;
+}
+
+.admin-segment {
+  height: auto !important;
+  gap: 0.25rem;
+  border-radius: 0.5rem;
+  padding: 0.2rem;
+  background: var(--muted);
+}
+
+.admin-segment button {
+  min-height: 44px;
+  white-space: normal;
+}
+
+.admin-segment button[aria-pressed="true"] {
+  background: var(--card);
+}
+
+.admin-save-bar {
+  position: sticky;
+  bottom: calc(3.5rem + env(safe-area-inset-bottom));
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  border-block: 1px solid var(--border);
+  padding: 0.65rem 0;
+  background: var(--background);
+}
+
+.admin-delete-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(calc(100% - 2rem), 30rem);
+  max-height: calc(100% - 2rem);
+  margin: auto;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  padding: 1.25rem;
+  background: var(--card);
+  color: var(--foreground);
+}
+
+.admin-delete-dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.admin-markdown > * + * {
+  margin-top: 0.65em;
+}
+
+.admin-markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.18em;
+  font-weight: 600;
+}
+
+.admin-markdown :is(ul, ol) {
+  padding-inline-start: 1.4em;
+}
+
+.admin-markdown ul { list-style: disc; }
+.admin-markdown ol { list-style: decimal; }
+
+.admin-markdown blockquote {
+  border-inline-start: 2px solid var(--border);
+  padding-inline-start: 0.75em;
+}
+
+.admin-markdown pre {
+  overflow: auto;
+  border-radius: 0.35rem;
+  padding: 0.5em;
+  background: var(--muted);
+}
+
+.admin-markdown a {
+  color: var(--primary);
+  text-decoration: underline;
+}
+
+@media (min-width: 768px) {
+  .admin-save-bar { bottom: 0; }
+}
+
+@media (min-width: 1024px) {
+  .admin-editor-columns {
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  }
+}

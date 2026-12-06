@@ -16,6 +16,7 @@ export const adminAlbumFields = {
     where aa.album_id = albums.id
   )`,
   coverUrl: albums.coverUrl,
+  coverPath: albums.coverPath,
   status: albums.status,
 };
 
@@ -140,7 +141,10 @@ export async function getDashboardData() {
         select count(*)::int from ${tracks} t where t.album_id = albums.id
       )`,
       lockedFieldCount: sql<number>`(
-        select count(*)::int from jsonb_each(${albums.lockedFields}) as field
+        select count(distinct case
+          when field.key in ('cover', 'coverUrl', 'coverPath') then 'cover'
+          else field.key
+        end)::int from jsonb_each(${albums.lockedFields}) as field
         where field.value = 'true'::jsonb
       )`,
       hasMetadataVec: sql<boolean>`${albums.metadataVec} is not null`,
@@ -167,6 +171,7 @@ export async function getDashboardData() {
       id: artists.id,
       name: artists.name,
       imageUrl: artists.imageUrl,
+      imagePath: artists.imagePath,
       pendingImageUrl: sql<string>`${artists.pendingImageUrl}`,
       pendingImageDetectedAt: artists.pendingImageDetectedAt,
       imageLocked: sql<boolean>`coalesce(${artists.lockedFields}->'image' = 'true'::jsonb, false)`,
@@ -253,4 +258,4 @@ export async function getDashboardData() {
 
 export type AdminDashboardData = Awaited<ReturnType<typeof getDashboardData>>;
 
-export const isRecordId = (id: string) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+export const isRecordId = (id: string) => id.length === 36 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
