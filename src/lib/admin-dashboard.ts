@@ -1,4 +1,4 @@
-import { asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { cache } from "react";
 
 import { getDatabase } from "@/db";
@@ -129,7 +129,7 @@ export async function getDashboardData() {
   const { db } = getDatabase();
   const statusFilter = inArray(albums.status, ["in_progress", "pending_review"]);
   const [
-    albumRows, tracked, inProgressAlbumTracks, pendingArtistArtwork, jobGroups, statusCounts, [catalogCounts], poller,
+    albumRows, tracked, inProgressAlbumTracks, pendingArtistArtwork, jobGroups, audioJobRows, statusCounts, [catalogCounts], poller,
   ] = await Promise.all([
     db.select({
       ...adminAlbumFields,
@@ -186,6 +186,23 @@ export async function getDashboardData() {
         filter (where ${jobs.type} = 'check_artist_artwork' and ${jobs.status} = 'completed')::text`,
     }).from(jobs).groupBy(jobs.status),
     db.select({
+      id: jobs.id,
+      status: jobs.status,
+      attempts: jobs.attempts,
+      lastError: jobs.lastError,
+      updatedAt: jobs.updatedAt,
+      albumId: albums.id,
+      albumTitle: albums.title,
+    }).from(jobs)
+      .leftJoin(albums, sql`${albums.id}::text = ${jobs.payload}->>'albumId'`)
+      .where(and(eq(jobs.type, "embed_audio"), ne(jobs.status, "completed")))
+      .orderBy(
+        sql`case ${jobs.status} when 'failed' then 0 when 'running' then 1 else 2 end`,
+        desc(jobs.updatedAt),
+        asc(jobs.id),
+      )
+      .limit(40),
+    db.select({
       status: albums.status,
       count: sql<number>`count(*)::int`,
     }).from(albums).groupBy(albums.status),
@@ -219,7 +236,8 @@ export async function getDashboardData() {
   const pendingJobs = jobGroups.find((row) => row.status === "pending");
   const runningJobs = jobGroups.find((row) => row.status === "running");
   const failedJobs = jobGroups.find((row) => row.status === "failed");
-  const lastArtworkCheck = jobGroups.find((row) => row.status === "completed")?.lastArtworkCheck;
+  const completedJobs = jobGroups.find((row) => row.status === "completed");
+  const lastArtworkCheck = completedJobs?.lastArtworkCheck;
   const withTrackCount = (row: typeof albumRows[number]) => ({
     ...row,
     totalTracks: Math.max(row.totalTracks ?? 0, row.tracklistCount),
@@ -236,6 +254,7 @@ export async function getDashboardData() {
     })),
     pendingReview: albumRows.filter((row) => row.status === "pending_review").map(withTrackCount),
     pendingArtistArtwork,
+    audioJobs: audioJobRows,
     jobsSummary: {
       pending: pendingJobs?.count ?? 0,
       running: runningJobs?.count ?? 0,
@@ -243,6 +262,7 @@ export async function getDashboardData() {
       audioPending: pendingJobs?.audioCount ?? 0,
       audioRunning: runningJobs?.audioCount ?? 0,
       audioFailed: failedJobs?.audioCount ?? 0,
+      audioCompleted: completedJobs?.audioCount ?? 0,
       lastArtworkCheck: lastArtworkCheck ? new Date(lastArtworkCheck) : null,
       ...poller,
     },

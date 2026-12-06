@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CoverArt } from "@/components/public/cover-art";
 import { useTheme } from "@/components/public/theme";
 
-import { GraphEngine, type HoverInfo, type NodeKind } from "./graph-engine";
+import { DEFAULT_GRAPH_FORCES, GraphEngine, type GraphForces, type HoverInfo, type NodeKind } from "./graph-engine";
 import { GraphInspector, type InspectorTarget } from "./graph-inspector";
 import { RandomDialog } from "./random-dialog";
 import { modes, statusName, type AddState, type Discovery, type GraphAlbum, type GraphData, type Mode, type Release, type VibeResult } from "./types";
@@ -114,6 +114,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [hover, setHover] = useState<HoverInfo>(null);
   const [hidden, setHidden] = useState<Set<NodeKind>>(() => new Set());
   const [minSimilarity, setMinSimilarity] = useState(0);
+  const [forces, setForces] = useState<GraphForces>(() => ({ ...DEFAULT_GRAPH_FORCES }));
   const [linksOpen, setLinksOpen] = useState(false);
   const [discoveries, setDiscoveries] = useState<Record<string, Discovery>>({});
   const [adds, setAdds] = useState<Record<string, AddState>>({});
@@ -147,6 +148,11 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   useEffect(() => { engine.current?.invalidateTheme(); }, [theme]);
   useEffect(() => { engine.current?.setHidden(hidden); }, [hidden]);
   useEffect(() => { engine.current?.setMinSimilarity(minSimilarity); }, [minSimilarity]);
+  const forcesMounted = useRef(false);
+  useEffect(() => {
+    engine.current?.setForces(forces, forcesMounted.current);
+    forcesMounted.current = true;
+  }, [forces]);
 
   useEffect(() => {
     if (graphs[mode]) return;
@@ -213,6 +219,15 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
     [data.edges, minSimilarity],
   );
   const minPct = Math.round(minSimilarity * 100);
+  const forcesCustomized = forces.centerStrength !== DEFAULT_GRAPH_FORCES.centerStrength
+    || forces.repelStrength !== DEFAULT_GRAPH_FORCES.repelStrength
+    || forces.linkStrength !== DEFAULT_GRAPH_FORCES.linkStrength
+    || forces.linkDistance !== DEFAULT_GRAPH_FORCES.linkDistance;
+  const controlsCustomized = minPct > 0 || forcesCustomized;
+  const resetControls = () => {
+    setMinSimilarity(0);
+    setForces({ ...DEFAULT_GRAPH_FORCES });
+  };
   const modeInfo = modes.find(({ value }) => value === mode)!;
 
   return (
@@ -278,7 +293,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
             onKeyDown={(event) => { if (event.key === "Escape" && linksOpen) { event.stopPropagation(); setLinksOpen(false); } }}
           >
             {linksOpen && (
-              <div id="links-threshold-panel" className="links-pop" role="region" aria-label="Link similarity threshold">
+              <div id="links-threshold-panel" className="links-pop" role="region" aria-label="Graph links and forces">
                 <div className="links-pop-head">
                   <label htmlFor="links-threshold-range" className="links-pop-label">Min similarity</label>
                   <span className="links-pop-value num">{minPct === 0 ? "All" : `≥ ${minPct}%`}</span>
@@ -297,10 +312,81 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                 />
                 <div className="links-pop-foot">
                   <span className="num">{visibleEdges} of {data.edges.length} links</span>
-                  {minPct > 0 && (
-                    <button type="button" className="text-btn" onClick={() => setMinSimilarity(0)}>Reset</button>
-                  )}
                 </div>
+
+                <div className="forces-divider" />
+                <p className="forces-heading">Forces</p>
+
+                <div className="links-pop-head">
+                  <label htmlFor="force-center-range" className="links-pop-label">Center force</label>
+                  <span className="links-pop-value num">{forces.centerStrength.toFixed(3)}</span>
+                </div>
+                <input
+                  id="force-center-range"
+                  type="range"
+                  className="focus-range links-range"
+                  min={0.001}
+                  max={0.08}
+                  step={0.001}
+                  value={forces.centerStrength}
+                  style={{ "--fill": `${((forces.centerStrength - 0.001) / (0.08 - 0.001)) * 100}%` } as React.CSSProperties}
+                  onChange={(event) => setForces((cur) => ({ ...cur, centerStrength: Number(event.target.value) }))}
+                />
+
+                <div className="links-pop-head">
+                  <label htmlFor="force-repel-range" className="links-pop-label">Repel force</label>
+                  <span className="links-pop-value num">{Math.round(forces.repelStrength)}</span>
+                </div>
+                <input
+                  id="force-repel-range"
+                  type="range"
+                  className="focus-range links-range"
+                  min={50}
+                  max={1600}
+                  step={10}
+                  value={forces.repelStrength}
+                  style={{ "--fill": `${((forces.repelStrength - 50) / (1600 - 50)) * 100}%` } as React.CSSProperties}
+                  onChange={(event) => setForces((cur) => ({ ...cur, repelStrength: Number(event.target.value) }))}
+                />
+
+                <div className="links-pop-head">
+                  <label htmlFor="force-link-range" className="links-pop-label">Link force</label>
+                  <span className="links-pop-value num">{forces.linkStrength.toFixed(2)}</span>
+                </div>
+                <input
+                  id="force-link-range"
+                  type="range"
+                  className="focus-range links-range"
+                  min={0.05}
+                  max={1.2}
+                  step={0.05}
+                  value={forces.linkStrength}
+                  style={{ "--fill": `${((forces.linkStrength - 0.05) / (1.2 - 0.05)) * 100}%` } as React.CSSProperties}
+                  onChange={(event) => setForces((cur) => ({ ...cur, linkStrength: Number(event.target.value) }))}
+                />
+
+                <div className="links-pop-head">
+                  <label htmlFor="force-distance-range" className="links-pop-label">Link distance</label>
+                  <span className="links-pop-value num">{Math.round(forces.linkDistance)}</span>
+                </div>
+                <input
+                  id="force-distance-range"
+                  type="range"
+                  className="focus-range links-range"
+                  min={20}
+                  max={240}
+                  step={5}
+                  value={forces.linkDistance}
+                  style={{ "--fill": `${((forces.linkDistance - 20) / (240 - 20)) * 100}%` } as React.CSSProperties}
+                  onChange={(event) => setForces((cur) => ({ ...cur, linkDistance: Number(event.target.value) }))}
+                />
+
+                {controlsCustomized && (
+                  <div className="links-pop-foot">
+                    <span />
+                    <button type="button" className="text-btn" onClick={resetControls}>Reset defaults</button>
+                  </div>
+                )}
               </div>
             )}
             <button
@@ -308,12 +394,12 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
               className="links-pill"
               aria-expanded={linksOpen}
               aria-controls="links-threshold-panel"
-              data-active={minPct > 0 || undefined}
+              data-active={controlsCustomized || undefined}
               onClick={() => setLinksOpen((open) => !open)}
-              title="Filter edges by minimum similarity"
+              title="Adjust link threshold and graph forces"
             >
               <SlidersHorizontal aria-hidden="true" />
-              <span>Links</span>
+              <span>Forces</span>
               {minPct > 0 && <span className="links-pill-val num">≥{minPct}%</span>}
             </button>
           </div>

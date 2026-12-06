@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, Check, ChevronDown, ChevronRight, LockKeyhole, Send } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronRight, LockKeyhole, RotateCcw, Send } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, useTransition, type ReactNode } from "react";
@@ -62,8 +62,8 @@ function WorkerStrip({ summary, artworkCount }: {
     },
     {
       label: "Audio embedder",
-      value: summary.audioRunning ? `${summary.audioRunning} running` : "Idle",
-      detail: `${summary.audioPending} queued, ${summary.audioFailed} failed`,
+      value: summary.audioRunning ? `${summary.audioRunning} running` : summary.audioPending ? `${summary.audioPending} queued` : "Idle",
+      detail: `${summary.audioCompleted} done, ${summary.audioPending} queued, ${summary.audioFailed} failed`,
     },
     {
       label: "Job queue",
@@ -262,7 +262,8 @@ function ArtworkDiff({ artist, disabled, choose }: {
 }
 
 export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashboardData; spotifyConfigured: boolean }) {
-  const { pendingReview, inProgress, pendingArtistArtwork, jobsSummary } = data;
+  const { pendingReview, inProgress, pendingArtistArtwork, audioJobs, jobsSummary } = data;
+  const audioQueueTotal = jobsSummary.audioRunning + jobsSummary.audioPending + jobsSummary.audioFailed;
   const nextAlbum = pendingReview[0];
   const router = useRouter();
   const [busy, setBusy] = useState(false);
@@ -361,24 +362,92 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
           </DashboardSection>
         </div>
 
-        <DashboardSection title="Artist artwork" count={pendingArtistArtwork.length}>
-          {pendingArtistArtwork.length ? (
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
-              {pendingArtistArtwork.map((artist) => (
-                <ArtworkDiff
-                  key={artist.id}
-                  artist={artist}
-                  disabled={busy || refreshing}
-                  choose={(action) => decide(
-                    `/api/admin/artists/${artist.id}/artwork`,
-                    action === "approve" ? `Approved new artwork for ${artist.name}.` : `Kept current artwork for ${artist.name}.`,
-                    { action, pendingImageUrl: artist.pendingImageUrl },
-                  )}
-                />
-              ))}
-            </div>
-          ) : <EmptyQueue>No artwork changes to review.</EmptyQueue>}
-        </DashboardSection>
+        <div className="grid gap-7">
+          <DashboardSection title="Audio embedding queue" count={audioQueueTotal}>
+            {audioJobs.length ? (
+              <div className={cn(panel, "overflow-hidden")}>
+                {jobsSummary.audioFailed > 0 && (
+                  <div className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2.5 text-xs">
+                    <span className="text-destructive">{jobsSummary.audioFailed} failed (stayed in queue)</span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || refreshing}
+                      onClick={() => decide("/api/admin/jobs/retry", "Queued failed audio jobs for retry.")}
+                    >
+                      <RotateCcw size={13} aria-hidden />Retry all failed
+                    </Button>
+                  </div>
+                )}
+                <ul className="max-h-96 divide-y divide-border overflow-y-auto">
+                  {audioJobs.map((job) => (
+                    <li key={job.id} className="flex items-start justify-between gap-2.5 px-3.5 py-2.5 text-xs">
+                      <div className="min-w-0">
+                        {job.albumId ? (
+                          <Link href={`/admin/albums/${job.albumId}`} className="font-medium break-words hover:underline">
+                            {job.albumTitle ?? "Unknown album"}
+                          </Link>
+                        ) : (
+                          <span className="font-medium">{job.albumTitle ?? "Unknown album"}</span>
+                        )}
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span className={cn(
+                            chip,
+                            job.status === "failed" && "bg-destructive/15 text-destructive",
+                            job.status === "running" && readyChip,
+                          )}>
+                            {job.status === "failed" ? `Failed (${job.attempts}/3)`
+                              : job.status === "running" ? "Embedding…"
+                              : job.attempts > 0 ? `Retrying (${job.attempts}/3)` : "Queued"}
+                          </span>
+                          <time dateTime={job.updatedAt.toISOString()} className="font-mono text-muted-foreground">
+                            {timeFormat.format(job.updatedAt)} UTC
+                          </time>
+                        </div>
+                        {job.lastError && (
+                          <p className="mt-1 break-words text-muted-foreground">{job.lastError}</p>
+                        )}
+                      </div>
+                      {job.status === "failed" && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="shrink-0"
+                          disabled={busy || refreshing}
+                          aria-label={`Retry embedding for ${job.albumTitle ?? "album"}`}
+                          onClick={() => decide("/api/admin/jobs/retry", `Re-queued ${job.albumTitle ?? "album"} for embedding.`, { jobId: job.id })}
+                        >
+                          <RotateCcw size={12} aria-hidden />Retry
+                        </Button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : <EmptyQueue>No audio embedding jobs queued or failed.</EmptyQueue>}
+          </DashboardSection>
+
+          <DashboardSection title="Artist artwork" count={pendingArtistArtwork.length}>
+            {pendingArtistArtwork.length ? (
+              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
+                {pendingArtistArtwork.map((artist) => (
+                  <ArtworkDiff
+                    key={artist.id}
+                    artist={artist}
+                    disabled={busy || refreshing}
+                    choose={(action) => decide(
+                      `/api/admin/artists/${artist.id}/artwork`,
+                      action === "approve" ? `Approved new artwork for ${artist.name}.` : `Kept current artwork for ${artist.name}.`,
+                      { action, pendingImageUrl: artist.pendingImageUrl },
+                    )}
+                  />
+                ))}
+              </div>
+            ) : <EmptyQueue>No artwork changes to review.</EmptyQueue>}
+          </DashboardSection>
+        </div>
       </div>
     </div>
   );

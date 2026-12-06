@@ -35,6 +35,25 @@ export function getListenTo() {
   ), { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
+export function getListenToPage(page = 1, limit = 48) {
+  const safePage = Math.max(1, Math.floor(page));
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+  const offset = (safePage - 1) * safeLimit;
+  const { db } = getDatabase();
+  return db.transaction(async (tx) => {
+    const [[{ total }], rows] = await Promise.all([
+      tx.select({ total: count() }).from(albums).where(visibleQueue),
+      tx.select(albumSummaryFields).from(albums).where(visibleQueue).orderBy(...queueOrder).limit(safeLimit).offset(offset),
+    ]);
+    return {
+      albums: await withAlbumTaxonomy(tx, rows),
+      total: Number(total ?? 0),
+      page: safePage,
+      limit: safeLimit,
+    };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
 export const popularityFocusInput = z.string().regex(/^\d+(?:\.\d+)?$/).transform(Number)
   .pipe(z.number().min(0).max(100)).default(0);
 

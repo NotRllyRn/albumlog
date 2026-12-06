@@ -6,6 +6,91 @@
 export type NodeKind = "reviewed" | "pending_review" | "listen_to" | "external";
 export type GraphInputNode = { id: string; title: string; kind: NodeKind };
 export type GraphInputEdge = { source: string; target: string; similarity: number };
+export type GraphForces = {
+  centerStrength: number;
+  repelStrength: number;
+  linkStrength: number;
+  linkDistance: number;
+};
+
+export const DEFAULT_GRAPH_FORCES: GraphForces = {
+  centerStrength: 0.005,
+  repelStrength: 1220,
+  linkStrength: 0.92,
+  linkDistance: 56,
+};
+
+type Quad = {
+  x0: number; y0: number; x1: number; y1: number;
+  cx: number; cy: number; mass: number;
+  node: Node | null;
+  children: (Quad | null)[] | null;
+};
+
+function makeQuad(x0: number, y0: number, x1: number, y1: number): Quad {
+  return { x0, y0, x1, y1, cx: 0, cy: 0, mass: 0, node: null, children: null };
+}
+
+function quadInsert(q: Quad, node: Node, depth = 0) {
+  if (q.mass === 0 && !q.children) {
+    q.node = node;
+    q.cx = node.x;
+    q.cy = node.y;
+    q.mass = 1;
+    return;
+  }
+  const mx = (q.x0 + q.x1) * 0.5;
+  const my = (q.y0 + q.y1) * 0.5;
+  const place = (target: Node) => {
+    const idx = (target.x >= mx ? 1 : 0) + (target.y >= my ? 2 : 0);
+    let child = q.children![idx];
+    if (!child) {
+      child = makeQuad(
+        idx & 1 ? mx : q.x0, idx & 2 ? my : q.y0,
+        idx & 1 ? q.x1 : mx, idx & 2 ? q.y1 : my,
+      );
+      q.children![idx] = child;
+    }
+    quadInsert(child, target, depth + 1);
+  };
+  if (depth < 14) {
+    if (!q.children) {
+      q.children = [null, null, null, null];
+      if (q.node) { const prev = q.node; q.node = null; place(prev); }
+    }
+    place(node);
+  }
+  const m = q.mass + 1;
+  q.cx = (q.cx * q.mass + node.x) / m;
+  q.cy = (q.cy * q.mass + node.y) / m;
+  q.mass = m;
+}
+
+function quadRepel(q: Quad, node: Node, repel: number, alpha: number) {
+  if (q.mass === 0 || q.node === node) return;
+  const dx = q.cx - node.x;
+  const dy = q.cy - node.y;
+  const d2 = dx * dx + dy * dy;
+  const size = q.x1 - q.x0;
+  if (!q.children || (size * size) / Math.max(d2, 1) < 0.64) {
+    const dist2 = Math.max(d2, 25);
+    const force = (-repel * q.mass * alpha) / dist2;
+    node.vx += (dx || 0.01) * force;
+    node.vy += dy * force;
+    if (q.node && d2 < (node.r + q.node.r + 7) ** 2) {
+      const d = Math.sqrt(d2) || 0.01;
+      const reach = node.r + q.node.r + 7;
+      const push = ((reach - d) / d) * 0.28;
+      node.x -= dx * push;
+      node.y -= dy * push;
+    }
+    return;
+  }
+  for (let i = 0; i < 4; i++) {
+    const child = q.children[i];
+    if (child) quadRepel(child, node, repel, alpha);
+  }
+}
 
 type Node = GraphInputNode & {
   x: number; y: number; vx: number; vy: number; r: number; degree: number;
@@ -39,6 +124,7 @@ export class GraphEngine {
   private tween: { from: View; to: View; start: number } | null = null;
   private hidden = new Set<NodeKind>();
   private minSimilarity = 0;
+  private forces: GraphForces = { ...DEFAULT_GRAPH_FORCES };
   private matches = new Map<string, number>();
   private selected: string | null = null;
   private hovered: string | null = null;
@@ -145,20 +231,50 @@ export class GraphEngine {
 
   private reindex() {
     this.list = [...this.nodes.values()];
+    this.recomputeDegrees();
+  }
+
+  private recomputeDegrees() {
     for (const node of this.list) node.degree = 0;
-    for (const { source, target } of this.edges) { source.degree++; target.degree++; }
-    for (const node of this.list) node.r = node.kind === "external" ? 8 : 6.2 + Math.min(12.2, Math.sqrt(node.degree) * 2.55);
+    for (const edge of this.edges) {
+      if (this.isHidden(edge.source) || this.isHidden(edge.target)) continue;
+      if (!edge.external && edge.similarity < this.minSimilarity) continue;
+      edge.source.degree++;
+      edge.target.degree++;
+    }
+    const large = this.list.length > 250;
+    for (const node of this.list) {
+      node.r = node.kind === "external" ? 8
+        : large ? 1.6 + Math.min(34, Math.pow(node.degree, 1.24) * 0.85)
+          : 4.5 + Math.min(22, Math.pow(node.degree, 0.95) * 1.45);
+    }
   }
 
   setHidden(kinds: Set<NodeKind>) {
     this.hidden = kinds;
     if (this.hovered && this.isHidden(this.nodes.get(this.hovered))) this.setHover(null);
+    this.recomputeDegrees();
     this.requestDraw();
   }
 
   setMinSimilarity(value: number) {
-    this.minSimilarity = clamp(value, 0, 1);
-    this.requestDraw();
+    const next = clamp(value, 0, 1);
+    if (next === this.minSimilarity) return;
+    this.minSimilarity = next;
+    this.recomputeDegrees();
+    if (this.list.length > 0) this.heat(0.45);
+    else this.requestDraw();
+  }
+
+  setForces(forces: GraphForces, reheat = true) {
+    this.forces = {
+      centerStrength: clamp(forces.centerStrength, 0.001, 0.12),
+      repelStrength: clamp(forces.repelStrength, 30, 1600),
+      linkStrength: clamp(forces.linkStrength, 0.02, 1.5),
+      linkDistance: clamp(forces.linkDistance, 16, 280),
+    };
+    if (reheat && this.list.length > 0) this.heat(0.65);
+    else this.requestDraw();
   }
 
   setMatches(matches: Map<string, number>) {
@@ -229,39 +345,51 @@ export class GraphEngine {
       halfLabelW: (ctx.measureText(this.labelText(node.title)).width + 10) / 2,
     }));
 
-    const marginX = 32;
-    const marginTop = 32;
-    const marginBottom = this.width < 640 ? 104 : 72;
+    const marginX = 52;
+    const marginTop = 56;
+    const marginBottom = this.width < 640 ? 112 : 88;
     const availW = Math.max(80, this.width - marginX * 2);
     const availH = Math.max(80, this.height - marginTop - marginBottom);
+
+    // On large graphs, frame the central 98% core so 2–3 stray disconnected singletons don't shrink the main map.
+    let framed = measured;
+    if (measured.length > 60) {
+      const xs = measured.map(({ node }) => node.x).sort((a, b) => a - b);
+      const ys = measured.map(({ node }) => node.y).sort((a, b) => a - b);
+      const loIdx = Math.floor(measured.length * 0.01);
+      const hiIdx = Math.min(measured.length - 1, Math.ceil(measured.length * 0.99));
+      const xLo = xs[loIdx], xHi = xs[hiIdx], yLo = ys[loIdx], yHi = ys[hiIdx];
+      const core = measured.filter(({ node }) => node.x >= xLo && node.x <= xHi && node.y >= yLo && node.y <= yHi);
+      if (core.length > 20) framed = core;
+    }
 
     const boundsAt = (k: number) => {
       let minX = Infinity;
       let maxX = -Infinity;
       let minY = Infinity;
       let maxY = -Infinity;
-      for (const { node, halfLabelW } of measured) {
-        const r = Math.max(3.5, node.r * Math.pow(k, 0.55));
-        const halfW = Math.max(r, halfLabelW);
+      for (const { node, halfLabelW } of framed) {
+        const r = Math.max(this.list.length > 250 ? 1.6 : 3.5, node.r * Math.pow(k, this.list.length > 250 ? 0.44 : 0.55));
+        const halfW = this.list.length > 250 ? r : Math.max(r, halfLabelW);
         const cx = node.x * k;
         const cy = node.y * k;
         minX = Math.min(minX, cx - halfW);
         maxX = Math.max(maxX, cx + halfW);
         minY = Math.min(minY, cy - r);
-        maxY = Math.max(maxY, cy + r + 5 + labelH);
+        maxY = Math.max(maxY, cy + r + (this.list.length > 250 ? 4 : 5 + labelH));
       }
       return { minX, maxX, minY, maxY, w: maxX - minX, h: maxY - minY };
     };
 
-    let lo = 0.15;
+    let lo = 0.02;
     let hi = 2.2;
-    for (let step = 0; step < 16; step++) {
+    for (let step = 0; step < 20; step++) {
       const mid = (lo + hi) / 2;
       const box = boundsAt(mid);
       if (box.w <= availW && box.h <= availH) lo = mid;
       else hi = mid;
     }
-    const k = clamp(lo, 0.15, 2.2);
+    const k = clamp(lo, 0.02, 2.2);
     const box = boundsAt(k);
     const to = {
       k,
@@ -273,7 +401,7 @@ export class GraphEngine {
   }
 
   zoomBy(factor: number, cx = this.width / 2, cy = this.height / 2) {
-    const k = clamp(this.view.k * factor, 0.12, 5);
+    const k = clamp(this.view.k * factor, 0.02, 5);
     const world = this.toWorld(cx, cy);
     this.view = { k, x: cx - world.x * k, y: cy - world.y * k };
     this.tween = null;
@@ -296,8 +424,8 @@ export class GraphEngine {
   private heat(alpha: number, settleFirst = false) {
     this.alpha = Math.max(this.alpha, alpha);
     if (this.reduced || settleFirst) {
-      // Solve most of the layout off-screen: instantly for reduced motion, partly on first paint.
-      const budget = clamp(Math.floor(2.5e7 / Math.max(1, this.list.length ** 2)), 15, this.reduced ? 320 : 220);
+      // With Barnes-Hut quadtree repulsion, even 2.7k nodes settle cleanly off-screen in <250ms.
+      const budget = this.reduced ? 260 : clamp(Math.floor(4.2e5 / Math.max(1, this.list.length)), 120, 220);
       for (let step = 0; step < budget && this.alpha > alphaMin; step++) this.tick();
       if (!this.fitted || settleFirst) this.fit(false);
     }
@@ -308,40 +436,44 @@ export class GraphEngine {
   private tick() {
     const nodes = this.list;
     const alpha = this.alpha;
-    for (let i = 0; i < nodes.length; i++) {
-      const a = nodes[i];
-      for (let j = i + 1; j < nodes.length; j++) {
-        const b = nodes[j];
-        const dx = b.x - a.x || 0.01;
-        const dy = b.y - a.y;
-        const d2 = dx * dx + dy * dy;
-        if (d2 > 160000) continue;
-        const force = (-140 * alpha) / Math.max(d2, 25);
-        a.vx += dx * force; a.vy += dy * force;
-        b.vx -= dx * force; b.vy -= dy * force;
-        const reach = a.r + b.r + 6;
-        if (d2 < reach * reach) {
-          const d = Math.sqrt(d2) || 0.01;
-          const push = ((reach - d) / d) * 0.35;
-          a.x -= dx * push; a.y -= dy * push; b.x += dx * push; b.y += dy * push;
-        }
+    const { centerStrength, repelStrength, linkStrength, linkDistance } = this.forces;
+
+    if (nodes.length > 1) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const n of nodes) {
+        if (n.x < minX) minX = n.x;
+        if (n.y < minY) minY = n.y;
+        if (n.x > maxX) maxX = n.x;
+        if (n.y > maxY) maxY = n.y;
       }
+      const span = Math.max(maxX - minX, maxY - minY, 10) * 0.5 + 1;
+      const midX = (minX + maxX) * 0.5;
+      const midY = (minY + maxY) * 0.5;
+      const root = makeQuad(midX - span, midY - span, midX + span, midY + span);
+      for (const n of nodes) quadInsert(root, n);
+      for (const n of nodes) quadRepel(root, n, repelStrength, alpha);
     }
+
     for (const { source, target, similarity, external } of this.edges) {
+      if (!external && similarity < this.minSimilarity) continue;
       const dx = target.x - source.x || 0.01;
       const dy = target.y - source.y;
       const d = Math.hypot(dx, dy);
-      const rest = external ? 76 : 46 + (1 - clamp(similarity, 0, 1)) * 118;
-      const pull = ((d - rest) / d) * alpha * 0.32;
+      const sim = clamp(similarity, 0, 1);
+      const rest = external ? 76 : linkDistance * (0.28 + Math.pow(1 - sim, 1.7) * 2.2);
+      const weight = external ? 1 : 0.03 + Math.pow(sim, 3.0) * 1.45;
+      const pull = ((d - rest) / d) * alpha * linkStrength * weight;
       const bias = source.degree / Math.max(1, source.degree + target.degree);
       target.vx -= dx * pull * bias; target.vy -= dy * pull * bias;
       source.vx += dx * pull * (1 - bias); source.vy += dy * pull * (1 - bias);
     }
     for (const node of nodes) {
       if (node.pinned) { node.vx = node.vy = 0; continue; }
-      node.vx -= node.x * 0.006 * alpha;
-      node.vy -= node.y * 0.006 * alpha;
+      node.vx -= node.x * centerStrength * alpha;
+      node.vy -= node.y * centerStrength * alpha;
       node.vx *= 0.6; node.vy *= 0.6;
+      const speed = Math.hypot(node.vx, node.vy);
+      if (speed > 80) { const s = 80 / speed; node.vx *= s; node.vy *= s; }
       node.x += node.vx; node.y += node.vy;
     }
     this.alpha += (0 - this.alpha) * 0.0228;
@@ -377,7 +509,9 @@ export class GraphEngine {
   }
 
   private radiusOnScreen(node: Node) {
-    return Math.max(3.5, node.r * Math.pow(this.view.k, 0.55));
+    const floor = this.list.length > 250 ? 1.6 : 3.5;
+    const exp = this.list.length > 250 ? 0.44 : 0.55;
+    return Math.max(floor, node.r * Math.pow(this.view.k, exp));
   }
 
   private nodeAt(x: number, y: number) {
@@ -549,21 +683,39 @@ export class GraphEngine {
     const sy = (node: Node) => node.y * view.k + view.y;
     const onScreen = (x: number, y: number, pad = 40) => x > -pad && y > -pad && x < width + pad && y < height + pad;
 
-    // Edges: one batched path for the quiet ones, then focused and discovery edges on top.
+    // Edges: 3-tier hierarchy (faint background threads, medium bridges, crisp strong intra-cluster links).
     ctx.lineCap = "round";
-    ctx.beginPath();
+    const largeGraph = this.list.length > 250;
+    const weakPath = new Path2D();
+    const midPath = new Path2D();
+    const strongPath = new Path2D();
     const loud: Edge[] = [];
     for (const edge of this.edges) {
       if (this.isHidden(edge.source) || this.isHidden(edge.target)) continue;
       if (!edge.external && edge.similarity < this.minSimilarity) continue;
       if (edge.external || (focus && (edge.source.id === focus || edge.target.id === focus))) { loud.push(edge); continue; }
-      ctx.moveTo(sx(edge.source), sy(edge.source));
-      ctx.lineTo(sx(edge.target), sy(edge.target));
+      const targetPath = !largeGraph ? strongPath
+        : edge.similarity < 0.55 ? weakPath
+          : edge.similarity < 0.72 ? midPath : strongPath;
+      targetPath.moveTo(sx(edge.source), sy(edge.source));
+      targetPath.lineTo(sx(edge.target), sy(edge.target));
     }
     ctx.strokeStyle = palette.edge;
-    ctx.globalAlpha = focus || vibe ? 0.35 : 1;
-    ctx.lineWidth = clamp(view.k * 1.25, 1.0, 1.8);
-    ctx.stroke();
+    if (largeGraph) {
+      ctx.globalAlpha = focus || vibe ? 0.1 : 0.2;
+      ctx.lineWidth = clamp(view.k * 0.8, 0.5, 0.95);
+      ctx.stroke(weakPath);
+      ctx.globalAlpha = focus || vibe ? 0.22 : 0.44;
+      ctx.lineWidth = clamp(view.k * 1.05, 0.75, 1.25);
+      ctx.stroke(midPath);
+      ctx.globalAlpha = focus || vibe ? 0.4 : 0.86;
+      ctx.lineWidth = clamp(view.k * 1.4, 1.05, 1.75);
+      ctx.stroke(strongPath);
+    } else {
+      ctx.globalAlpha = focus || vibe ? 0.35 : 1;
+      ctx.lineWidth = clamp(view.k * 1.25, 1.0, 1.8);
+      ctx.stroke(strongPath);
+    }
     ctx.globalAlpha = 1;
     for (const edge of loud) {
       const focused = focus && (edge.source.id === focus || edge.target.id === focus);
@@ -629,12 +781,12 @@ export class GraphEngine {
         ctx.lineWidth = 1.4; ctx.stroke();
       } else if (node.kind === "pending_review") {
         ctx.fillStyle = palette.surface; ctx.fill();
-        ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.8, r * 0.36); ctx.stroke();
+        ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.2, r * 0.34); ctx.stroke();
       } else {
         ctx.fillStyle = color; ctx.fill();
-        ctx.strokeStyle = palette.surface; ctx.lineWidth = 1.5; ctx.stroke();
+        if (r >= 3.2) { ctx.strokeStyle = palette.surface; ctx.lineWidth = Math.min(1.4, r * 0.25); ctx.stroke(); }
         if (node.kind === "reviewed" && r > 4) {
-          ctx.beginPath(); ctx.arc(x, y, Math.max(1.5, r * 0.24), 0, Math.PI * 2); ctx.fillStyle = palette.surface; ctx.fill();
+          ctx.beginPath(); ctx.arc(x, y, Math.max(1.4, r * 0.24), 0, Math.PI * 2); ctx.fillStyle = palette.surface; ctx.fill();
         }
       }
       const priority = selected ? 1e7 : hovered ? 1e6 : node.kind === "external" ? 1e5 : match !== undefined ? 1e4 + match * 100

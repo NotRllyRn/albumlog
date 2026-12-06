@@ -6,7 +6,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { CoverArt, VinylDisc, artistLine } from "@/components/public/cover-art";
 import { PopularityFocus, PopularityMeter, formatPlays, popularityLevels } from "@/components/public/popularity";
-import { prefersReducedMotion } from "@/components/public/theme";
 import type { QueueAlbum } from "@/components/public/types";
 
 type Pick = { album: QueueAlbum; focus: number };
@@ -42,19 +41,21 @@ export function PickedRecord({ album, title = "Tonight’s pick", onLocate, comp
   );
 }
 
-export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
+const PAGE_SIZE = 48;
+
+export function ListenToQueue({ initialAlbums, total }: { initialAlbums: QueueAlbum[]; total: number }) {
+  const [albums, setAlbums] = useState<QueueAlbum[]>(initialAlbums);
+  const [page, setPage] = useState(1);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [focus, setFocus] = useState(50);
   const [pick, setPick] = useState<Pick | null>(null);
-  const [shuffling, setShuffling] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const timer = useRef(0);
   const request = useRef<AbortController | null>(null);
   const levels = useMemo(() => popularityLevels(albums), [albums]);
 
   useEffect(() => () => {
     request.current?.abort();
-    window.clearInterval(timer.current);
   }, []);
 
   async function pickRandom() {
@@ -64,33 +65,36 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
     const { signal } = controller;
     setBusy(true);
     setError(null);
-    const reduced = prefersReducedMotion();
-    const started = performance.now();
-    if (!reduced && albums.length > 1) {
-      // Flick through the crate while the server draws, so the pick lands with some ceremony.
-      timer.current = window.setInterval(() => setShuffling(albums[Math.floor(Math.random() * albums.length)].id), 85);
-    }
     try {
       const response = await fetch(`/api/listen-to/random?popularityFocus=${focus}`, { cache: "no-store", signal });
       if (!response.ok) throw new Error();
       const body = await response.json() as { album: QueueAlbum | null };
-      if (!reduced) await new Promise((resolve) => setTimeout(resolve, Math.max(0, 900 - (performance.now() - started))));
       if (signal.aborted) return;
       if (!body.album) setError("The queue is empty right now.");
-      else {
-        setPick({ album: body.album, focus });
-        const card = document.querySelector<HTMLElement>(`[data-queue-id="${CSS.escape(body.album.id)}"]`);
-        card?.scrollIntoView({ block: "nearest", behavior: reduced ? "auto" : "smooth" });
-      }
+      else setPick({ album: body.album, focus });
     } catch {
-      if (!signal.aborted) setError("Couldn’t reach the crate. Try again.");
+      if (!signal.aborted) setError("Couldn’t load a random pick. Try again.");
     } finally {
-      window.clearInterval(timer.current);
       request.current = null;
-      if (!signal.aborted) {
-        setShuffling(null);
-        setBusy(false);
-      }
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
+  async function loadMore() {
+    if (loadingMore || albums.length >= total) return;
+    setLoadingMore(true);
+    try {
+      const nextPage = page + 1;
+      const response = await fetch(`/api/listen-to?page=${nextPage}&limit=${PAGE_SIZE}`);
+      if (!response.ok) return;
+      const body = await response.json() as { albums: QueueAlbum[] };
+      setAlbums((current) => {
+        const seen = new Set(current.map((a) => a.id));
+        return [...current, ...body.albums.filter((a) => !seen.has(a.id))];
+      });
+      setPage(nextPage);
+    } finally {
+      setLoadingMore(false);
     }
   }
 
@@ -99,8 +103,7 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
       <header className="catalog-intro">
         <h1 id="queue-title" className="catalog-title">Listen-to</h1>
         <p className="catalog-lede">
-          <span className="num">{albums.length.toLocaleString("en-US")}</span> records waiting for a first spin.
-          Weight the picker toward deep cuts or crowd favorites.
+          <span className="num">{total.toLocaleString("en-US")}</span>
         </p>
       </header>
 
@@ -108,9 +111,9 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
         <div className="picker-strip-controls">
           <PopularityFocus value={focus} onChange={setFocus} />
           <div className="picker-strip-cta">
-            <button type="button" className="btn-primary pick-btn" onClick={pickRandom} disabled={busy || !albums.length}>
+            <button type="button" className="btn-primary pick-btn" onClick={pickRandom} disabled={busy || !total}>
               {busy ? <LoaderCircle className="spin" aria-hidden="true" /> : <Dices aria-hidden="true" />}
-              {busy ? "Digging…" : pick ? "Pick again" : "Pick random"}
+              {busy ? "Picking…" : pick ? "Pick again" : "Pick random"}
             </button>
             {error && <p className="picker-error" role="alert">{error}</p>}
           </div>
@@ -122,35 +125,43 @@ export function ListenToQueue({ albums }: { albums: QueueAlbum[] }) {
         )}
       </section>
 
-      {!albums.length ? (
+      {!total ? (
         <div className="empty-state">
-          <h2>The queue is clear</h2>
-          <p>Every record has been played. New finds land here first.</p>
-          <Link href="/graph" className="btn-secondary">Discover from the graph</Link>
+          <h2>Queue is empty</h2>
+          <Link href="/graph" className="btn-secondary">Open graph</Link>
         </div>
       ) : (
-        <ul className="queue-grid" aria-label="Queued records">
-          {albums.map((album) => {
-            const state = shuffling === album.id ? "shuffle" : !shuffling && pick?.album.id === album.id ? "picked" : undefined;
-            const plays = formatPlays(album.lastfmPlaycount);
-            return (
-              <li key={album.id} data-queue-id={album.id} data-state={state} className="queue-item">
-                <Link href={`/albums/${album.slug}`} className="queue-card">
-                  <span className="queue-cover">
-                    <CoverArt album={album} artists={album.artists} sizes="220px" />
-                    <span className="queue-stamp" aria-hidden="true">Queued</span>
-                  </span>
-                  <span className="queue-title">{album.title}</span>
-                  <span className="queue-artist">{artistLine(album.artists)}</span>
-                  <span className="queue-meta">
-                    <span className="num">{year(album) ?? "—"}</span>
-                    <PopularityMeter level={levels.get(album.id) ?? 0} plays={plays} />
-                  </span>
-                </Link>
-              </li>
-            );
-          })}
-        </ul>
+        <>
+          <ul className="queue-grid" aria-label="Queued records">
+            {albums.map((album) => {
+              const state = pick?.album.id === album.id ? "picked" : undefined;
+              const plays = formatPlays(album.lastfmPlaycount);
+              return (
+                <li key={album.id} data-queue-id={album.id} data-state={state} className="queue-item">
+                  <Link href={`/albums/${album.slug}`} className="queue-card">
+                    <span className="queue-cover">
+                      <CoverArt album={album} artists={album.artists} sizes="220px" />
+                      <span className="queue-stamp" aria-hidden="true">Queued</span>
+                    </span>
+                    <span className="queue-title">{album.title}</span>
+                    <span className="queue-artist">{artistLine(album.artists)}</span>
+                    <span className="queue-meta">
+                      <span className="num">{year(album) ?? "—"}</span>
+                      <PopularityMeter level={levels.get(album.id) ?? 0} plays={plays} />
+                    </span>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+          {albums.length < total && (
+            <div style={{ display: "flex", justifyContent: "center", padding: "24px 0 8px" }}>
+              <button type="button" className="btn-secondary" onClick={loadMore} disabled={loadingMore}>
+                {loadingMore ? "Loading…" : `Load more (${albums.length} of ${total.toLocaleString("en-US")})`}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
