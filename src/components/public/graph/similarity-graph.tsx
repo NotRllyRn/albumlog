@@ -1,0 +1,291 @@
+"use client";
+
+import { Dices, Maximize, Minus, Plus, Search, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { CoverArt } from "@/components/public/cover-art";
+import { useTheme } from "@/components/public/theme";
+
+import { GraphEngine, type HoverInfo, type NodeKind } from "./graph-engine";
+import { GraphInspector, type InspectorTarget } from "./graph-inspector";
+import { RandomDialog } from "./random-dialog";
+import { modes, statusName, type AddState, type Discovery, type GraphAlbum, type GraphData, type Mode, type Release, type VibeResult } from "./types";
+
+const legend: { kind: NodeKind; label: string }[] = [
+  { kind: "reviewed", label: "Reviewed" },
+  { kind: "pending_review", label: "Pending review" },
+  { kind: "listen_to", label: "Listen-to" },
+  { kind: "external", label: "External discovery" },
+];
+
+function kindOf(album: GraphAlbum): NodeKind {
+  return album.status === "listen_to" ? "listen_to" : album.status === "pending_review" ? "pending_review" : "reviewed";
+}
+
+async function json<T>(response: Response): Promise<T> {
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+function VibeSearch({ onPick, onMatches }: {
+  onPick: (id: string) => void; onMatches: (matches: VibeResult["matches"]) => void;
+}) {
+  const [text, setText] = useState("");
+  const [result, setResult] = useState<{ query: string; data: VibeResult | null; failed: boolean } | null>(null);
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const report = useRef(onMatches);
+  useEffect(() => { report.current = onMatches; });
+
+  const query = text.trim();
+  useEffect(() => {
+    if (!query) { report.current([]); return; }
+    const abort = new AbortController();
+    const timer = setTimeout(() => {
+      fetch(`/api/similarity/vibe?${new URLSearchParams({ q: query, limit: "8" })}`, { signal: abort.signal })
+        .then((response) => json<VibeResult>(response))
+        .then((data) => { setResult({ query, data, failed: false }); setActive(0); report.current(data.matches); })
+        .catch(() => { if (!abort.signal.aborted) setResult({ query, data: null, failed: true }); });
+    }, 320);
+    return () => { clearTimeout(timer); abort.abort(); };
+  }, [query]);
+
+  const current = query && result?.query === query ? result : null;
+  const matches = current?.data?.matches ?? [];
+  const showList = open && !!query;
+  const pick = (id: string) => { onPick(id); setOpen(false); };
+
+  return (
+    <div className="vibe-search" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}>
+      <Search className="search-icon" aria-hidden="true" />
+      <input
+        type="search" className="search-input vibe-input" placeholder="Describe a sound…" value={text}
+        role="combobox" aria-label="CLAP vibe search" aria-expanded={showList} aria-controls="vibe-results" aria-autocomplete="list"
+        aria-activedescendant={showList && matches[active] ? `vibe-${matches[active].id}` : undefined}
+        autoComplete="off" spellCheck={false}
+        onFocus={() => setOpen(true)}
+        onChange={(event) => { setText(event.target.value); setOpen(true); }}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); setActive((index) => Math.min(index + 1, matches.length - 1)); }
+          else if (event.key === "ArrowUp") { event.preventDefault(); setActive((index) => Math.max(index - 1, 0)); }
+          else if (event.key === "Enter" && matches[active]) { event.preventDefault(); pick(matches[active].id); }
+          else if (event.key === "Escape") { if (open) setOpen(false); else setText(""); }
+        }}
+      />
+      <span className="vibe-tag" aria-hidden="true">CLAP</span>
+      {text && <button type="button" className="search-clear" aria-label="Clear vibe search" onClick={() => setText("")}><X aria-hidden="true" /></button>}
+      {showList && (
+        <div className="vibe-pop">
+          {!current ? <p className="vibe-status">Listening for “{query}”…</p>
+            : current.failed ? <p className="vibe-status">Vibe search is unavailable right now.</p>
+              : !matches.length ? <p className="vibe-status">No records match that sound yet.</p> : (
+                <>
+                  <p className="vibe-status">{current.data?.fallback ? "Audio model offline · ranked by metadata" : "Ranked by CLAP audio–text similarity"}</p>
+                  <ul id="vibe-results" role="listbox" aria-label="Vibe matches" className="vibe-list">
+                    {matches.map((match, index) => (
+                      <li
+                        key={match.id} id={`vibe-${match.id}`} role="option" aria-selected={index === active} className="vibe-option"
+                        onPointerDown={(event) => event.preventDefault()} onClick={() => pick(match.id)} onPointerEnter={() => setActive(index)}
+                      >
+                        <span className="vibe-rank num">{index + 1}</span>
+                        <span className="vibe-cover"><CoverArt album={match} artists={[]} /></span>
+                        <span className="vibe-title">{match.title}<small>{statusName(match.status)}</small></span>
+                        <span className="vibe-score num">{Math.round(Number(match.similarity) * 100)}%</span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function SimilarityGraph({ initial }: { initial: GraphData }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const engine = useRef<GraphEngine | null>(null);
+  const theme = useTheme();
+  const [mode, setMode] = useState<Mode>("hybrid");
+  const [graphs, setGraphs] = useState<Partial<Record<Mode, GraphData>>>({ hybrid: initial });
+  const [failedMode, setFailedMode] = useState<Mode | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hover, setHover] = useState<HoverInfo>(null);
+  const [hidden, setHidden] = useState<Set<NodeKind>>(() => new Set());
+  const [discoveries, setDiscoveries] = useState<Record<string, Discovery>>({});
+  const [adds, setAdds] = useState<Record<string, AddState>>({});
+  const [saveToSpotify, setSaveToSpotify] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+
+  const data = graphs[mode] ?? graphs.hybrid ?? initial;
+  const loading = !graphs[mode] && failedMode !== mode;
+  const albums = useMemo(() => new Map(data.nodes.map((node) => [node.id, node])), [data]);
+  const releases = useMemo(() => {
+    const found = new Map<string, { release: Release; anchor: string }>();
+    for (const [anchor, discovery] of Object.entries(discoveries)) {
+      if (discovery.status === "ready") for (const release of discovery.releases) found.set(release.id, { release, anchor });
+    }
+    return found;
+  }, [discoveries]);
+
+  useEffect(() => {
+    const instance = new GraphEngine(canvas.current!, { onHover: setHover, onSelect: setSelectedId });
+    engine.current = instance;
+    return () => { instance.destroy(); engine.current = null; };
+  }, []);
+
+  useEffect(() => {
+    engine.current?.setGraph(
+      data.nodes.map((node) => ({ id: node.id, title: node.title, kind: kindOf(node) })),
+      data.edges.map(({ source, target, similarity }) => ({ source, target, similarity })),
+    );
+  }, [data]);
+
+  useEffect(() => { engine.current?.invalidateTheme(); }, [theme]);
+  useEffect(() => { engine.current?.setHidden(hidden); }, [hidden]);
+
+  useEffect(() => {
+    if (graphs[mode]) return;
+    const abort = new AbortController();
+    fetch(`/api/similarity/graph?mode=${mode}`, { signal: abort.signal })
+      .then((response) => json<GraphData>(response))
+      .then((next) => setGraphs((current) => ({ ...current, [mode]: next })))
+      .catch(() => { if (!abort.signal.aborted) setFailedMode(mode); });
+    return () => abort.abort();
+  }, [graphs, mode]);
+
+  const select = useCallback((id: string | null) => {
+    setSelectedId(id);
+    engine.current?.select(id, true);
+  }, []);
+
+  async function discover(anchor: GraphAlbum) {
+    setDiscoveries((current) => ({ ...current, [anchor.id]: { status: "loading" } }));
+    try {
+      const found = await json<Release[]>(await fetch(`/api/discovery/${anchor.id}`));
+      setDiscoveries((current) => ({ ...current, [anchor.id]: { status: "ready", releases: found } }));
+      engine.current?.addExternal(anchor.id, found.map(({ id, title, similarityScore }) => ({ id, title, similarity: similarityScore })));
+      setHidden((current) => { const next = new Set(current); next.delete("external"); return next; });
+    } catch {
+      setDiscoveries((current) => ({ ...current, [anchor.id]: { status: "error", message: "Discovery providers didn’t answer. Try again in a moment." } }));
+    }
+  }
+
+  async function add(release: Release) {
+    setAdds((current) => ({ ...current, [release.id]: { status: "saving" } }));
+    let next: AddState;
+    try {
+      const response = await fetch("/api/admin/listen-to/add", {
+        method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin",
+        body: JSON.stringify({ discoveryId: release.id, saveToSpotify }),
+      });
+      const body = await response.json().catch(() => ({})) as {
+        error?: string; album?: { slug: string }; created?: boolean; spotifySaved?: boolean; spotifyError?: string;
+      };
+      if (response.status === 401) next = { status: "auth" };
+      else if (!response.ok || !body.album) next = { status: "error", message: body.error ?? "Couldn’t add this record." };
+      else {
+        const note = !body.created ? "Already in the catalog, so nothing new was added."
+          : body.spotifyError ? `Added. Spotify save failed: ${body.spotifyError}` : body.spotifySaved ? "Added and saved to Spotify." : null;
+        next = { status: "added", slug: body.album.slug, note };
+        engine.current?.markAdded(release.id);
+      }
+    } catch {
+      next = { status: "error", message: "Network error. Try again." };
+    }
+    setAdds((current) => ({ ...current, [release.id]: next }));
+  }
+
+  const selectedAlbum = selectedId ? albums.get(selectedId) ?? null : null;
+  const selectedRelease = selectedId ? releases.get(selectedId) : undefined;
+  const target: InspectorTarget | null = selectedAlbum ? { kind: "album", album: selectedAlbum }
+    : selectedRelease ? { kind: "release", release: selectedRelease.release, anchor: albums.get(selectedRelease.anchor) } : null;
+  const hoverTitle = hover && hover.id !== selectedId ? albums.get(hover.id) ?? releases.get(hover.id)?.release : null;
+
+  const counts: Record<NodeKind, number> = { reviewed: 0, pending_review: 0, listen_to: 0, external: releases.size };
+  for (const node of data.nodes) counts[kindOf(node)]++;
+  const modeInfo = modes.find(({ value }) => value === mode)!;
+
+  return (
+    <div className="graph-page">
+      <h1 className="sr-only">Similarity graph</h1>
+      <div className="graph-bar">
+        <div className="model-scroll">
+          <div className="model-switch" role="group" aria-label="Similarity model">
+            {modes.map(({ value, label, detail }) => (
+              <button
+                key={value} type="button" className="model-btn" aria-pressed={mode === value} title={detail}
+                onClick={() => { setMode(value); if (failedMode === value) setFailedMode(null); }}
+              >
+                {label}
+                {value !== "hybrid" && <span className="model-count num" title={`${data.modelCoverage[value]} albums embedded`}>{data.modelCoverage[value]}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+        <VibeSearch onPick={select} onMatches={(matches) => engine.current?.setMatches(new Map(matches.map(({ id, similarity }) => [id, Number(similarity)])))} />
+        <button type="button" className="btn-primary graph-pick" onClick={() => setPickerOpen(true)} aria-haspopup="dialog">
+          <Dices aria-hidden="true" />Pick random
+        </button>
+      </div>
+
+      <div className="graph-stage" data-inspecting={target ? "" : undefined}>
+        <canvas
+          ref={canvas} className="graph-canvas" tabIndex={0}
+          aria-label={`Similarity map of ${data.nodes.length} albums under the ${modeInfo.label} model. Drag to pan, scroll or pinch to zoom, click a node to inspect. Arrow keys pan, plus and minus zoom, 0 fits.`}
+        />
+        {(loading || failedMode === mode || !data.edges.length) && (
+          <div className="graph-status" role="status">
+            {loading ? `Loading ${modeInfo.label} links…` : failedMode === mode ? `Couldn’t load ${modeInfo.label} links.`
+              : !data.nodes.length ? "No albums on the map yet." : `No ${modeInfo.label} links yet. Embeddings may still be computing.`}
+          </div>
+        )}
+        {hover && hoverTitle && (
+          <div className="graph-tooltip" style={{ left: hover.x, top: hover.y }} aria-hidden="true">
+            <strong>{hoverTitle.title}</strong>
+            <span>{"status" in hoverTitle ? statusName(hoverTitle.status) : hoverTitle.artistName}</span>
+          </div>
+        )}
+
+        <div className="graph-legend" role="group" aria-label="Show or hide node types">
+          {legend.filter(({ kind }) => kind !== "external" || counts.external).map(({ kind, label }) => (
+            <button
+              key={kind} type="button" className="legend-pill" aria-pressed={!hidden.has(kind)}
+              onClick={() => setHidden((current) => {
+                const next = new Set(current);
+                if (!next.delete(kind)) next.add(kind);
+                return next;
+              })}
+            >
+              <span className={`swatch swatch-${kind}`} aria-hidden="true" />
+              {label}<span className="legend-count num">{counts[kind]}</span>
+            </button>
+          ))}
+        </div>
+        <div className="graph-zoom" role="group" aria-label="Zoom">
+          <button type="button" className="icon-btn" aria-label="Zoom in" onClick={() => engine.current?.zoomBy(1.3)}><Plus aria-hidden="true" /></button>
+          <button type="button" className="icon-btn" aria-label="Zoom out" onClick={() => engine.current?.zoomBy(1 / 1.3)}><Minus aria-hidden="true" /></button>
+          <button type="button" className="icon-btn" aria-label="Fit graph to view" onClick={() => engine.current?.fit()}><Maximize aria-hidden="true" /></button>
+        </div>
+
+        {target && (
+          <GraphInspector
+            target={target}
+            discovery={selectedAlbum ? discoveries[selectedAlbum.id] : undefined}
+            onDiscover={() => selectedAlbum && discover(selectedAlbum)}
+            onClose={() => select(null)}
+            onSelect={select}
+            adds={adds} onAdd={add} saveToSpotify={saveToSpotify} onSaveToSpotify={setSaveToSpotify}
+          />
+        )}
+      </div>
+
+      {pickerOpen && (
+        <RandomDialog
+          selected={selectedAlbum} mode={mode} onClose={() => setPickerOpen(false)}
+          onLocate={select} canLocate={(id) => albums.has(id)}
+        />
+      )}
+    </div>
+  );
+}

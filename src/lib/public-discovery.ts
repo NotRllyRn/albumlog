@@ -6,6 +6,7 @@ import { albumArtists, albumGenres, albums, artists, genres } from "@/db/schema"
 import {
   albumSummaryFields, publicAlbum, publicArtistFields, publicGenreFields, queuedAlbum, withAlbumTaxonomy,
 } from "@/lib/public-albums";
+import { popularityWeight } from "@/lib/popularity";
 
 const visibleQueue = and(publicAlbum, queuedAlbum);
 const queueOrder = [sql`${albums.lastfmPlaycount} desc nulls last`, asc(albums.id)];
@@ -37,10 +38,7 @@ export function getListenTo() {
 export const popularityFocusInput = z.string().regex(/^\d+(?:\.\d+)?$/).transform(Number)
   .pipe(z.number().min(0).max(100)).default(0);
 
-export function popularityWeight(rank: number, total: number, focus: number) {
-  const popularity = total > 1 ? 1 - 2 * rank / (total - 1) : 0;
-  return Math.exp(popularity * (focus - 50) / 25);
-}
+export { popularityWeight };
 
 export function getRandomListenTo(popularityFocus: number) {
   const { db } = getDatabase();
