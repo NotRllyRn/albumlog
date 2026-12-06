@@ -19,7 +19,7 @@ const views = [
 // Warm editorial inks: vermilion, amber, teal, ochre, olive, plum, slate, rust.
 const tones = ["#b8482f", "#b0741c", "#2a7a6e", "#9e7a2a", "#667a3a", "#7d4a68", "#4f6478", "#a35a3c"];
 
-function tone(genre: PublicGenre) {
+export function tone(genre: Pick<PublicGenre, "slug" | "colorToken">) {
   return genre.colorToken && /^#[\da-f]{6}$/i.test(genre.colorToken) ? genre.colorToken : tones[albumHue(genre.slug) % tones.length];
 }
 

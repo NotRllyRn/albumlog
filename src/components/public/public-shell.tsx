@@ -5,7 +5,9 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { NowPlayingPill } from "@/components/public/now-playing";
 import { setTheme, useTheme } from "@/components/public/theme";
+import { VisitorRecap } from "@/components/public/visitor-recap";
 
 export const publicNav = [
   { href: "/", label: "Albums" },
@@ -90,6 +92,7 @@ export function PublicShell({ children }: { children: ReactNode }) {
           <Wordmark />
           <nav className="site-nav" aria-label="Primary">{links}</nav>
           <div className="site-actions">
+            <NowPlayingPill />
             <ThemeToggle />
             <button
               ref={menuButton} type="button" className="icon-btn menu-btn" aria-label="Open menu"
@@ -125,7 +128,8 @@ export function PublicShell({ children }: { children: ReactNode }) {
         </div>
       )}
 
-      <main id="main" className="site-main">{children}</main>
+      <main id="main" className="site-main" tabIndex={-1}>{children}</main>
+      <VisitorRecap />
       <footer className="site-footer">
         <div className="site-footer-inner">
           <div className="footer-brand">

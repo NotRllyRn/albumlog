@@ -1,0 +1,109 @@
+"use client";
+
+import { useLayoutEffect, useRef, useState } from "react";
+
+export type Bar = { key: string; label: string; tick?: string; value: number; detail: string };
+
+function useWidth<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.round(entry.contentRect.width)));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return [ref, width] as const;
+}
+
+function niceMax(value: number) {
+  if (value <= 4) return Math.max(1, value);
+  const step = 10 ** Math.floor(Math.log10(value));
+  for (const multiple of [1, 2, 2.5, 5, 10]) if (multiple * step >= value) return multiple * step;
+  return value;
+}
+
+/**
+ * Pixel-accurate SVG bar chart: measured width, so text never stretches. Each bar is focusable and
+ * announces its value; the same tooltip shows on hover and keyboard focus.
+ */
+export function BarChart({ bars, label, height = 190, unit, marker, highlight = "max" }: {
+  bars: Bar[]; label: string; height?: number; unit: string;
+  /** value is in bar-index units (bar i is centered at i). */
+  marker?: { value: number; label: string } | null; highlight?: "max" | "none";
+}) {
+  const [wrap, width] = useWidth<HTMLDivElement>();
+  const [active, setActive] = useState<number | null>(null);
+  const top = marker ? 30 : 14;
+  const bottom = 26;
+  const left = 30;
+  const plotH = height - top - bottom;
+  const plotW = Math.max(0, width - left);
+  const max = niceMax(Math.max(0, ...bars.map((bar) => bar.value)));
+  const slot = bars.length ? plotW / bars.length : 0;
+  const barW = Math.min(42, slot * 0.68);
+  const peak = Math.max(...bars.map((bar) => bar.value));
+  const y = (value: number) => top + plotH - (value / max) * plotH;
+  const ticks = [0, max / 2, max].map((value) => Math.round(value * 10) / 10);
+  const markerX = marker ? left + slot * (Math.min(bars.length - 1, Math.max(0, marker.value)) + 0.5) : 0;
+  let tickEdge = 0;
+  const visibleTicks = new Map<number, string>();
+  for (const [index, bar] of bars.entries()) {
+    const tick = bar.tick ?? bar.label;
+    const center = left + slot * (index + 0.5);
+    const halfWidth = tick.length * 3;
+    if (!tick || center - halfWidth < tickEdge || center + halfWidth > width) continue;
+    tickEdge = center + halfWidth + 5;
+    visibleTicks.set(index, tick);
+  }
+  const tip = active === null ? null : bars[active];
+
+  return (
+    <div ref={wrap} className="st-chart" onPointerLeave={() => setActive(null)}>
+      {width > 0 && (
+        <svg width={width} height={height} role="group" aria-label={marker ? `${label}, ${marker.label}` : label}>
+          {ticks.map((tick) => (
+            <g key={tick}>
+              <line className="st-gridline" x1={left} x2={width} y1={y(tick)} y2={y(tick)} />
+              <text className="st-axis" x={left - 8} y={y(tick)} dy="0.32em" textAnchor="end">{tick}</text>
+            </g>
+          ))}
+          {bars.map((bar, index) => {
+            const x = left + slot * index + (slot - barW) / 2;
+            const h = Math.max(bar.value > 0 ? 2 : 0, top + plotH - y(bar.value));
+            const tick = visibleTicks.get(index);
+            return (
+              <g
+                key={bar.key} className="st-bar-g" tabIndex={0} role="img" aria-label={`${bar.label}: ${bar.value} ${unit}. ${bar.detail}`}
+                data-active={active === index || undefined}
+                data-dim={(active !== null && active !== index) || undefined}
+                data-peak={(highlight === "max" && bar.value > 0 && bar.value === peak) || undefined}
+                onPointerEnter={() => setActive(index)} onFocus={() => setActive(index)} onBlur={() => setActive(null)}
+              >
+                <rect className="st-hit" x={left + slot * index} y={top} width={slot} height={plotH} />
+                <rect className="st-bar" x={x} y={top + plotH - h} width={barW} height={h} rx={Math.min(3, barW / 3)} />
+                {tick && <text className="st-axis" x={x + barW / 2} y={height - 8} textAnchor="middle">{tick}</text>}
+              </g>
+            );
+          })}
+          {marker && (
+            <g className="st-marker" aria-hidden="true">
+              <line x1={markerX} x2={markerX} y1={top - 12} y2={top + plotH} />
+              <text x={Math.max(28, Math.min(width - 28, markerX))} y={12} textAnchor="middle">{marker.label}</text>
+            </g>
+          )}
+        </svg>
+      )}
+      {tip && active !== null && (
+        <div
+          className="st-tip mono" aria-hidden="true"
+          style={{ left: Math.min(Math.max(left + slot * active + slot / 2, 70), Math.max(70, width - 70)), top: y(tip.value) }}
+        >
+          <b>{tip.label}</b> {tip.value} {unit}
+          <span>{tip.detail}</span>
+        </div>
+      )}
+    </div>
+  );
+}
