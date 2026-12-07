@@ -19,7 +19,7 @@ Single self-hosted app combining a tactile public album catalog, Spotify listeni
 
 ## Deploy Target
 
-- **Host**: `dockge-02` (CPU-only LXC; read `/opt/stacks/AGENTS.md` before any server change)
+- **Host**: `doco3` (`dockge-03`, `10.17.40.6`, CPU-only LXC; read `/opt/stacks/AGENTS.md` before any server change)
 - **Stack path**: `/opt/stacks/albumlog`
 - **Deploy**: `docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d --wait`
 
