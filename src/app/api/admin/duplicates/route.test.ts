@@ -185,7 +185,7 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
       ]),
     });
     expect((await getQueue()).albums).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: deluxe.id, loggedEdition: { slug: standard.slug, title: standard.title, status: "reviewed" } }),
+      expect.objectContaining({ id: deluxe.id, loggedEdition: expect.objectContaining({ slug: standard.slug, title: standard.title, status: "reviewed" }) }),
     ]));
     const result = await post({ action: "ignore", groupKey: group.groupKey, albumIds: [...group.albumIds].reverse() });
     expect(await result.json()).toMatchObject({ groups: [], ignoredGroups: [{ groupKey: group.groupKey, albumIds: group.albumIds }] });
@@ -205,7 +205,7 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
     expect(await (await post({ action: "unignore", groupKey: group.groupKey })).json())
       .toMatchObject({ groups: [{ albumIds: group.albumIds }], ignoredGroups: [] });
     expect((await getQueue()).albums).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: deluxe.id, loggedEdition: { slug: standard.slug, title: standard.title, status: "reviewed" } }),
+      expect.objectContaining({ id: deluxe.id, loggedEdition: expect.objectContaining({ slug: standard.slug, title: standard.title, status: "reviewed" }) }),
     ]));
   });
 
@@ -227,7 +227,7 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
       .where(eq(albums.id, remaster.id));
     const { albums: rows } = await getQueue();
     expect(rows).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: deluxe.id, loggedEdition: { slug: remaster.slug, title: remaster.title, status: "in_progress" } }),
+      expect.objectContaining({ id: deluxe.id, loggedEdition: expect.objectContaining({ slug: remaster.slug, title: remaster.title, status: "in_progress" }) }),
       expect.objectContaining({ id: unrelated.id, loggedEdition: null }),
     ]));
     const detail = (slug: string) => albumDetail(new Request(origin + "/api/albums/" + slug), { params: Promise.resolve({ slug }) });

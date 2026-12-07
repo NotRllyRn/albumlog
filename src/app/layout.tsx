@@ -7,7 +7,8 @@ import { themeInitScript } from "@/components/public/theme-script";
 import "./globals.css";
 
 const serif = Instrument_Serif({ subsets: ["latin"], weight: "400", style: ["normal", "italic"], variable: "--font-instrument" });
-const sans = Plus_Jakarta_Sans({ subsets: ["latin"], variable: "--font-jakarta" });
+// Real italics: a synthesized slant leans the last letter into the following space ("Hallis").
+const sans = Plus_Jakarta_Sans({ subsets: ["latin"], style: ["normal", "italic"], variable: "--font-jakarta" });
 const mono = IBM_Plex_Mono({ subsets: ["latin"], weight: ["400", "500", "600"], variable: "--font-plex" });
 
 export const metadata: Metadata = {

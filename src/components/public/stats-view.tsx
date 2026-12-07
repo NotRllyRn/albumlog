@@ -2,13 +2,12 @@
 
 import { Play } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { artistHref } from "@/components/public/artists-index";
 import { artistLine, CoverArt } from "@/components/public/cover-art";
-import { genreHref, tone } from "@/components/public/genres-index";
-import { NowPlayingHero, type LastSpun } from "@/components/public/now-playing";
-import { BarChart, type Bar } from "@/components/public/stats-charts";
+import { genreHref } from "@/components/public/genres-index";
+import { BarChart, fillMonths, PeakKey, type Bar } from "@/components/public/stats-charts";
 import type { StatsData } from "@/components/public/types";
 import { replayRecapEvent } from "@/components/public/visitor-recap";
 
@@ -21,15 +20,21 @@ const integer = new Intl.NumberFormat("en");
 
 const plural = (count: number, word: string) => `${integer.format(count)} ${word}${count === 1 ? "" : "s"}`;
 
-function monthBars(rows: StatsData["monthlyCadence"], year: Year): Bar[] {
-  return rows.map(({ month, albums, listens }, index) => {
+/** Always consecutive months: Jan–Dec for a year, otherwise first listen (or a year back) through this month. */
+function monthBars(rows: StatsData["monthlyCadence"], year: Year, now = new Date()): Bar[] {
+  const current = now.toISOString().slice(0, 7);
+  const latest = rows.at(-1)?.month ?? current;
+  const months = year === "all"
+    ? fillMonths(rows, rows[0]?.month ?? current, latest > current ? latest : current)
+    : fillMonths(rows, `${year}-01`, `${year}-12`);
+  return months.map(({ month, albums, listens }, index) => {
     const date = new Date(`${month}-01T00:00:00Z`);
     const short = monthShort.format(date);
-    const isJan = month.endsWith("-01");
+    const quarter = date.getUTCMonth() % 3 === 0;
     return {
       key: month, value: albums, label: monthLong.format(date), detail: plural(listens, "listen"),
-      // All-time spans many months, so label years at January (or the first bar) instead of every month.
-      tick: year === "all" ? (index === 0 || isJan ? `’${month.slice(2, 4)}` : "") : short.slice(0, 3),
+      // Label quarter starts only. All-time spans years, so January (or the first bar) also names its year.
+      tick: year === "all" && (index === 0 || month.endsWith("-01")) ? `${short} ’${month.slice(2, 4)}` : quarter ? short : "",
     };
   });
 }
@@ -55,14 +60,14 @@ function decadeBars(rows: StatsData["releaseDecades"]): Bar[] {
 }
 
 function Ranked({ items, emptyText }: {
-  items: { key: string; href: string; name: string; listens: number; albums: number; color?: string }[]; emptyText: string;
+  items: { key: string; href: string; name: string; listens: number; albums: number }[]; emptyText: string;
 }) {
   if (!items.length) return <p className="st-empty">{emptyText}</p>;
   const max = Math.max(1, ...items.map((item) => item.listens));
   return (
     <ol className="st-ranked">
       {items.map((item, index) => (
-        <li key={item.key} style={item.color ? ({ "--tone": item.color } as CSSProperties) : undefined}>
+        <li key={item.key}>
           <Link href={item.href}>
             <span className="st-rank num">{String(index + 1).padStart(2, "0")}</span>
             <span className="st-name">
@@ -83,11 +88,6 @@ export function StatsView({ initial }: { initial: StatsData }) {
   const [{ data, dataYear }, setResult] = useState<{ data: StatsData; dataYear: Year }>({ data: initial, dataYear: "all" });
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-
-  // The hero's idle line uses the latest spin overall, not the selected year.
-  const latest = initial.recentEvents[0];
-  const lastSpun: LastSpun = initial.lastSpun
-    ?? (latest?.album ? { album: latest.album, listenedAt: latest.listenedAt, inProgress: false } : null);
 
   useEffect(() => {
     const cached = cache.current.get(year);
@@ -144,25 +144,19 @@ export function StatsView({ initial }: { initial: StatsData }) {
   return (
     <div className="stats-page">
       <header className="st-head">
-        <div>
-          <p className="st-eyebrow mono">Stats · updated as I listen</p>
-          <h1 className="st-title">What I’ve been <em>playing</em></h1>
-        </div>
+        <h1 className="st-title">What I’ve been playing</h1>
         <button type="button" className="btn-secondary st-replay" onClick={() => window.dispatchEvent(new Event(replayRecapEvent))}>
           <Play aria-hidden="true" /> Replay recap
         </button>
       </header>
 
-      <NowPlayingHero lastSpun={lastSpun} />
-
       <section className="st-ledger" aria-labelledby="ledger-title" aria-busy={loading}>
         <div className="st-section-head">
-          <div>
-            <h2 id="ledger-title" className="st-h2">{scope}, by the numbers</h2>
-            <p className="st-lede" role="status">
-              {failed ? "Couldn’t load that year. Showing the last view." : loading ? "Loading…" : `${plural(summary.totalAlbums, "album")} logged`}
-            </p>
-          </div>
+          <h2 id="ledger-title" className="st-summary"><span role="status">
+            {failed ? "Couldn’t load that year. Showing the last view." : loading ? "Loading…" : (
+              <>{scope}<span aria-hidden="true"> · </span><span className="sr-only">, </span><span className="num">{integer.format(summary.totalAlbums)}</span> {summary.totalAlbums === 1 ? "album" : "albums"} logged</>
+            )}
+          </span></h2>
           <div className="st-years" role="group" aria-label="Time range">
             {years.map((value) => (
               <button key={value} type="button" className="st-year" aria-pressed={(loading ? year : dataYear) === value} onClick={() => choose(value)}>
@@ -186,7 +180,10 @@ export function StatsView({ initial }: { initial: StatsData }) {
           <section className="st-card st-span-8" aria-labelledby="cadence-title">
             <div className="st-card-head">
               <h3 id="cadence-title">Albums per month</h3>
-              <span className="mono">{dataYear === "all" ? "every month on record" : `Jan–Dec ${dataYear}`}</span>
+              <span className="st-card-meta">
+                <PeakKey bars={monthly} />
+                <span className="mono">{dataYear === "all" ? "every month on record" : `Jan–Dec ${dataYear}`}</span>
+              </span>
             </div>
             {monthly.some((bar) => bar.value > 0)
               ? <BarChart bars={monthly} label={`Albums listened per month, ${scope}`} unit="albums" />
@@ -222,7 +219,7 @@ export function StatsView({ initial }: { initial: StatsData }) {
               emptyText="No genres for this range."
               items={data.topGenres.map((genre) => ({
                 key: genre.id, href: genreHref(genre.slug), name: genre.name, listens: genre.listenCount,
-                albums: genre.albumCount, color: tone(genre),
+                albums: genre.albumCount,
               }))}
             />
           </section>

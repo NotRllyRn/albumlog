@@ -50,11 +50,11 @@ export async function getDuplicateSnapshot(db: Transaction) {
 
 type Edition = Awaited<ReturnType<typeof getDuplicateEditions>>[number];
 const loggedStatusOrder = { reviewed: 0, pending_review: 1, in_progress: 2 } as const;
-type LoggedEdition = Pick<Edition, "slug" | "title"> & { status: keyof typeof loggedStatusOrder };
+type LoggedEdition = Pick<Edition, "slug" | "title" | "releaseYear"> & { status: keyof typeof loggedStatusOrder };
 
 export async function getLinkedEditions(db: Transaction) {
   const { groups } = await getDuplicateSnapshot(db);
-  const byQueuedId = new Map<string, LoggedEdition>();
+  const byQueuedId = new Map<string, LoggedEdition & { count: number }>();
   const linkedLoggedIds = new Set<string>();
   for (const group of groups) {
     if (group.ignored) continue;
@@ -65,8 +65,8 @@ export async function getLinkedEditions(db: Transaction) {
       .sort((a, b) => loggedStatusOrder[a.status] - loggedStatusOrder[b.status] || b.listenCount - a.listenCount);
     if (!logged.length) continue;
     for (const { id } of logged) linkedLoggedIds.add(id);
-    const { slug, title, status } = logged[0];
-    for (const { id } of queued) byQueuedId.set(id, { slug, title, status });
+    const { slug, title, status, releaseYear } = logged[0];
+    for (const { id } of queued) byQueuedId.set(id, { slug, title, status, releaseYear, count: logged.length });
   }
   return { byQueuedId, linkedLoggedIds };
 }

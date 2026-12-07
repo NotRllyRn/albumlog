@@ -3,18 +3,14 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Playback, startScene } from "./turntable/player";
 
-export function NowPlaying3D({
-  checked,
-  trackKey,
-  cover,
-  children,
-}: {
-  checked: boolean;
-  trackKey: string | null;
-  cover: string | null;
-  children: ReactNode;
+/**
+ * WebGL listening room. Nothing renders until the first frame lands, so a reload never flashes stand-in art.
+ * `fallback` (the plain sleeve) shows only once WebGL or the model has failed.
+ */
+export function NowPlaying3D({ checked, trackKey, cover, fallback }: {
+  checked: boolean; trackKey: string | null; cover: string | null; fallback: ReactNode;
 }) {
-  const [fallback, setFallback] = useState(true);
+  const [failed, setFailed] = useState(false);
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<ReturnType<typeof startScene> | null>(null);
   const latest = useRef<Playback>({ checked, key: trackKey, cover });
@@ -34,14 +30,15 @@ export function NowPlaying3D({
           return;
         }
         try {
-          scene.current = player.startScene(host.current, latest.current, setFallback, asset);
+          scene.current = player.startScene(host.current, latest.current, asset);
         } catch (error) {
           player.disposeScene(asset.scene);
           throw error;
         }
       })
+      // No WebGL or no model: show the static sleeve instead of an empty room.
       .catch(() => {
-        if (!controller.signal.aborted) setFallback(true);
+        if (!controller.signal.aborted) setFailed(true);
       });
     return () => {
       controller.abort();
@@ -51,9 +48,9 @@ export function NowPlaying3D({
   }, []);
 
   return (
-    <div className="np-diorama" aria-hidden="true">
-      <div className="np-viewport" ref={host} />
-      {fallback && children}
-    </div>
+    <>
+      <div className="np-viewport" ref={host} aria-hidden="true" />
+      {failed && <div className="np-fallback" aria-hidden="true">{fallback}</div>}
+    </>
   );
 }

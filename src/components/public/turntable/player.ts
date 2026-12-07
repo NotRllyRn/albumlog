@@ -8,6 +8,8 @@ import { group, texture } from "./shapes";
 
 export { loadTabby } from "./cat";
 
+const CAM = { x: 4.2, y: 5.2, z: 17, look: -1.3, halfW: 5.5, halfH: 4.4 };
+
 export type Playback = { checked: boolean; key: string | null; cover: string | null };
 
 function lightStudio(scene: THREE.Scene, stage: THREE.Group) {
@@ -78,8 +80,9 @@ function lightStudio(scene: THREE.Scene, stage: THREE.Group) {
       rim.intensity = dark ? 2.46 : 1.25;
       fill.color.set(dark ? "#ddd9ce" : "#d8ebf3");
       fill.intensity = dark ? 0.89 : 0.49;
-      floor.opacity = dark ? 1.0 : 0.58;
-      floor.color.set(dark ? "#231a26" : "#ffffff");
+      // On the dark page a full-strength patch reads as a halo; keep only a faint contact shadow.
+      floor.opacity = dark ? 0.3 : 0.58;
+      floor.color.set(dark ? "#000000" : "#ffffff");
     },
   };
 }
@@ -109,7 +112,6 @@ export function disposeScene(scene: THREE.Object3D) {
 export function startScene(
   host: HTMLDivElement,
   initial: Playback,
-  showFallback: (visible: boolean) => void,
   asset: Parameters<typeof buildCat>[1],
 ) {
   const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: "low-power" });
@@ -126,9 +128,9 @@ export function startScene(
   stage.scale.setScalar(stageScale);
   const studio = lightStudio(scene, stage);
   const camera = new THREE.OrthographicCamera(-5, 5, 3, -3, 0.1, 50);
-  // One fixed orthographic composition includes the floor approach and the highest pressing.
-  camera.position.set(7.7, 11.25, 16);
-  camera.lookAt(0, -1.92, 0);
+  // Low, near-frontal view: the cabinet face and the sleeve on its stand read straight on.
+  camera.position.set(CAM.x, CAM.y, CAM.z);
+  camera.lookAt(0, CAM.look, 0);
   const model = {
     ...buildFurniture(stage),
     ...buildCat(stage, asset),
@@ -202,7 +204,9 @@ export function startScene(
   // never teleports the record, while several pending polls coalesce to the latest request.
   function reconcile() {
     if (!desired.checked || demo) return;
-    if (motion.matches) {
+    // First paint (and reduced motion) lands on the resting pose: the record already seated
+    // on the platter, or the cat already asleep. Choreography only plays for real changes.
+    if (motion.matches || !target) {
       target = desired;
       sequence = desired.key ? "playing_settled" : "idle_settled";
       if (desired.key) cover(desired.cover);
@@ -214,8 +218,7 @@ export function startScene(
       if (desired.key) cover(desired.cover);
       return;
     }
-    if (!target) sequence = desired.key ? "enter_playing" : "enter_idle";
-    else if (!desired.key) sequence = "playing_to_idle";
+    if (!desired.key) sequence = "playing_to_idle";
     else sequence = target.key ? "track_change" : "idle_to_playing";
     target = desired;
     elapsed = 0;
@@ -253,7 +256,6 @@ export function startScene(
       lastShadowTime = time;
     }
     renderer.render(scene, camera);
-    if (!host.dataset.ready) showFallback(false);
     host.dataset.ready = "true";
     host.dataset.scene = phase;
     if (demo) host.dataset.progress = String(progress);
@@ -282,7 +284,6 @@ export function startScene(
   function onLost(event: Event) {
     event.preventDefault();
     lost = true;
-    showFallback(true);
     delete host.dataset.ready;
     suspend();
   }
@@ -304,7 +305,10 @@ export function startScene(
   function resize() {
     const { width, height } = host.getBoundingClientRect();
     if (!width || !height) return;
-    const halfWidth = Math.max(5.35, (6.16 * width) / height);
+    // Fit the room's width, but never crop below the floor approach or above the tallest pressing.
+    // Wide, short strips (phones) get extra headroom so the standing sleeve and the legs both fit.
+    const halfHeight = width / height > 1.45 ? CAM.halfH * 1.12 : CAM.halfH;
+    const halfWidth = Math.max(CAM.halfW, (halfHeight * width) / height);
     camera.left = -halfWidth;
     camera.right = halfWidth;
     camera.top = (halfWidth * height) / width;

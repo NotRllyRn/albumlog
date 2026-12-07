@@ -34,7 +34,10 @@ export function AlbumDialog({ album, detail, error, onClose, returnFocus, links,
     if (!element) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     element.showModal();
-    element.querySelector<HTMLElement>(".close-btn")?.focus();
+    // Focus the dialog itself, not the close button: a programmatic focus on a button reads as
+    // :focus-visible in Chromium when the page had no prior input, so a ring flashed on open.
+    // Tab still reaches the bar's buttons first.
+    element.focus();
     document.documentElement.classList.add("has-dialog");
     return () => {
       element.close();
@@ -46,13 +49,15 @@ export function AlbumDialog({ album, detail, error, onClose, returnFocus, links,
 
   return (
     <dialog
-      ref={dialog} className="album-dialog" aria-labelledby="album-dialog-title"
+      ref={dialog} className="album-dialog" aria-labelledby="album-dialog-title" tabIndex={-1}
       onCancel={(event) => {
         event.preventDefault();
         close.current();
       }}
       onClick={(event) => {
-        if (event.target === event.currentTarget) close.current();
+        // The shell is transparent, so its empty layout boxes around the sleeve count as the backdrop too.
+        const target = event.target as HTMLElement;
+        if (target === event.currentTarget || target.matches(".detail-sheet, .detail-stage")) close.current();
       }}
       onKeyDown={(event) => {
         if (event.key === "ArrowLeft" && nav.prev && !(event.target instanceof HTMLInputElement)) nav.prev();

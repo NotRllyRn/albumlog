@@ -14,12 +14,11 @@ import { formatDate, formatDuration, formatRating, releaseTypeLabels } from "@/l
 const restSheen = { x: 32, y: 26 };
 
 /** 3D tilt sleeve. The rAF loop only runs while the sleeve is easing toward its target, then stops. */
-function SleeveStage({ album }: { album: CatalogAlbum }) {
+function SleeveStage({ album, pulled }: { album: CatalogAlbum; pulled: boolean }) {
   const scene = useRef<HTMLDivElement>(null);
   const rig = useRef<HTMLDivElement>(null);
   const motion = useRef({ tx: 0, ty: 0, x: 0, y: 0, gx: restSheen.x, gy: restSheen.y, frame: 0 });
   const reduced = useReducedMotion();
-  const [pulled, setPulled] = useState(false);
 
   useEffect(() => {
     const m = motion.current;
@@ -61,28 +60,23 @@ function SleeveStage({ album }: { album: CatalogAlbum }) {
   }
 
   return (
-    <>
-      <div
-        ref={scene} className="tilt-scene" data-pulled={pulled || undefined} data-static={reduced || undefined}
-        onPointerMove={(event) => aim(event.clientX, event.clientY)}
-        onPointerDown={(event) => {
-          if (event.pointerType !== "mouse") event.currentTarget.setPointerCapture(event.pointerId);
-          aim(event.clientX, event.clientY);
-        }}
-        onPointerUp={rest} onPointerLeave={rest} onPointerCancel={rest}
-      >
-        <div ref={rig} className="tilt-rig">
-          <VinylDisc album={album} className="stage-vinyl" />
-          <div className="tilt-card">
-            <CoverArt album={album} artists={album.artists} eager />
-            <div className="tilt-sheen" />
-          </div>
+    <div
+      ref={scene} className="tilt-scene" data-pulled={pulled || undefined} data-static={reduced || undefined}
+      onPointerMove={(event) => aim(event.clientX, event.clientY)}
+      onPointerDown={(event) => {
+        if (event.pointerType !== "mouse") event.currentTarget.setPointerCapture(event.pointerId);
+        aim(event.clientX, event.clientY);
+      }}
+      onPointerUp={rest} onPointerLeave={rest} onPointerCancel={rest}
+    >
+      <div ref={rig} className="tilt-rig">
+        <VinylDisc album={album} className="stage-vinyl" />
+        <div className="tilt-card">
+          <CoverArt album={album} artists={album.artists} eager />
+          <div className="tilt-sheen" />
         </div>
       </div>
-      <button type="button" className="stage-btn pull-btn" aria-pressed={pulled} onClick={() => setPulled(!pulled)}>
-        <Disc3 aria-hidden="true" /> {pulled ? "Tuck vinyl" : "Pull vinyl"}
-      </button>
-    </>
+    </div>
   );
 }
 
@@ -93,26 +87,29 @@ function formatListen(iso: string) {
 
 const sourceLabels: Record<string, string> = { spotify: "Spotify", manual: "Logged by hand", wordpress_import: "Archive import" };
 
-/** One compact line of facts (`LP · Jun 15, 2024 · 25:30 · 1 spin`) followed by any status pills. */
-function MetaLine({ album, totalMs }: { album: CatalogAlbum; totalMs: number | null | undefined }) {
+/** Two-column fact sheet, then any status badges. Empty facts drop out. */
+function Facts({ album, totalMs }: { album: CatalogAlbum; totalMs: number | null | undefined }) {
   const facts = [
-    releaseTypeLabels[album.releaseType] ?? album.releaseType,
-    formatDate(album.releaseDate) || (album.releaseYear ? String(album.releaseYear) : ""),
-    formatDuration(totalMs),
-    album.listenCount ? `${album.listenCount} ${album.listenCount === 1 ? "spin" : "spins"}` : "",
+    ["Format", releaseTypeLabels[album.releaseType] ?? album.releaseType],
+    ["Released", formatDate(album.releaseDate) || (album.releaseYear ? String(album.releaseYear) : "")],
+    ["Length", formatDuration(totalMs)],
+    ["Spins", album.listenCount ? String(album.listenCount) : ""],
+  ].filter(([, value]) => value);
+  const badges = [
+    album.status === "pending_review" && <span key="pending" className="meta-badge pending">Pending review</span>,
+    album.status === "listen_to" && <span key="queued" className="meta-badge queued">Queued</span>,
+    album.unreleased && <span key="unreleased" className="meta-badge">Unreleased</span>,
+    album.explicit && <span key="explicit" className="meta-badge explicit">Explicit</span>,
   ].filter(Boolean);
   return (
-    <div className="meta-line">
-      <p className="meta-facts">
-        {facts.map((fact, index) => (
-          <span key={index} className="meta-fact">{index > 0 && <span className="meta-sep" aria-hidden="true">·</span>}{fact}</span>
-        ))}
-      </p>
-      {album.status === "pending_review" && <span className="meta-badge pending">Pending review</span>}
-      {album.status === "listen_to" && <span className="meta-badge queued">Queued</span>}
-      {album.unreleased && <span className="meta-badge">Unreleased</span>}
-      {album.explicit && <span className="meta-badge explicit" title="Explicit">E</span>}
-    </div>
+    <>
+      {facts.length > 0 && (
+        <dl className="facts">
+          {facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+        </dl>
+      )}
+      {badges.length > 0 && <div className="meta-line">{badges}</div>}
+    </>
   );
 }
 
@@ -234,116 +231,127 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
   onClose?: () => void;
 }) {
   const rating = formatRating(album.rating);
-  const reduced = useReducedMotion();
   const totalMs = detail?.tracks.reduce((sum, track) => sum + (track.durationMs ?? 0), 0) || album.lengthMs;
+  // Pulled state belongs to one album; the controls stay mounted across Next/Previous so focus
+  // (and with it the dialog's arrow keys) survives the swap.
+  const [pulledId, setPulledId] = useState<string | null>(null);
+  const pulled = pulledId === album.id;
 
   return (
     <div className="detail-sheet">
-      {(nav || onClose) && (
-        <div className="detail-bar">
+      <div className="detail-stage">
+        <SleeveStage key={album.id} album={album} pulled={pulled} />
+        <div className="stage-controls">
           {nav && (
-            <div className="bar-group">
-              <button type="button" className="bar-btn" onClick={nav.prev} disabled={!nav.prev} aria-label="Previous album">
-                <ChevronLeft aria-hidden="true" />
-              </button>
-              <button type="button" className="bar-btn" onClick={nav.next} disabled={!nav.next} aria-label="Next album">
-                <ChevronRight aria-hidden="true" />
-              </button>
-            </div>
+            <button type="button" className="stage-btn" onClick={nav.prev} disabled={!nav.prev} aria-label="Previous album">
+              <ChevronLeft aria-hidden="true" />
+            </button>
           )}
-          <div className="bar-group bar-end">
+          <button type="button" className="stage-btn pull-btn" aria-pressed={pulled} onClick={() => setPulledId(pulled ? null : album.id)}>
+            <Disc3 aria-hidden="true" /> {pulled ? "Tuck vinyl" : "Pull vinyl"}
+          </button>
+          {nav && (
+            <button type="button" className="stage-btn" onClick={nav.next} disabled={!nav.next} aria-label="Next album">
+              <ChevronRight aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="detail-card">
+        {onClose && (
+          <div className="detail-bar">
             <CopyLinkButton key={album.slug} slug={album.slug} />
             <Link className="bar-btn" href={`/albums/${encodeURIComponent(album.slug)}`} aria-label="Open album page">
               <ArrowUpRight aria-hidden="true" />
               <span className="bar-btn-label" aria-hidden="true">Open page</span>
             </Link>
-            {onClose && (
-              <button type="button" className="bar-btn close-btn" onClick={onClose} aria-label="Close album">
-                <X aria-hidden="true" />
-              </button>
-            )}
+            <button type="button" className="bar-btn close-btn" onClick={onClose} aria-label="Close album">
+              <X aria-hidden="true" />
+            </button>
           </div>
-        </div>
-      )}
-      <div className="detail-stage">
-        <SleeveStage key={album.id} album={album} />
-        <div className="stage-metrics">
-          <div className="rating-block">
-            {album.status === "in_progress" ? <span className="rating-note pending">In progress</span>
-              : album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
-              : rating ? <><span className="rating-value">{rating}</span><span className="rating-scale">/100</span></>
-                : <span className="rating-note pending">Pending review</span>}
-          </div>
-          <div className="stage-actions">
-            {album.favorite && (
-              <span className="fav-badge"><Star aria-hidden="true" fill="currentColor" /> Favorite</span>
+        )}
+        <div className="detail-body">
+          <header className="detail-head">
+            <div className="detail-heading">
+              <h2 id={titleId} className="detail-title">{album.title}</h2>
+              <p className="detail-artists">
+                {album.artists.map((artist, index) => (
+                  <span key={artist.id}>
+                    {index > 0 && <span className="artist-sep">, </span>}
+                    <FilterLink slug={artist.slug} kind="artist" onPick={links.onArtist} className="artist-link">{artist.name}</FilterLink>
+                  </span>
+                ))}
+              </p>
+            </div>
+            <div className="rating-block">
+              {album.status === "in_progress" ? <span className="rating-note pending">In progress</span>
+                : album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
+                : rating ? <><span className="rating-value num">{rating}</span><span className="rating-scale">/100</span></>
+                  : <span className="rating-note pending">Not scored yet</span>}
+            </div>
+          </header>
+
+          <div className="detail-actions">
+            {album.spotifyUrl?.startsWith("https://") && (
+              <a className="btn-secondary" href={album.spotifyUrl} target="_blank" rel="noopener noreferrer">
+                Open in Spotify <ExternalLink aria-hidden="true" />
+              </a>
             )}
             {album.status !== "in_progress" && (detail
               ? <LikeButton key={album.id} targetType="album" targetId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
               : <span className="like-btn is-placeholder" aria-hidden="true" />)}
+            {album.favorite && <span className="fav-badge"><Star aria-hidden="true" fill="currentColor" /> Favorite</span>}
+            {album.genres.length > 0 && (
+              <div className="genre-row" aria-label="Genres" role="group">
+                {album.genres.map((genre) => (
+                  <FilterLink key={genre.id} slug={genre.slug} kind="genre" onPick={links.onGenre} className="genre-pill">
+                    {genre.name}
+                  </FilterLink>
+                ))}
+              </div>
+            )}
           </div>
-        </div>
-        {!reduced && <p className="stage-hint">
-          <span className="stage-hint-mouse">Drag or move cursor across sleeve to inspect in 3D</span>
-          <span className="stage-hint-touch">Drag sleeve to inspect in 3D</span>
-        </p>}
-      </div>
 
-      <div className="detail-body">
-        <h2 id={titleId} className="detail-title">{album.title}</h2>
-        <p className="detail-artists">
-          {album.artists.map((artist, index) => (
-            <span key={artist.id}>
-              {index > 0 && <span className="artist-sep">, </span>}
-              <FilterLink slug={artist.slug} kind="artist" onPick={links.onArtist} className="artist-link">{artist.name}</FilterLink>
-            </span>
-          ))}
-        </p>
-        <MetaLine album={album} totalMs={totalMs} />
-        {album.genres.length > 0 && (
-          <div className="genre-row">
-            {album.genres.map((genre) => (
-              <FilterLink key={genre.id} slug={genre.slug} kind="genre" onPick={links.onGenre} className="genre-pill">
-                {genre.name}
-              </FilterLink>
-            ))}
-          </div>
-        )}
-        {album.spotifyUrl?.startsWith("https://") && (
-          <a className="text-btn external" href={album.spotifyUrl} target="_blank" rel="noopener noreferrer">
-            Open in Spotify <ExternalLink aria-hidden="true" />
-          </a>
-        )}
+          <Facts album={album} totalMs={totalMs} />
 
-        {!detail ? (
-          <div className="detail-loading" aria-busy="true" aria-live="polite">
-            <span className="sr-only">Loading album details</span>
-            <div className="skeleton-line" /><div className="skeleton-line" /><div className="skeleton-line short" />
-          </div>
-        ) : (
-          <>
-            {album.status !== "in_progress" && <Section title="Review">
-              {album.status === "listen_to" ? (
-                <p className="callout queued">In the Listen-to crate. No spin yet, so no review.</p>
-              ) : detail.reviewBody?.trim() ? (
-                <div className="review-text"><Markdown skipHtml>{detail.reviewBody}</Markdown></div>
-              ) : (
-                <p className="callout pending">Listened, review still being written.</p>
+          {!detail ? (
+            <div className="detail-loading" aria-busy="true" aria-live="polite">
+              <span className="sr-only">Loading album details</span>
+              <div className="skeleton-line" /><div className="skeleton-line" /><div className="skeleton-line short" />
+            </div>
+          ) : (
+            <>
+              {/* Wide cards read Review and Tracklist side by side, so both start above the fold. */}
+              <div className="detail-columns">
+                <div className="detail-col">
+                  {album.status !== "in_progress" && <Section title="Review">
+                    {album.status === "listen_to" ? (
+                      <p className="callout queued">In the Listen-to crate. No spin yet, so no review.</p>
+                    ) : detail.reviewBody?.trim() ? (
+                      <div className="review-text"><Markdown skipHtml>{detail.reviewBody}</Markdown></div>
+                    ) : (
+                      <p className="callout pending">Listened, review still being written.</p>
+                    )}
+                  </Section>}
+                  {detail.notes?.trim() && <Section title="Notes"><p className="notes-box">{detail.notes}</p></Section>}
+                </div>
+                {detail.tracks.length > 0 && (
+                  <div className="detail-col">
+                    <Section title="Tracklist" meta={`${detail.tracks.length} tracks, ${formatDuration(totalMs)}`}>
+                      <Tracklist tracks={detail.tracks} />
+                    </Section>
+                  </div>
+                )}
+              </div>
+              {detail.listenEvents.length > 0 && (
+                <Section title="Listen history" meta={`${detail.listenEvents.length} ${detail.listenEvents.length === 1 ? "spin" : "spins"}`}>
+                  <History key={album.id} events={detail.listenEvents} />
+                </Section>
               )}
-            </Section>}
-            {detail.notes?.trim() && <Section title="Notes"><p className="notes-box">{detail.notes}</p></Section>}
-            {detail.tracks.length > 0 && (
-              <Section title="Tracklist" meta={`${detail.tracks.length} tracks · ${formatDuration(totalMs)}`}>
-                <Tracklist tracks={detail.tracks} />
-              </Section>
-            )}
-            {detail.listenEvents.length > 0 && (
-              <Section title="Listen history" meta={`${detail.listenEvents.length} ${detail.listenEvents.length === 1 ? "spin" : "spins"}`}>
-                <History key={album.id} events={detail.listenEvents} />
-              </Section>
-            )}
-          </>
-        )}
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

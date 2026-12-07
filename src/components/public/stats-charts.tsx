@@ -4,6 +4,31 @@ import { useLayoutEffect, useRef, useState } from "react";
 
 export type Bar = { key: string; label: string; tick?: string; value: number; detail: string };
 
+type MonthRow = { month: string; albums: number; listens: number };
+
+/**
+ * Consecutive calendar months (UTC, `YYYY-MM`) from `start` through `end`, never fewer than 12
+ * (shorter spans extend back from `end`), with missing months zero-filled.
+ */
+export function fillMonths(rows: MonthRow[], start: string, end: string): MonthRow[] {
+  const byMonth = new Map(rows.map((row) => [row.month, row]));
+  const index = (month: string) => Number(month.slice(0, 4)) * 12 + Number(month.slice(5, 7)) - 1;
+  const last = index(end);
+  const first = Math.min(index(start), last - 11);
+  return Array.from({ length: last - first + 1 }, (_, offset) => {
+    const value = first + offset;
+    const month = `${String(Math.floor(value / 12)).padStart(4, "0")}-${String((value % 12) + 1).padStart(2, "0")}`;
+    return byMonth.get(month) ?? { month, albums: 0, listens: 0 };
+  });
+}
+
+/** Legend for the accent bar. Hidden when nothing has been logged, so an empty chart never claims a peak. */
+export function PeakKey({ bars, per = "mo" }: { bars: Bar[]; per?: string }) {
+  const peak = Math.max(0, ...bars.map((bar) => bar.value));
+  if (!peak) return null;
+  return <span className="st-peak-key"><i aria-hidden="true" />peak {peak}/{per}</span>;
+}
+
 function useWidth<T extends HTMLElement>() {
   const ref = useRef<T>(null);
   const [width, setWidth] = useState(0);
@@ -17,11 +42,20 @@ function useWidth<T extends HTMLElement>() {
   return [ref, width] as const;
 }
 
+/** Smallest round ceiling whose midpoint is a whole number, so every axis label is an integer count. */
 function niceMax(value: number) {
-  if (value <= 4) return Math.max(1, value);
+  if (value <= 4) return Math.max(1, Math.ceil(value));
   const step = 10 ** Math.floor(Math.log10(value));
-  for (const multiple of [1, 2, 2.5, 5, 10]) if (multiple * step >= value) return multiple * step;
-  return value;
+  for (const multiple of [1, 2, 3, 4, 5, 6, 8, 10]) {
+    const max = multiple * step;
+    if (max >= value && Number.isInteger(max / 2)) return max;
+  }
+  return 2 * Math.ceil(value / 2);
+}
+
+/** Every integer up to 4, otherwise zero, midpoint and top. */
+function axisTicks(max: number) {
+  return max <= 4 ? Array.from({ length: max + 1 }, (_, index) => index) : [0, max / 2, max];
 }
 
 /**
@@ -31,7 +65,7 @@ function niceMax(value: number) {
 export function BarChart({ bars, label, height = 190, unit, marker, highlight = "max" }: {
   bars: Bar[]; label: string; height?: number; unit: string;
   /** value is in bar-index units (bar i is centered at i). */
-  marker?: { value: number; label: string } | null; highlight?: "max" | "none";
+  marker?: { value: number; label: string } | null; highlight?: "max" | "last" | "none";
 }) {
   const [wrap, width] = useWidth<HTMLDivElement>();
   const [active, setActive] = useState<number | null>(null);
@@ -45,7 +79,7 @@ export function BarChart({ bars, label, height = 190, unit, marker, highlight = 
   const barW = Math.min(42, slot * 0.68);
   const peak = Math.max(...bars.map((bar) => bar.value));
   const y = (value: number) => top + plotH - (value / max) * plotH;
-  const ticks = [0, max / 2, max].map((value) => Math.round(value * 10) / 10);
+  const ticks = axisTicks(max);
   const markerX = marker ? left + slot * (Math.min(bars.length - 1, Math.max(0, marker.value)) + 0.5) : 0;
   let tickEdge = 0;
   const visibleTicks = new Map<number, string>();
@@ -78,7 +112,7 @@ export function BarChart({ bars, label, height = 190, unit, marker, highlight = 
                 key={bar.key} className="st-bar-g" tabIndex={0} role="img" aria-label={`${bar.label}: ${bar.value} ${unit}. ${bar.detail}`}
                 data-active={active === index || undefined}
                 data-dim={(active !== null && active !== index) || undefined}
-                data-peak={(highlight === "max" && bar.value > 0 && bar.value === peak) || undefined}
+                data-peak={(highlight === "max" ? bar.value > 0 && bar.value === peak : highlight === "last" && index === bars.length - 1) || undefined}
                 onPointerEnter={() => setActive(index)} onFocus={() => setActive(index)} onBlur={() => setActive(null)}
               >
                 <rect className="st-hit" x={left + slot * index} y={top} width={slot} height={plotH} />

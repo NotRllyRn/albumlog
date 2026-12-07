@@ -42,6 +42,19 @@ export function PickedRecord({ album, title = "Tonight’s pick", onLocate, comp
   );
 }
 
+function LoggedEditionLink({ edition }: { edition: NonNullable<QueueAlbum["loggedEdition"]> }) {
+  const label = `${edition.title}${edition.releaseYear ? ` (${edition.releaseYear})` : ""}`;
+  const many = edition.count > 1;
+  return (
+    <Link
+      href={`/albums/${edition.slug}`}
+      className="queue-logged-edition"
+      title={many ? `${edition.count} other editions logged. Opens ${label}` : `Other edition: ${label}`}
+      aria-label={many ? `${edition.count} other editions already logged, open ${label}` : `Already logged as ${label}`}
+    >{many ? `${edition.count} editions logged` : "Already logged"}</Link>
+  );
+}
+
 const PAGE_SIZE = 48;
 
 export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialAlbums: QueueAlbum[]; total: number }) {
@@ -173,14 +186,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
                       <PopularityMeter level={levels.get(album.id) ?? 0} plays={plays} />
                     </span>
                   </Link>
-                  {album.loggedEdition && (
-                    <Link
-                      href={`/albums/${album.loggedEdition.slug}`}
-                      className="queue-logged-edition"
-                      title={album.loggedEdition.title}
-                      aria-label={`Already logged as ${album.loggedEdition.title}`}
-                    >Already logged</Link>
-                  )}
+                  {album.loggedEdition && <LoggedEditionLink edition={album.loggedEdition} />}
                 </li>
               );
             })}

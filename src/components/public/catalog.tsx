@@ -61,7 +61,10 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
     setPreview(null);
   }
 
+  // A new query drops any earlier failure, so returning to a key that failed before
+  // shows the retry as loading instead of the stale error.
   const update = useCallback((patch: Partial<CatalogFilters>) => {
+    setFailure(null);
     setFilters((current) => ({ ...current, ...patch }));
     if (patch.q !== undefined) setSearchText(patch.q);
   }, []);
@@ -69,7 +72,10 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   // Debounce typing into the query; everything else applies immediately.
   useEffect(() => {
     if (searchText === filters.q) return;
-    const timer = window.setTimeout(() => setFilters((current) => ({ ...current, q: searchText })), 250);
+    const timer = window.setTimeout(() => {
+      setFailure(null);
+      setFilters((current) => ({ ...current, q: searchText }));
+    }, 250);
     return () => window.clearTimeout(timer);
   }, [searchText, filters.q]);
 
@@ -220,14 +226,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
 
   return (
     <div className="catalog">
-      <div className="catalog-intro">
-        <h1 className="catalog-title">The crate</h1>
-        <p className="catalog-lede">
-          <span className="num">{facets.counts.listened}</span> records played and logged
-          <span className="dot" aria-hidden="true">·</span>
-          <span className="num">{facets.counts.listenTo}</span> waiting in Listen-to
-        </p>
-      </div>
+      <h1 className="sr-only">The crate</h1>
 
       <section className="catalog-controls" aria-label="Search and filter the catalog">
         <div className="toolbar">

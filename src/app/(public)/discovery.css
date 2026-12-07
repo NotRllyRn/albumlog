@@ -249,7 +249,8 @@
   & .queue-grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 28px 20px; margin: 0; padding: 0; list-style: none;
   }
-  & .queue-card { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  & .queue-item { display: flex; flex-direction: column; min-width: 0; }
+  & .queue-card { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
   & .queue-cover {
     position: relative; display: block; aspect-ratio: 1; margin-bottom: 9px; overflow: hidden; border-radius: 3px; --sleeve: 200px;
     background: #17181b; box-shadow: var(--shadow-sleeve), 0 0 0 1.5px color-mix(in srgb, var(--queued) 55%, transparent);
@@ -261,12 +262,17 @@
   }
   & .queue-card:hover .queue-cover, & .queue-card:focus-visible .queue-cover { transform: translateY(-6px) rotate(-0.6deg); box-shadow: var(--shadow-lift); }
   & .queue-card:focus-visible { outline: none; & .queue-cover { outline: 2.5px solid var(--accent); outline-offset: 3px; } }
-  & .queue-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 1.12rem/1.2 var(--sans); }
+  & .queue-title {
+    display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+    min-height: calc(2 * 1.2em); overflow-wrap: anywhere; font: 600 1.12rem/1.2 var(--sans);
+  }
   & .queue-artist { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.78rem; font-weight: 600; color: var(--ink-3); }
   & .queue-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 3px; font-size: 0.74rem; color: var(--ink-3); }
   & .queue-logged-edition {
-    display: inline-flex; align-items: center; min-height: 32px; color: var(--ink-2); font-size: 0.78rem;
-    text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 3px;
+    align-self: flex-start; display: inline-flex; align-items: center; min-height: 24px; margin-top: 6px;
+    color: var(--ink-3); font-size: 0.75rem; font-weight: 500;
+    text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--ink-3) 45%, transparent);
+    text-underline-offset: 2px; transition: color 140ms, text-decoration-color 140ms;
   }
   & .queue-logged-edition:hover, & .queue-logged-edition:focus-visible { color: var(--accent); text-decoration-color: currentColor; }
   & .queue-item[data-state="shuffle"] .queue-cover { transform: translateY(-8px) scale(1.03); box-shadow: var(--shadow-lift), 0 0 0 2.5px var(--pending); transition-duration: 60ms; }
