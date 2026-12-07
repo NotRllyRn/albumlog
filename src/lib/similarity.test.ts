@@ -8,8 +8,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { getDatabase } from "@/db";
 import * as schema from "@/db/schema";
 
+import { computeGraphLayout, DEFAULT_HYBRID_MIN_SIMILARITY, type GraphPositions } from "./graph-layout";
 import { computeMetadataVector, updateAlbumMetadataVector } from "./metadata-vec";
-import { getAlbumGraphData, getAlbumGraphJson, getSimilarAlbums, refreshAlbumSimilarityGraph, searchByClapVibe } from "./similarity";
+import { getAlbumGraphData, getAlbumGraphJson, getSimilarAlbums, refreshAlbumSimilarityGraph, searchByClapVibe, type AlbumGraph } from "./similarity";
 
 const { albumArtists, albumGenres, albums, appSettings, artists, genres } = schema;
 const databaseUrl = process.env.ALBUMLOG_TEST_SIMILARITY_DATABASE_URL;
@@ -174,6 +175,36 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
       expect(updated.edges).not.toContainEqual(expect.objectContaining({ source: complete }));
     } finally {
       await db.update(albums).set({ hidden: false }).where(eq(albums.id, complete));
+    }
+  });
+
+  it("persists one warm-start layout per mode across response filters", async () => {
+    await refreshAlbumSimilarityGraph(db);
+    const first = JSON.parse(await getAlbumGraphJson(db)) as AlbumGraph;
+    const previousPositions: GraphPositions = Object.fromEntries(first.nodes.map(({ id, x, y }) => [id, [x, y]]));
+    expect(first.nodes.every(({ x, y }) => Number.isFinite(x) && Number.isFinite(y))).toBe(true);
+
+    const added = randomUUID();
+    await db.insert(albums).values({ id: added, slug: added, title: "New record", ...vectors });
+    try {
+      await refreshAlbumSimilarityGraph(db);
+      const [normal, filtered] = await Promise.all([
+        getAlbumGraphJson(db),
+        getAlbumGraphJson(db, { k: 1, minSimilarity: 0.9 }),
+      ]).then((responses) => responses.map((body) => JSON.parse(body) as AlbumGraph));
+
+      const minSimilarity = DEFAULT_HYBRID_MIN_SIMILARITY;
+      const canonical = await getAlbumGraphData(db, { minSimilarity });
+      const expected = await computeGraphLayout(canonical.nodes, canonical.edges, { previousPositions, minSimilarity });
+      const positions: GraphPositions = Object.fromEntries(normal.nodes.map(({ id, x, y }) => [id, [x, y]]));
+      expect(normal.nodes).toEqual(filtered.nodes);
+      expect(positions).toEqual(expected.positions);
+      expect(positions[added]).toBeDefined();
+      const [stored] = await db.select({ value: appSettings.value }).from(appSettings)
+        .where(eq(appSettings.key, "album_graph_layout:hybrid"));
+      expect(stored.value).toMatchObject({ positions });
+    } finally {
+      await db.delete(albums).where(eq(albums.id, added));
     }
   });
 

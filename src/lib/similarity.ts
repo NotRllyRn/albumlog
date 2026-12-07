@@ -1,9 +1,12 @@
+import { setImmediate } from "node:timers/promises";
+
 import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 
 import type { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, albumSimilarityCoverage, albumSimilarityEdges, appSettings, artists, genres } from "@/db/schema";
 
+import { computeGraphLayout, DEFAULT_HYBRID_MIN_SIMILARITY, hasGraphPosition, type GraphPositions } from "./graph-layout";
 import { computeMetadataVector } from "./metadata-vec";
 
 const models = ["metadata", "effnet", "clap"] as const;
@@ -186,30 +189,34 @@ export async function refreshAlbumSimilarityGraph(db: Database) {
 
 type GraphOptions = { mode?: SimilarityMode; k?: number; minSimilarity?: number; includeHidden?: boolean };
 
-export async function getAlbumGraphData(
-  db: Database,
-  { mode = "hybrid", k = 3, minSimilarity = 0.2, includeHidden = false }: GraphOptions = {},
-) {
-  const [catalog, cachedEdges] = await db.transaction(async (tx) => {
-    const catalog = await tx.select({ ...albumSummary(albums), coverage: albumSimilarityCoverage.models })
-      .from(albums).leftJoin(albumSimilarityCoverage, eq(albums.id, albumSimilarityCoverage.albumId))
-      .where(publicAlbums(albums, includeHidden)).orderBy(albums.id);
-    const edge = albumSimilarityEdges;
-    const cachedEdges = await tx.select({
-      source: edge.sourceAlbumId,
-      target: edge.targetAlbumId,
-      similarity: edge.score,
-      scores: sql<Scores>`${edge.scores}`,
-    }).from(edge).where(and(
-      sql`exists (select 1 from ${appSettings} where ${appSettings.key} = ${graphGenerationKey})`,
-      eq(edge.mode, mode),
-      eq(edge.includeHidden, includeHidden),
-      sql`${edge.rank} <= ${Math.min(k, 20)}`,
-      gte(edge.score, minSimilarity),
-    )).orderBy(edge.sourceAlbumId, edge.rank);
-    return [catalog, cachedEdges] as const;
-  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+type GraphReader = Pick<Database, "select" | "execute">;
+type ResolvedGraphOptions = Required<GraphOptions>;
 
+function resolveGraphOptions({ mode = "hybrid", k = 3, minSimilarity = 0.2, includeHidden = false }: GraphOptions): ResolvedGraphOptions {
+  return { mode, k, minSimilarity, includeHidden };
+}
+
+function readGraphEdges(db: GraphReader, { mode, k, minSimilarity, includeHidden }: ResolvedGraphOptions) {
+  const edge = albumSimilarityEdges;
+  return db.select({
+    source: edge.sourceAlbumId,
+    target: edge.targetAlbumId,
+    similarity: edge.score,
+    scores: sql<Scores>`${edge.scores}`,
+  }).from(edge).where(and(
+    sql`exists (select 1 from ${appSettings} where ${appSettings.key} = ${graphGenerationKey})`,
+    eq(edge.mode, mode),
+    eq(edge.includeHidden, includeHidden),
+    sql`${edge.rank} <= ${Math.min(k, 20)}`,
+    gte(edge.score, minSimilarity),
+  )).orderBy(edge.sourceAlbumId, edge.rank);
+}
+
+async function readGraphData(db: GraphReader, options: ResolvedGraphOptions) {
+  const catalog = await db.select({ ...albumSummary(albums), coverage: albumSimilarityCoverage.models })
+    .from(albums).leftJoin(albumSimilarityCoverage, eq(albums.id, albumSimilarityCoverage.albumId))
+    .where(publicAlbums(albums, options.includeHidden)).orderBy(albums.id);
+  const cachedEdges = await readGraphEdges(db, options);
   const modelCoverage = { metadata: 0, effnet: 0, clap: 0 };
   const nodes = catalog.map(({ coverage, ...node }) => {
     models.forEach((model, index) => {
@@ -222,48 +229,131 @@ export async function getAlbumGraphData(
   return { nodes, edges, modelCoverage };
 }
 
+export function getAlbumGraphData(db: Database, options: GraphOptions = {}) {
+  return db.transaction((tx) => readGraphData(tx, resolveGraphOptions(options)),
+    { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+export type AlbumGraph = Omit<Awaited<ReturnType<typeof getAlbumGraphData>>, "nodes"> & {
+  nodes: (AlbumSummary & { x: number; y: number })[];
+};
+
+type GraphRevision = { revision: string; layoutRevision: string };
+async function readGraphRevision(db: GraphReader, includeHidden: boolean) {
+  const { rows: [revision] } = await db.execute<GraphRevision>(sql`
+    select generation || ':' || coalesce(md5(string_agg(${albums.id}::text || ':' || ${albums}.xmin::text, ',' order by ${albums.id})), '') as revision,
+      '1:' || generation || ':' || coalesce(md5(string_agg(${albums.id}::text, ',' order by ${albums.id})), '') as "layoutRevision"
+    from ${albums}
+    cross join (select coalesce((select ${appSettings.value}::text from ${appSettings} where ${appSettings.key} = ${graphGenerationKey}), '') as generation) as graph
+    where ${publicAlbums(albums, includeHidden)}
+    group by generation
+  `);
+  return revision ?? { revision: "", layoutRevision: "" };
+}
+
+type StoredGraphLayout = { revision: string; positions: GraphPositions };
+
+async function buildGraphResponse(db: Database, options: ResolvedGraphOptions) {
+  const { mode, includeHidden } = options;
+  const layoutKey = `album_graph_layout:${mode}${includeHidden ? ":include_hidden" : ""}`;
+  for (;;) {
+    try {
+      return await db.transaction(async (tx) => {
+        const { revision, layoutRevision } = await readGraphRevision(tx, includeHidden);
+        const data = await readGraphData(tx, options);
+        if (!data.nodes.length) return { revision, body: JSON.stringify(data) };
+
+        const [stored] = await tx.select({ value: sql<StoredGraphLayout>`${appSettings.value}` })
+          .from(appSettings).where(eq(appSettings.key, layoutKey));
+        let positions = stored?.value?.positions;
+        if (!positions || stored.value.revision !== layoutRevision || data.nodes.some(({ id }) => {
+          const point = positions[id];
+          return !Array.isArray(point) || !hasGraphPosition(point[0], point[1]);
+        })) {
+          // All response filters share one layout per mode. The default map's visible
+          // links determine its geometry, independent of which API request fills the cache.
+          const minSimilarity = mode === "hybrid" ? DEFAULT_HYBRID_MIN_SIMILARITY : 0;
+          const k = 3;
+          const edges = options.k === k && options.minSimilarity === minSimilarity
+            ? data.edges : await readGraphEdges(tx, { mode, k, minSimilarity, includeHidden });
+          ({ positions } = await computeGraphLayout(data.nodes, edges, {
+            previousPositions: positions, minSimilarity, yieldControl: setImmediate,
+          }));
+          const value = { revision: layoutRevision, positions };
+          await tx.insert(appSettings).values({ key: layoutKey, value }).onConflictDoUpdate({
+            target: appSettings.key, set: { value, updatedAt: new Date() },
+          });
+        }
+        const nodes = data.nodes.map((node) => {
+          const [x, y] = positions[node.id];
+          return { ...node, x, y };
+        });
+        return { revision, body: JSON.stringify({ ...data, nodes } satisfies AlbumGraph) };
+      }, { isolationLevel: "repeatable read" });
+    } catch (error) {
+      // If another request filled the layout from a newer snapshot, reload its positions.
+      const cause = error instanceof Error ? error.cause : undefined;
+      if (!cause || typeof cause !== "object" || !("code" in cause) || cause.code !== "40001") throw error;
+    }
+  }
+}
+
 type GraphResponse = { revision: string; body: string; bytes: number };
+type GraphCache = {
+  responses: Map<string, GraphResponse>;
+  building: Map<string, ReturnType<typeof buildGraphResponse>>;
+};
 const graphCacheBytes = 24 * 1024 * 1024;
 const graphCache = globalThis as typeof globalThis & {
-  albumlogGraphResponses?: WeakMap<Database, Map<string, GraphResponse>>;
+  albumlogGraphResponseCaches?: WeakMap<Database, GraphCache>;
 };
 
 export async function getAlbumGraphJson(db: Database, options: GraphOptions = {}) {
-  const { mode = "hybrid", k = 3, minSimilarity = 0.2, includeHidden = false } = options;
+  const resolved = resolveGraphOptions(options);
+  const { mode, k, minSimilarity, includeHidden } = resolved;
   const key = JSON.stringify([mode, k, minSimilarity, includeHidden]);
-  const caches = graphCache.albumlogGraphResponses ??= new WeakMap();
+  const caches = graphCache.albumlogGraphResponseCaches ??= new WeakMap();
   let cache = caches.get(db);
   if (!cache) {
-    cache = new Map();
+    cache = { responses: new Map(), building: new Map() };
     caches.set(db, cache);
   }
+  const { responses, building } = cache;
   // Check live catalog rows as well as the background graph generation, so hiding an album
   // takes effect on the next read even if its old edges haven't been rebuilt yet.
-  const { rows: [{ revision }] } = await db.execute<{ revision: string }>(sql`
-    select coalesce((select ${appSettings.value}::text from ${appSettings} where ${appSettings.key} = ${graphGenerationKey}), '') ||
-      ':' || coalesce(md5(string_agg(${albums.id}::text || ':' || xmin::text, ',' order by ${albums.id})), '') as revision
-    from ${albums} where ${publicAlbums(albums, includeHidden)}
-  `);
-  const previous = cache.get(key);
-  if (previous?.revision === revision) {
-    cache.delete(key);
-    cache.set(key, previous);
+  const current = await readGraphRevision(db, includeHidden);
+  const previous = responses.get(key);
+  if (previous?.revision === current.revision) {
+    responses.delete(key);
+    responses.set(key, previous);
     return previous.body;
   }
 
-  const body = JSON.stringify(await getAlbumGraphData(db, options));
-  const bytes = Buffer.byteLength(body);
-  if (bytes <= graphCacheBytes) {
-    cache.delete(key);
-    let totalBytes = bytes + [...cache.values()].reduce((total, entry) => total + entry.bytes, 0);
-    for (const [oldest, entry] of cache) {
-      if (totalBytes <= graphCacheBytes && cache.size < 8) break;
-      cache.delete(oldest);
-      totalBytes -= entry.bytes;
-    }
-    cache.set(key, { revision, body, bytes });
+  const layoutScope = JSON.stringify([mode, includeHidden]);
+  const pending = building.get(layoutScope);
+  if (pending) {
+    await pending.catch(() => undefined);
+    return getAlbumGraphJson(db, resolved);
   }
-  return body;
+  const build = buildGraphResponse(db, resolved);
+  building.set(layoutScope, build);
+  try {
+    const { body, revision } = await build;
+    const bytes = Buffer.byteLength(body);
+    if (bytes <= graphCacheBytes) {
+      responses.delete(key);
+      let totalBytes = bytes + [...responses.values()].reduce((total, entry) => total + entry.bytes, 0);
+      for (const [oldest, entry] of responses) {
+        if (totalBytes <= graphCacheBytes && responses.size < 8) break;
+        responses.delete(oldest);
+        totalBytes -= entry.bytes;
+      }
+      responses.set(key, { revision, body, bytes });
+    }
+    return body;
+  } finally {
+    building.delete(layoutScope);
+  }
 }
 
 async function embedVibe(query: string): Promise<number[] | null> {

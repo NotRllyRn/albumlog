@@ -1,127 +1,124 @@
-/**
- * Canvas force graph for the similarity map. Plain TypeScript, no React: the component hands it data and
- * listens for hover/select. The simulation cools like d3-force and the frame loop stops once it settles.
- */
+import {
+  COLD_TICK_LIMIT, createLayoutData, DEFAULT_GRAPH_FORCES, DEFAULT_HYBRID_MIN_SIMILARITY,
+  GraphLayout, graphNodeRadius, hasGraphPosition, WARM_TICK_LIMIT, type GraphForces, type GraphPositions,
+} from "@/lib/graph-layout";
+
+import { CanvasGraphRenderer, clamp, EdgeStyle, nodeColor, NodeStyle, type Palette } from "./graph-renderer";
+import type { DragPosition, PhysicsCommand, PhysicsFrame } from "./physics.worker";
+import { WebGLGraphRenderer } from "./webgl-renderer";
 
 export type NodeKind = "reviewed" | "pending_review" | "listen_to" | "external";
-export type GraphInputNode = { id: string; title: string; kind: NodeKind };
+export type GraphInputNode = { id: string; title: string; kind: NodeKind; x?: number; y?: number };
 export type GraphInputEdge = { source: string; target: string; similarity: number };
-export type GraphForces = {
-  centerStrength: number;
-  repelStrength: number;
-  linkStrength: number;
-  linkDistance: number;
-};
-
-export const DEFAULT_GRAPH_FORCES: GraphForces = {
-  centerStrength: 0.005,
-  repelStrength: 1220,
-  linkStrength: 0.92,
-  linkDistance: 56,
-};
-
-type Quad = {
-  x0: number; y0: number; x1: number; y1: number;
-  cx: number; cy: number; mass: number;
-  node: Node | null;
-  children: (Quad | null)[] | null;
-};
-
-function makeQuad(x0: number, y0: number, x1: number, y1: number): Quad {
-  return { x0, y0, x1, y1, cx: 0, cy: 0, mass: 0, node: null, children: null };
-}
-
-function quadInsert(q: Quad, node: Node, depth = 0) {
-  if (q.mass === 0 && !q.children) {
-    q.node = node;
-    q.cx = node.x;
-    q.cy = node.y;
-    q.mass = 1;
-    return;
-  }
-  const mx = (q.x0 + q.x1) * 0.5;
-  const my = (q.y0 + q.y1) * 0.5;
-  const place = (target: Node) => {
-    const idx = (target.x >= mx ? 1 : 0) + (target.y >= my ? 2 : 0);
-    let child = q.children![idx];
-    if (!child) {
-      child = makeQuad(
-        idx & 1 ? mx : q.x0, idx & 2 ? my : q.y0,
-        idx & 1 ? q.x1 : mx, idx & 2 ? q.y1 : my,
-      );
-      q.children![idx] = child;
-    }
-    quadInsert(child, target, depth + 1);
-  };
-  if (depth < 14) {
-    if (!q.children) {
-      q.children = [null, null, null, null];
-      if (q.node) { const prev = q.node; q.node = null; place(prev); }
-    }
-    place(node);
-  }
-  const m = q.mass + 1;
-  q.cx = (q.cx * q.mass + node.x) / m;
-  q.cy = (q.cy * q.mass + node.y) / m;
-  q.mass = m;
-}
-
-function quadRepel(q: Quad, node: Node, repel: number, alpha: number) {
-  if (q.mass === 0 || q.node === node) return;
-  const dx = q.cx - node.x;
-  const dy = q.cy - node.y;
-  const d2 = dx * dx + dy * dy;
-  const size = q.x1 - q.x0;
-  if (!q.children || (size * size) / Math.max(d2, 1) < 0.64) {
-    const dist2 = Math.max(d2, 25);
-    const force = (-repel * q.mass * alpha) / dist2;
-    node.vx += (dx || 0.01) * force;
-    node.vy += dy * force;
-    if (q.node && d2 < (node.r + q.node.r + 7) ** 2) {
-      const d = Math.sqrt(d2) || 0.01;
-      const reach = node.r + q.node.r + 7;
-      const push = ((reach - d) / d) * 0.28;
-      node.x -= dx * push;
-      node.y -= dy * push;
-    }
-    return;
-  }
-  for (let i = 0; i < 4; i++) {
-    const child = q.children[i];
-    if (child) quadRepel(child, node, repel, alpha);
-  }
-}
 
 type Node = GraphInputNode & {
-  x: number; y: number; vx: number; vy: number; r: number; degree: number;
-  anchor?: string; added?: boolean; pinned?: boolean;
+  x: number; y: number; r: number; degree: number; index: number;
+  drawX: number; drawY: number; drawR: number; priority: number; alpha: number;
+  label: string; labelWidth?: number; focusedLabelWidth?: number;
+  anchor?: string; added?: boolean;
 };
 type View = { x: number; y: number; k: number };
-type Circle = { id: string; x: number; y: number; r: number };
 type Edge = { source: Node; target: Node; similarity: number; external: boolean };
-type Palette = Record<"surface" | "ink" | "ink2" | "ink3" | "reviewed" | "pending" | "queued" | "external" | "edge" | "focusEdge" | "sans" | "mono", string>;
+type CanvasEventMap = HTMLElementEventMap & { webglcontextlost: Event; webglcontextrestored: Event };
+type Box = { x: number; y: number; w: number; h: number };
+type GraphControls = { mode: string; minSimilarity: number; forces: GraphForces };
 export type HoverInfo = { id: string; x: number; y: number } | null;
 type Callbacks = { onHover: (hover: HoverInfo) => void; onSelect: (id: string | null) => void };
 
-const alphaMin = 0.004;
 const labelZoom = 0.45;
 const tapSlop = 5;
+const cellSize = 64;
 
-function clamp(value: number, min: number, max: number) {
-  return Math.min(Math.max(value, min), max);
+function sameForces(a: GraphForces, b: GraphForces) {
+  return a.centerStrength === b.centerStrength && a.repelStrength === b.repelStrength
+    && a.linkStrength === b.linkStrength && a.linkDistance === b.linkDistance;
+}
+
+function makeNode(item: GraphInputNode, index: number, x: number, y: number): Node {
+  const label = item.title.length > 28 ? `${item.title.slice(0, 26)}…` : item.title;
+  return { ...item, index, x, y, label, r: 7, degree: 0, drawX: 0, drawY: 0, drawR: 0, priority: 0, alpha: 1 };
+}
+
+// Index visible circle centers in screen space for label collision checks.
+class LabelGrid {
+  private heads = new Int32Array(0);
+  private next = new Int32Array(0);
+  private cols = 0;
+  private rows = 0;
+  private maxRadius = 0;
+  private nodes: Node[] = [];
+
+  build(nodes: Node[], width: number, height: number) {
+    this.nodes = nodes;
+    this.cols = Math.max(1, Math.ceil(width / cellSize));
+    this.rows = Math.max(1, Math.ceil(height / cellSize));
+    const count = this.cols * this.rows;
+    if (this.heads.length < count) this.heads = new Int32Array(count);
+    if (this.next.length < nodes.length) this.next = new Int32Array(nodes.length);
+    this.heads.fill(-1, 0, count);
+    this.maxRadius = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const { drawX, drawY, drawR } = nodes[i];
+      const cell = this.row(drawY) * this.cols + this.col(drawX);
+      this.next[i] = this.heads[cell];
+      this.heads[cell] = i;
+      this.maxRadius = Math.max(this.maxRadius, drawR + 3.5);
+    }
+  }
+
+  private col(x: number) { return clamp(Math.floor(x / cellSize), 0, this.cols - 1); }
+  private row(y: number) { return clamp(Math.floor(y / cellSize), 0, this.rows - 1); }
+
+  hits({ x, y, w, h }: Box, stopAtFirst = true) {
+    let hits = 0;
+    const left = this.col(x - this.maxRadius);
+    const right = this.col(x + w + this.maxRadius);
+    const bottom = this.row(y + h + this.maxRadius);
+    for (let row = this.row(y - this.maxRadius); row <= bottom; row++) {
+      const start = row * this.cols;
+      for (let col = left; col <= right; col++) {
+        for (let i = this.heads[start + col]; i >= 0; i = this.next[i]) {
+          const { drawX, drawY, drawR } = this.nodes[i];
+          const dx = drawX - clamp(drawX, x, x + w);
+          const dy = drawY - clamp(drawY, y, y + h);
+          if (dx * dx + dy * dy < (drawR + 3.5) ** 2) {
+            if (stopAtFirst) return 1;
+            hits++;
+          }
+        }
+      }
+    }
+    return hits;
+  }
 }
 
 export class GraphEngine {
   private readonly ctx: CanvasRenderingContext2D;
+  private readonly gpuCanvas: HTMLCanvasElement;
+  private readonly canvasRenderer: CanvasGraphRenderer;
+  private gpuRenderer: WebGLGraphRenderer | null;
+  private worker: Worker | null = null;
+  private workerUnavailable = typeof Worker === "undefined";
+  private fallbackLayout: GraphLayout | null = null;
+  private physicsReady = false;
+  private running = false;
+  private inFlight = false;
+  private revision = 0;
+  private buffer: ArrayBuffer | null = null;
+  private pendingDrag: DragPosition | undefined;
+  private mode: string | undefined;
   private nodes = new Map<string, Node>();
   private list: Node[] = [];
   private edges: Edge[] = [];
-  private drawnCircles: Circle[] = [];
+  private readonly drawnNodes: Node[] = [];
+  private readonly labelNodes: Node[] = [];
+  private readonly labelGrid = new LabelGrid();
+  private readonly near = new Set<string>();
+  private readonly focusedEdges: Edge[] = [];
   private view: View = { x: 0, y: 0, k: 1 };
   private width = 0;
   private height = 0;
   private dpr = 1;
-  private alpha = 0;
   private frame = 0;
   private needsDraw = false;
   private fitAfterSettle = false;
@@ -142,6 +139,26 @@ export class GraphEngine {
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly callbacks: Callbacks) {
     this.ctx = canvas.getContext("2d")!;
+    this.canvasRenderer = new CanvasGraphRenderer(this.ctx);
+    this.gpuCanvas = document.createElement("canvas");
+    this.gpuCanvas.className = canvas.className;
+    this.gpuCanvas.style.pointerEvents = "none";
+    this.gpuCanvas.setAttribute("aria-hidden", "true");
+    this.gpuRenderer = WebGLGraphRenderer.create(this.gpuCanvas);
+    if (this.gpuRenderer) {
+      canvas.before(this.gpuCanvas);
+      this.listen(this.gpuCanvas, "webglcontextlost", (event) => {
+        event.preventDefault();
+        this.gpuRenderer = null;
+        this.gpuCanvas.style.visibility = "hidden";
+        this.requestDraw();
+      });
+      this.listen(this.gpuCanvas, "webglcontextrestored", () => {
+        this.gpuRenderer = WebGLGraphRenderer.create(this.gpuCanvas);
+        if (this.gpuRenderer) this.gpuCanvas.style.visibility = "";
+        this.requestDraw();
+      });
+    }
     this.reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(canvas);
@@ -156,10 +173,10 @@ export class GraphEngine {
     this.resize();
   }
 
-  private listen<K extends keyof HTMLElementEventMap>(
-    target: HTMLElement, type: K, handler: (event: HTMLElementEventMap[K]) => void, options?: AddEventListenerOptions,
+  private listen<K extends keyof CanvasEventMap>(
+    target: HTMLCanvasElement, type: K, handler: (event: CanvasEventMap[K]) => void, options?: AddEventListenerOptions,
   ) {
-    const bound = handler.bind(this);
+    const bound = handler.bind(this) as EventListener;
     target.addEventListener(type, bound, options);
     this.cleanup.push(() => target.removeEventListener(type, bound, options));
   }
@@ -167,36 +184,34 @@ export class GraphEngine {
   destroy() {
     cancelAnimationFrame(this.frame);
     this.observer.disconnect();
+    this.worker?.terminate();
+    this.gpuRenderer?.destroy();
+    this.gpuCanvas.remove();
     for (const remove of this.cleanup) remove();
   }
 
   // ---------- Data ----------
 
-  setGraph(input: GraphInputNode[], links: GraphInputEdge[]) {
-    if (this.gesture?.node) this.gesture.node.pinned = false;
+  setGraph(input: GraphInputNode[], links: GraphInputEdge[], { mode, minSimilarity, forces }: GraphControls) {
     this.gesture = null;
     const captured = [...this.pointers.keys()];
     this.pointers.clear();
     for (const pointerId of captured) {
       if (this.canvas.hasPointerCapture(pointerId)) this.canvas.releasePointerCapture(pointerId);
     }
+    const modeChanged = mode !== this.mode;
+    this.mode = mode;
+    this.minSimilarity = minSimilarity;
+    this.forces = forces;
+
     const previous = this.nodes;
     const next = new Map<string, Node>();
-    const neighbors = new Map<string, string[]>();
-    for (const { source, target } of links) {
-      neighbors.set(source, [...neighbors.get(source) ?? [], target]);
-      neighbors.set(target, [...neighbors.get(target) ?? [], source]);
-    }
+    let missingPositions = false;
     input.forEach((item, index) => {
-      const old = previous.get(item.id);
-      const seed = neighbors.get(item.id)?.map((id) => previous.get(id)).find(Boolean);
-      const angle = index * 2.399963;
-      const ring = 14 * Math.sqrt(index + 1);
-      next.set(item.id, {
-        ...item, vx: 0, vy: 0, r: 7, degree: 0,
-        x: old?.x ?? (seed ? seed.x + Math.cos(angle) * 34 : Math.cos(angle) * ring),
-        y: old?.y ?? (seed ? seed.y + Math.sin(angle) * 34 : Math.sin(angle) * ring),
-      });
+      const old = modeChanged ? undefined : previous.get(item.id);
+      const { x, y } = old ?? item;
+      if (!hasGraphPosition(x, y)) missingPositions = true;
+      next.set(item.id, makeNode(item, index, x ?? NaN, y ?? NaN));
     });
     // Keep discovery ghosts whose anchor album is still on the map.
     for (const node of previous.values()) {
@@ -212,12 +227,19 @@ export class GraphEngine {
       .map((edge) => ({ ...edge, source: next.get(edge.source.id)!, target: next.get(edge.target.id)! }));
     this.edges = [...local, ...ghostEdges];
     if (this.selected && !next.has(this.selected)) this.selected = null;
+    if (this.hovered && !next.has(this.hovered)) this.setHover(null);
     this.reindex();
-    if (!this.fitted && this.list.length > 0) {
+    this.invalidatePhysics();
+    if (missingPositions) this.applyPositions(this.layoutData().positions);
+    if (modeChanged || !this.fitted) {
+      this.fitted = false;
+      this.tween = null;
       this.fit(false);
-      this.fitAfterSettle = this.fitted;
+      this.fitAfterSettle = missingPositions && this.fitted;
     }
-    this.heat(1);
+    const baseline = mode === "hybrid" ? DEFAULT_HYBRID_MIN_SIMILARITY : 0;
+    if (missingPositions) this.heat(1, COLD_TICK_LIMIT);
+    else if (!modeChanged || ghostEdges.length || minSimilarity !== baseline || !sameForces(forces, DEFAULT_GRAPH_FORCES)) this.heat(0.5);
     this.requestDraw();
   }
 
@@ -225,16 +247,18 @@ export class GraphEngine {
     const anchor = this.nodes.get(anchorId);
     if (!anchor) return;
     const fresh = items.filter(({ id }) => !this.nodes.has(id));
+    if (!fresh.length) return;
     fresh.forEach((item, index) => {
-      const angle = (index / Math.max(1, fresh.length)) * Math.PI * 2;
-      const node: Node = {
-        id: item.id, title: item.title, kind: "external", anchor: anchorId,
-        x: anchor.x + Math.cos(angle) * 76, y: anchor.y + Math.sin(angle) * 76, vx: 0, vy: 0, r: 8, degree: 0,
-      };
+      const angle = (index / fresh.length) * Math.PI * 2;
+      const node = makeNode({ id: item.id, title: item.title, kind: "external" },
+        this.nodes.size, anchor.x + Math.cos(angle) * 76, anchor.y + Math.sin(angle) * 76);
+      node.anchor = anchorId;
       this.nodes.set(item.id, node);
       this.edges.push({ source: anchor, target: node, similarity: item.similarity ?? 0.5, external: true });
     });
     this.reindex();
+    this.invalidatePhysics();
+    if (this.gesture?.node && this.gesture.moved) this.queueDrag(this.gesture.node, true);
     this.heat(0.5);
     // Zoom in on the new neighborhood so ghost labels have room.
     this.centerOn(anchorId, 1.4);
@@ -247,6 +271,7 @@ export class GraphEngine {
 
   private reindex() {
     this.list = [...this.nodes.values()];
+    this.list.forEach((node, index) => { node.index = index; });
     this.recomputeDegrees();
   }
 
@@ -260,9 +285,7 @@ export class GraphEngine {
     }
     const large = this.list.length > 250;
     for (const node of this.list) {
-      node.r = node.kind === "external" ? 8
-        : large ? 1.6 + Math.min(34, Math.pow(node.degree, 1.24) * 0.85)
-          : 4.5 + Math.min(22, Math.pow(node.degree, 0.95) * 1.45);
+      node.r = graphNodeRadius(node.degree, large, node.kind === "external");
     }
   }
 
@@ -282,15 +305,10 @@ export class GraphEngine {
     this.requestDraw();
   }
 
-  setForces(forces: GraphForces, reheat = true) {
-    this.forces = {
-      centerStrength: clamp(forces.centerStrength, 0.001, 0.25),
-      repelStrength: clamp(forces.repelStrength, 30, 6000),
-      linkStrength: clamp(forces.linkStrength, 0.02, 2.5),
-      linkDistance: clamp(forces.linkDistance, 16, 600),
-    };
-    if (reheat && this.list.length > 0) this.heat(0.65);
-    else this.requestDraw();
+  setForces(forces: GraphForces) {
+    if (sameForces(this.forces, forces)) return;
+    this.forces = forces;
+    this.heat(0.65);
   }
 
   setMatches(matches: Map<string, number>) {
@@ -310,6 +328,7 @@ export class GraphEngine {
 
   invalidateTheme() {
     this.palette = null;
+    for (const node of this.list) node.labelWidth = node.focusedLabelWidth = undefined;
     this.requestDraw();
   }
 
@@ -318,12 +337,16 @@ export class GraphEngine {
   private resize() {
     const rect = this.canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    if (rect.width === this.width && rect.height === this.height && dpr === this.dpr) return;
     const before = { w: this.width, h: this.height };
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    this.dpr = dpr;
     this.width = rect.width;
     this.height = rect.height;
     this.canvas.width = Math.round(rect.width * this.dpr);
     this.canvas.height = Math.round(rect.height * this.dpr);
+    this.gpuCanvas.width = this.canvas.width;
+    this.gpuCanvas.height = this.canvas.height;
     if (!this.fitted) this.fit(false);
     else { this.view.x += (this.width - before.w) / 2; this.view.y += (this.height - before.h) / 2; }
     this.requestDraw();
@@ -334,11 +357,8 @@ export class GraphEngine {
   }
 
   screenOf(id: string) {
-    if (this.reduced && this.alpha > alphaMin) {
-      const circle = this.drawnCircles.find((item) => item.id === id);
-      if (circle) return { x: circle.x, y: circle.y };
-    }
     const node = this.nodes.get(id);
+    if (this.reduced && this.running && node && this.drawnNodes.includes(node)) return { x: node.drawX, y: node.drawY };
     return node ? { x: node.x * this.view.k + this.view.x, y: node.y * this.view.k + this.view.y } : null;
   }
 
@@ -349,10 +369,6 @@ export class GraphEngine {
     this.wake();
   }
 
-  private labelText(title: string) {
-    return title.length > 28 ? `${title.slice(0, 26)}…` : title;
-  }
-
   fit(animate = true) {
     this.fitAfterSettle = false;
     const visible = this.list.filter((node) => !this.isHidden(node));
@@ -360,11 +376,12 @@ export class GraphEngine {
     this.fitted = true;
     const palette = this.palette ??= this.readPalette();
     const { ctx } = this;
+    const large = this.list.length > 250;
     ctx.font = `500 11px ${palette.sans}`;
     const labelH = 16;
     const measured = visible.map((node) => ({
       node,
-      halfLabelW: (ctx.measureText(this.labelText(node.title)).width + 10) / 2,
+      halfLabelW: large ? 0 : ((node.labelWidth ??= ctx.measureText(node.label).width) + 10) / 2,
     }));
 
     const marginX = 52;
@@ -390,15 +407,16 @@ export class GraphEngine {
       let maxX = -Infinity;
       let minY = Infinity;
       let maxY = -Infinity;
+      const radiusScale = k ** (large ? 0.44 : 0.55);
       for (const { node, halfLabelW } of framed) {
-        const r = Math.max(this.list.length > 250 ? 1.6 : 3.5, node.r * Math.pow(k, this.list.length > 250 ? 0.44 : 0.55));
-        const halfW = this.list.length > 250 ? r : Math.max(r, halfLabelW);
+        const r = Math.max(large ? 1.6 : 3.5, node.r * radiusScale);
+        const halfW = large ? r : Math.max(r, halfLabelW);
         const cx = node.x * k;
         const cy = node.y * k;
         minX = Math.min(minX, cx - halfW);
         maxX = Math.max(maxX, cx + halfW);
         minY = Math.min(minY, cy - r);
-        maxY = Math.max(maxY, cy + r + (this.list.length > 250 ? 4 : 5 + labelH));
+        maxY = Math.max(maxY, cy + r + (large ? 4 : 5 + labelH));
       }
       return { minX, maxX, minY, maxY, w: maxX - minX, h: maxY - minY };
     };
@@ -444,57 +462,125 @@ export class GraphEngine {
 
   // ---------- Simulation ----------
 
-  private heat(alpha: number) {
-    this.alpha = Math.max(this.alpha, alpha);
+  private layoutData() {
+    const positions = Object.create(null) as GraphPositions;
+    for (const node of this.list) positions[node.id] = [node.x, node.y];
+    const edges = this.edges.map(({ source, target, similarity, external }) =>
+      ({ source: source.id, target: target.id, similarity, external }));
+    return createLayoutData(this.list, edges, positions);
+  }
+
+  private invalidatePhysics() {
+    this.revision++;
+    this.running = false;
+    this.physicsReady = false;
+    this.fallbackLayout = null;
+    this.pendingDrag = undefined;
+  }
+
+  private initPhysics() {
+    if (this.physicsReady) return;
+    if (!this.worker && !this.workerUnavailable) {
+      try {
+        this.worker = new Worker(new URL("./physics.worker.ts", import.meta.url), { type: "module" });
+        this.worker.onmessage = this.receiveFrame;
+        this.worker.onerror = (error) => { error.preventDefault(); this.useFallback(); };
+        this.worker.onmessageerror = () => this.useFallback();
+      } catch {
+        this.workerUnavailable = true;
+      }
+    }
+    const data = this.layoutData();
+    if (this.worker) {
+      const command: PhysicsCommand = { type: "init", data };
+      this.worker.postMessage(command, [
+        data.positions.buffer, data.endpoints.buffer, data.similarities.buffer,
+        data.externalNodes.buffer, data.externalEdges.buffer,
+      ]);
+    } else {
+      this.fallbackLayout = new GraphLayout(data);
+    }
+    this.physicsReady = true;
+  }
+
+  private useFallback() {
+    const wasRunning = this.running;
+    const drag = this.pendingDrag;
+    this.worker?.terminate();
+    this.worker = null;
+    this.workerUnavailable = true;
+    this.inFlight = false;
+    this.invalidatePhysics();
+    if (!wasRunning) return;
+    this.heat(0.5);
+    const node = this.gesture?.node;
+    if (node && this.gesture?.moved) this.queueDrag(node, true);
+    else this.pendingDrag = drag;
+  }
+
+  private heat(heat: number, limit = WARM_TICK_LIMIT) {
+    if (!this.list.length) return;
+    this.initPhysics();
+    this.revision++;
+    this.running = true;
+    const { forces, minSimilarity } = this;
+    const command: PhysicsCommand = { type: "configure", forces, minSimilarity, heat, limit };
+    this.worker?.postMessage(command);
+    this.fallbackLayout?.configure(forces, minSimilarity);
+    this.fallbackLayout?.reheat(heat, limit);
     this.wake();
   }
 
-  private tick() {
-    const nodes = this.list;
-    const alpha = this.alpha;
-    const { centerStrength, repelStrength, linkStrength, linkDistance } = this.forces;
+  private queueDrag(node: Node, pinned: boolean) {
+    if (!this.physicsReady) this.heat(0.28);
+    if (!pinned) this.revision++;
+    this.pendingDrag = { index: node.index, x: node.x, y: node.y, pinned };
+    this.running = true;
+    this.wake();
+  }
 
-    if (nodes.length > 1) {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const n of nodes) {
-        if (n.x < minX) minX = n.x;
-        if (n.y < minY) minY = n.y;
-        if (n.x > maxX) maxX = n.x;
-        if (n.y > maxY) maxY = n.y;
-      }
-      const span = Math.max(maxX - minX, maxY - minY, 10) * 0.5 + 1;
-      const midX = (minX + maxX) * 0.5;
-      const midY = (minY + maxY) * 0.5;
-      const root = makeQuad(midX - span, midY - span, midX + span, midY + span);
-      for (const n of nodes) quadInsert(root, n);
-      for (const n of nodes) {
-        if (!n.pinned) quadRepel(root, n, repelStrength, alpha);
-      }
+  private applyPositions(positions: Float32Array) {
+    const pin = this.gesture?.moved ? this.gesture.node : undefined;
+    for (const node of this.list) {
+      if (node === pin) continue;
+      node.x = positions[node.index * 2];
+      node.y = positions[node.index * 2 + 1];
     }
+  }
 
-    for (const { source, target, similarity, external } of this.edges) {
-      if (!external && similarity < this.minSimilarity) continue;
-      const dx = target.x - source.x || 0.01;
-      const dy = target.y - source.y;
-      const d = Math.hypot(dx, dy);
-      const sim = clamp(similarity, 0, 1);
-      const rest = external ? 76 : linkDistance * (0.28 + Math.pow(1 - sim, 1.7) * 2.2);
-      const weight = external ? 1 : 0.03 + Math.pow(sim, 3.0) * 1.45;
-      const pull = ((d - rest) / d) * alpha * linkStrength * weight;
-      const bias = source.degree / Math.max(1, source.degree + target.degree);
-      target.vx -= dx * pull * bias; target.vy -= dy * pull * bias;
-      source.vx += dx * pull * (1 - bias); source.vy += dy * pull * (1 - bias);
+  private receiveFrame = ({ data }: MessageEvent<PhysicsFrame>) => {
+    this.inFlight = false;
+    this.buffer = data.positions.buffer;
+    if (this.revision === data.revision) this.applyFrame(data.positions, data.active);
+    if (this.running) this.wake();
+  };
+
+  private applyFrame(positions: Float32Array, active: boolean) {
+    this.applyPositions(positions);
+    this.running = active || !!this.pendingDrag;
+    if (!this.running) {
+      if (this.fitAfterSettle) this.fit(false);
+      if (this.hovered && !this.reduced) this.emitHover();
     }
-    for (const node of nodes) {
-      if (node.pinned) { node.vx = node.vy = 0; continue; }
-      node.vx -= node.x * centerStrength * alpha;
-      node.vy -= node.y * centerStrength * alpha;
-      node.vx *= 0.6; node.vy *= 0.6;
-      const speed = Math.hypot(node.vx, node.vy);
-      if (speed > 80) { const s = 80 / speed; node.vx *= s; node.vy *= s; }
-      node.x += node.vx; node.y += node.vy;
+    if (!this.reduced || !this.running) this.requestDraw();
+  }
+
+  private stepPhysics() {
+    if (!this.running || this.inFlight) return;
+    const drag = this.pendingDrag;
+    this.pendingDrag = undefined;
+    if (this.worker) {
+      const bytes = this.list.length * 2 * Float32Array.BYTES_PER_ELEMENT;
+      const buffer = this.buffer?.byteLength === bytes ? this.buffer : new ArrayBuffer(bytes);
+      this.buffer = null;
+      this.inFlight = true;
+      const command: PhysicsCommand = { type: "step", revision: this.revision, buffer, drag };
+      this.worker.postMessage(command, [buffer]);
+    } else if (this.fallbackLayout) {
+      if (drag) this.fallbackLayout.move(drag.index, drag.x, drag.y, drag.pinned);
+      this.fallbackLayout.tick();
+      this.applyFrame(this.fallbackLayout.positions, this.fallbackLayout.active);
     }
-    this.alpha += (0 - this.alpha) * 0.0228;
   }
 
   private wake() {
@@ -508,16 +594,7 @@ export class GraphEngine {
 
   private step = (now: number) => {
     this.frame = 0;
-    const settling = this.alpha > alphaMin;
-    if (settling) {
-      const deadline = performance.now() + 8;
-      const tickLimit = this.reduced || this.fitAfterSettle ? 10 : 1;
-      for (let i = 0; i < tickLimit && this.alpha > alphaMin; i++) {
-        this.tick();
-        if (performance.now() >= deadline) break;
-      }
-      if (this.fitAfterSettle && this.alpha <= alphaMin) this.fit(false);
-    }
+    this.stepPhysics();
     let active = false;
     if (this.tween) {
       const t = clamp((now - this.tween.start) / 420, 0, 1);
@@ -528,12 +605,12 @@ export class GraphEngine {
       this.needsDraw = true;
     }
     // In reduced-motion mode, redraw for input and once the layout has settled.
-    if (this.needsDraw || (settling && (!this.reduced || this.alpha <= alphaMin))) {
+    if (this.needsDraw && this.width && this.height) {
       this.needsDraw = false;
       this.draw();
       if (this.reduced && this.hovered) this.emitHover();
     }
-    if (active || this.alpha > alphaMin) this.wake();
+    if (active || (this.running && !this.inFlight)) this.wake();
   };
 
   // ---------- Pointer ----------
@@ -542,20 +619,13 @@ export class GraphEngine {
     return !node || this.hidden.has(node.kind);
   }
 
-  private radiusOnScreen(node: Node) {
-    const floor = this.list.length > 250 ? 1.6 : 3.5;
-    const exp = this.list.length > 250 ? 0.44 : 0.55;
-    return Math.max(floor, node.r * Math.pow(this.view.k, exp));
-  }
-
   private nodeAt(x: number, y: number) {
     let best: Node | null = null;
     let bestDistance = Infinity;
-    for (const circle of this.drawnCircles) {
-      const node = this.nodes.get(circle.id);
-      if (!node || this.isHidden(node)) continue;
-      const distance = Math.hypot(circle.x - x, circle.y - y);
-      if (distance <= circle.r + 6 && distance < bestDistance) {
+    for (const node of this.drawnNodes) {
+      if (this.isHidden(node)) continue;
+      const distance = (node.drawX - x) ** 2 + (node.drawY - y) ** 2;
+      if (distance <= (node.drawR + 6) ** 2 && distance < bestDistance) {
         best = node;
         bestDistance = distance;
       }
@@ -590,7 +660,7 @@ export class GraphEngine {
     this.tween = null;
     if (this.pointers.size === 2) {
       const [a, b] = [...this.pointers.values()];
-      if (this.gesture?.node) this.gesture.node.pinned = false;
+      if (this.gesture?.node && this.gesture.moved) this.queueDrag(this.gesture.node, false);
       this.gesture = { kind: "pinch", startX: point.x, startY: point.y, moved: true, distance: Math.hypot(a.x - b.x, a.y - b.y) };
       return;
     }
@@ -624,10 +694,9 @@ export class GraphEngine {
       this.requestDraw();
     } else if (gesture.node) {
       const world = this.toWorld(point.x, point.y);
-      gesture.node.pinned = true;
       gesture.node.x = world.x;
       gesture.node.y = world.y;
-      if (!this.reduced) this.alpha = Math.max(this.alpha, 0.25);
+      this.queueDrag(gesture.node, true);
       this.requestDraw();
     }
   }
@@ -643,7 +712,8 @@ export class GraphEngine {
     }
     this.gesture = null;
     if (!gesture) return;
-    if (gesture.node) gesture.node.pinned = false;
+    if (gesture.node && gesture.moved) this.queueDrag(gesture.node, false);
+    if (gesture.moved) this.requestDraw();
     if (event.type === "pointerup" && !gesture.moved) {
       const id = gesture.node?.id ?? null;
       this.selected = id;
@@ -695,180 +765,164 @@ export class GraphEngine {
     };
   }
 
-  private nodeColor(node: Node, palette: Palette) {
-    return node.kind === "external" ? (node.added ? palette.queued : palette.external)
-      : node.kind === "listen_to" ? palette.queued : node.kind === "pending_review" ? palette.pending : palette.reviewed;
+  private nodeStyle(node: Node) {
+    switch (node.kind) {
+      case "reviewed": return NodeStyle.Reviewed;
+      case "pending_review": return NodeStyle.Pending;
+      case "listen_to": return NodeStyle.Queued;
+      case "external": return node.added ? NodeStyle.ExternalAdded : NodeStyle.External;
+    }
   }
 
   private draw() {
     const palette = this.palette ??= this.readPalette();
-    const { ctx, view, width, height } = this;
+    const { ctx, view, width, height, drawnNodes, labelNodes, near, focusedEdges } = this;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
     const focus = this.hovered ?? this.selected;
-    const near = new Set<string>();
-    if (focus) {
-      near.add(focus);
-      for (const edge of this.edges) {
-        if (!edge.external && edge.similarity < this.minSimilarity) continue;
-        if (edge.source.id === focus) near.add(edge.target.id);
-        if (edge.target.id === focus) near.add(edge.source.id);
-      }
-    }
     const vibe = this.matches.size > 0;
-    const sx = (node: Node) => node.x * view.k + view.x;
-    const sy = (node: Node) => node.y * view.k + view.y;
-    const onScreen = (x: number, y: number, pad = 40) => x > -pad && y > -pad && x < width + pad && y < height + pad;
-
-    // Edges: 3-tier hierarchy (faint background threads, medium bridges, crisp strong intra-cluster links).
-    ctx.lineCap = "round";
-    const largeGraph = this.list.length > 250;
-    const weakPath = new Path2D();
-    const midPath = new Path2D();
-    const strongPath = new Path2D();
-    const loud: Edge[] = [];
-    for (const edge of this.edges) {
-      if (this.isHidden(edge.source) || this.isHidden(edge.target)) continue;
-      if (!edge.external && edge.similarity < this.minSimilarity) continue;
-      if (edge.external || (focus && (edge.source.id === focus || edge.target.id === focus))) { loud.push(edge); continue; }
-      const targetPath = !largeGraph ? strongPath
-        : edge.similarity < 0.55 ? weakPath
-          : edge.similarity < 0.72 ? midPath : strongPath;
-      targetPath.moveTo(sx(edge.source), sy(edge.source));
-      targetPath.lineTo(sx(edge.target), sy(edge.target));
-    }
-    ctx.strokeStyle = palette.edge;
-    if (largeGraph) {
-      ctx.globalAlpha = focus || vibe ? 0.1 : 0.2;
-      ctx.lineWidth = clamp(view.k * 0.8, 0.5, 0.95);
-      ctx.stroke(weakPath);
-      ctx.globalAlpha = focus || vibe ? 0.22 : 0.44;
-      ctx.lineWidth = clamp(view.k * 1.05, 0.75, 1.25);
-      ctx.stroke(midPath);
-      ctx.globalAlpha = focus || vibe ? 0.4 : 0.86;
-      ctx.lineWidth = clamp(view.k * 1.4, 1.05, 1.75);
-      ctx.stroke(strongPath);
-    } else {
-      ctx.globalAlpha = focus || vibe ? 0.35 : 1;
-      ctx.lineWidth = clamp(view.k * 1.25, 1.0, 1.8);
-      ctx.stroke(strongPath);
-    }
-    ctx.globalAlpha = 1;
-    for (const edge of loud) {
-      const focused = focus && (edge.source.id === focus || edge.target.id === focus);
-      ctx.beginPath();
-      ctx.setLineDash(edge.external ? [5, 4] : []);
-      ctx.moveTo(sx(edge.source), sy(edge.source));
-      ctx.lineTo(sx(edge.target), sy(edge.target));
-      ctx.strokeStyle = edge.external ? palette.external : palette.focusEdge;
-      ctx.globalAlpha = focused || !focus ? 0.92 : 0.32;
-      ctx.lineWidth = edge.external ? 1.6 : 1.4 + clamp(edge.similarity, 0, 1) * 2.2;
-      ctx.stroke();
-      if (focused && !edge.external && view.k >= 0.7) {
-        const mx = (sx(edge.source) + sx(edge.target)) / 2;
-        const my = (sy(edge.source) + sy(edge.target)) / 2;
-        const text = `${Math.round(edge.similarity * 100)}%`;
-        ctx.setLineDash([]);
-        ctx.font = `600 10px ${palette.mono}`;
-        const w = ctx.measureText(text).width + 8;
-        ctx.globalAlpha = 0.95;
-        ctx.fillStyle = palette.surface;
-        ctx.beginPath(); ctx.roundRect(mx - w / 2, my - 7, w, 14, 4); ctx.fill();
-        ctx.fillStyle = palette.ink2; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText(text, mx, my + 0.5);
-      }
-    }
-    ctx.setLineDash([]);
-    ctx.globalAlpha = 1;
-
-    // Nodes
-    const circles: Circle[] = [];
-    const labels: { node: Node; x: number; y: number; r: number; priority: number; alpha: number }[] = [];
+    const large = this.list.length > 250;
     const sparse = this.list.length <= 24;
+    const radiusScale = view.k ** (large ? 0.44 : 0.55);
+    const renderer = this.gpuRenderer ?? this.canvasRenderer;
+    renderer.begin({ width, height, palette, large, dim: !!focus || vibe, zoom: view.k,
+      edgeCapacity: this.edges.length, nodeCapacity: this.list.length });
+
+    near.clear();
+    if (focus) near.add(focus);
+    drawnNodes.length = labelNodes.length = focusedEdges.length = 0;
     for (const node of this.list) {
       if (this.isHidden(node)) continue;
-      const x = sx(node);
-      const y = sy(node);
-      if (!onScreen(x, y)) continue;
-      const r = this.radiusOnScreen(node);
-      circles.push({ id: node.id, x, y, r });
-      const color = this.nodeColor(node, palette);
+      const x = node.drawX = node.x * view.k + view.x;
+      const y = node.drawY = node.y * view.k + view.y;
+      const r = node.drawR = Math.max(large ? 1.6 : 3.5, node.r * radiusScale);
+      const pad = Math.max(40, r + 8);
+      if (x >= -pad && x <= width + pad && y >= -pad && y <= height + pad) drawnNodes.push(node);
+    }
+
+    for (const edge of this.edges) {
+      if (!edge.external && edge.similarity < this.minSimilarity) continue;
+      const { source, target } = edge;
+      const focused = !!focus && (source.id === focus || target.id === focus);
+      if (focused) { near.add(source.id); near.add(target.id); }
+      if (this.isHidden(source) || this.isHidden(target)) continue;
+      const ax = source.drawX, ay = source.drawY, bx = target.drawX, by = target.drawY;
+      // Keep lines whose endpoints straddle the viewport.
+      if ((ax < -2 && bx < -2) || (ax > width + 2 && bx > width + 2)
+        || (ay < -2 && by < -2) || (ay > height + 2 && by > height + 2)) continue;
+      if (focused || edge.external) {
+        focusedEdges.push(edge);
+      } else {
+        const style = !large || edge.similarity >= 0.72 ? EdgeStyle.Strong
+          : edge.similarity >= 0.55 ? EdgeStyle.Medium : EdgeStyle.Weak;
+        renderer.edge(ax, ay, bx, by, style);
+      }
+    }
+    for (const edge of focusedEdges) {
+      const { source, target } = edge;
+      const style = !edge.external ? EdgeStyle.Focused
+        : !focus || source.id === focus || target.id === focus ? EdgeStyle.External : EdgeStyle.ExternalDim;
+      renderer.edge(source.drawX, source.drawY, target.drawX, target.drawY, style);
+    }
+
+    for (const node of drawnNodes) {
       const selected = node.id === this.selected;
       const hovered = node.id === this.hovered;
       const match = this.matches.get(node.id);
       const dim = (focus && !near.has(node.id)) || (vibe && match === undefined && !selected && !hovered);
-      const alpha = dim ? 0.2 : 1;
-      ctx.globalAlpha = alpha;
-      if (match !== undefined) {
-        ctx.beginPath(); ctx.arc(x, y, r + 7, 0, Math.PI * 2);
-        ctx.fillStyle = palette.pending; ctx.globalAlpha = 0.22; ctx.fill(); ctx.globalAlpha = alpha;
-      }
-      if (selected || hovered) {
-        ctx.beginPath(); ctx.arc(x, y, r + 4.5, 0, Math.PI * 2);
-        ctx.strokeStyle = color; ctx.lineWidth = selected ? 2.2 : 1.4; ctx.stroke();
-      }
-      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
-      if (node.kind === "external") {
-        ctx.fillStyle = palette.surface; ctx.fill();
-        ctx.setLineDash(node.added ? [] : [3, 2.5]); ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.stroke(); ctx.setLineDash([]);
-        const arm = Math.max(1.8, r * 0.45);
-        ctx.beginPath();
-        if (node.added) { ctx.moveTo(x - arm, y); ctx.lineTo(x - arm * 0.2, y + arm * 0.7); ctx.lineTo(x + arm, y - arm * 0.6); }
-        else { ctx.moveTo(x - arm, y); ctx.lineTo(x + arm, y); ctx.moveTo(x, y - arm); ctx.lineTo(x, y + arm); }
-        ctx.lineWidth = 1.4; ctx.stroke();
-      } else if (node.kind === "pending_review") {
-        ctx.fillStyle = palette.surface; ctx.fill();
-        ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.2, r * 0.34); ctx.stroke();
-      } else {
-        ctx.fillStyle = color; ctx.fill();
-        if (r >= 3.2) { ctx.strokeStyle = palette.surface; ctx.lineWidth = Math.min(1.4, r * 0.25); ctx.stroke(); }
-        if (node.kind === "reviewed" && r > 4) {
-          ctx.beginPath(); ctx.arc(x, y, Math.max(1.4, r * 0.24), 0, Math.PI * 2); ctx.fillStyle = palette.surface; ctx.fill();
-        }
-      }
-      const priority = selected ? 1e7 : hovered ? 1e6 : node.kind === "external" ? 1e5 : match !== undefined ? 1e4 + match * 100
+      node.alpha = dim ? 0.2 : 1;
+      const style = this.nodeStyle(node);
+      renderer.node(node.drawX, node.drawY, node.drawR, style, node.alpha, selected ? 2.2 : hovered ? 1.4 : 0, match !== undefined);
+      node.priority = selected ? 1e7 : hovered ? 1e6 : node.kind === "external" ? 1e5 : match !== undefined ? 1e4 + match * 100
         : focus && near.has(node.id) ? 1e3 + node.degree : node.degree * 10 + node.r;
-      // Every label competes for space; at far zoom only the important and well-connected ones are tried.
-      if (sparse || priority >= 1e3 || view.k >= labelZoom || node.degree >= 3) labels.push({ node, x, y, r, priority, alpha });
+      if (sparse || node.priority >= 1e3 || view.k >= labelZoom || node.degree >= 3) labelNodes.push(node);
     }
-    this.drawnCircles = circles;
-    ctx.globalAlpha = 1;
+    renderer.end();
 
-    // Greedy label placement: highest priority first, trying below/above/right/left and avoiding both other labels and node circles.
-    labels.sort((a, b) => b.priority - a.priority);
-    const placed: { x: number; y: number; w: number; h: number }[] = [];
-    const limit = 260;
-    const nodeHits = (box: { x: number; y: number; w: number; h: number }) => {
-      let hits = 0;
-      for (const circle of circles) {
-        const nx = clamp(circle.x, box.x, box.x + box.w);
-        const ny = clamp(circle.y, box.y, box.y + box.h);
-        const dx = circle.x - nx;
-        const dy = circle.y - ny;
-        const pad = circle.r + 3.5;
-        if (dx * dx + dy * dy < pad * pad) hits++;
+    this.drawAnnotations(palette);
+    this.drawLabels(palette, sparse, large);
+  }
+
+  private drawAnnotations(palette: Palette) {
+    const { ctx, view, width, height } = this;
+    if (view.k >= 0.7) {
+      ctx.font = `600 10px ${palette.mono}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const { source, target, external, similarity } of this.focusedEdges) {
+        if (external) continue;
+        const x = (source.drawX + target.drawX) / 2;
+        const y = (source.drawY + target.drawY) / 2;
+        if (x < -20 || x > width + 20 || y < -7 || y > height + 7) continue;
+        const text = `${Math.round(similarity * 100)}%`;
+        const w = ctx.measureText(text).width + 8;
+        ctx.globalAlpha = 0.95;
+        ctx.fillStyle = palette.surface;
+        ctx.beginPath();
+        ctx.roundRect(x - w / 2, y - 7, w, 14, 4);
+        ctx.fill();
+        ctx.fillStyle = palette.ink2;
+        ctx.fillText(text, x, y + 0.5);
       }
-      return hits;
-    };
-    const labelClashes = (box: { x: number; y: number; w: number; h: number }) =>
+    }
+    for (const node of this.drawnNodes) {
+      if (node.kind !== "external") continue;
+      const { drawX: x, drawY: y, drawR: r } = node;
+      const arm = Math.max(1.8, r * 0.45);
+      ctx.beginPath();
+      if (node.added) {
+        ctx.moveTo(x - arm, y);
+        ctx.lineTo(x - arm * 0.2, y + arm * 0.7);
+        ctx.lineTo(x + arm, y - arm * 0.6);
+      } else {
+        ctx.moveTo(x - arm, y);
+        ctx.lineTo(x + arm, y);
+        ctx.moveTo(x, y - arm);
+        ctx.lineTo(x, y + arm);
+      }
+      ctx.strokeStyle = nodeColor(palette, this.nodeStyle(node));
+      ctx.globalAlpha = node.alpha;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private drawLabels(palette: Palette, sparse: boolean, large: boolean) {
+    const { ctx, width, height, labelNodes, labelGrid } = this;
+    if (!labelNodes.length) return;
+    labelNodes.sort((a, b) => b.priority - a.priority);
+    labelGrid.build(this.drawnNodes, width, height);
+    const placed: Box[] = [];
+    const moving = large && ((this.running && !this.reduced) || this.tween || this.gesture?.moved);
+    const limit = moving ? 80 : 260;
+    const attempts = Math.min(labelNodes.length, moving ? 200 : 600);
+    const labelClashes = (box: Box) =>
       placed.some((other) => box.x < other.x + other.w + 3 && box.x + box.w + 3 > other.x && box.y < other.y + other.h + 3 && box.y + box.h + 3 > other.y);
 
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    for (const label of labels.slice(0, 600)) {
+    const normalFont = `500 11px ${palette.sans}`;
+    const focusedFont = `700 12.5px ${palette.sans}`;
+    let activeFont = "";
+    for (let i = 0; i < attempts; i++) {
       if (placed.length >= limit) break;
+      const label = labelNodes[i];
       const strong = label.priority >= 1e6;
-      const text = this.labelText(label.node.title);
-      ctx.font = `${strong ? 700 : 500} ${strong ? 12.5 : 11}px ${palette.sans}`;
-      const w = Math.min(ctx.measureText(text).width + 10, width - 8);
+      const text = label.label;
+      const font = strong ? focusedFont : normalFont;
+      if (font !== activeFont) ctx.font = activeFont = font;
+      const textWidth = strong ? (label.focusedLabelWidth ??= ctx.measureText(text).width)
+        : (label.labelWidth ??= ctx.measureText(text).width);
+      const w = Math.min(textWidth + 10, width - 8);
       if (w <= 10 || height < 26) continue;
       const h = strong ? 18 : 16;
       const gap = 5;
       const candidates = [
-        { x: label.x - w / 2, y: label.y + label.r + gap, w, h },
-        { x: label.x - w / 2, y: label.y - label.r - gap - h, w, h },
-        { x: label.x + label.r + gap + 1, y: label.y - h / 2, w, h },
-        { x: label.x - label.r - gap - 1 - w, y: label.y - h / 2, w, h },
+        { x: label.drawX - w / 2, y: label.drawY + label.drawR + gap, w, h },
+        { x: label.drawX - w / 2, y: label.drawY - label.drawR - gap - h, w, h },
+        { x: label.drawX + label.drawR + gap + 1, y: label.drawY - h / 2, w, h },
+        { x: label.drawX - label.drawR - gap - 1 - w, y: label.drawY - h / 2, w, h },
       ];
       if (sparse) {
         for (const rows of [1, 2, 3, 4]) {
@@ -885,7 +939,7 @@ export class GraphEngine {
       let chosen: { x: number; y: number; w: number; h: number } | null = null;
       for (const candidate of candidates) {
         if (candidate.y < 4 || candidate.y + h > height - 4) continue;
-        if (nodeHits(candidate) > 0) continue;
+        if (labelGrid.hits(candidate) > 0) continue;
         if (labelClashes(candidate)) continue;
         chosen = candidate;
         break;
@@ -895,7 +949,7 @@ export class GraphEngine {
         let bestHits = Infinity;
         for (const candidate of candidates) {
           const clamped = { ...candidate, y: clamp(candidate.y, 4, height - h - 4) };
-          const hits = nodeHits(clamped);
+          const hits = labelGrid.hits(clamped, false);
           if (hits < bestHits) { bestHits = hits; chosen = clamped; }
         }
       }
@@ -906,7 +960,7 @@ export class GraphEngine {
       ctx.fillStyle = palette.surface;
       ctx.beginPath(); ctx.roundRect(chosen.x, chosen.y, w, h, 5); ctx.fill();
       ctx.globalAlpha = label.alpha;
-      ctx.fillStyle = label.node.kind === "external" ? palette.external : strong ? palette.ink : palette.ink2;
+      ctx.fillStyle = label.kind === "external" ? palette.external : strong ? palette.ink : palette.ink2;
       ctx.fillText(text, chosen.x + w / 2, chosen.y + (strong ? 3 : 2.5), w - 10);
     }
     ctx.globalAlpha = 1;

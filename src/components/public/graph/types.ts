@@ -1,8 +1,8 @@
 import type { Json } from "@/components/public/types";
 import type { fetchExternalDiscovery } from "@/lib/enrichment/discovery";
-import type { getAlbumGraphData, getSimilarAlbums, searchByClapVibe, SimilarityMode } from "@/lib/similarity";
+import type { AlbumGraph, getSimilarAlbums, searchByClapVibe, SimilarityMode } from "@/lib/similarity";
 
-export type GraphData = Json<Awaited<ReturnType<typeof getAlbumGraphData>>>;
+export type GraphData = Json<AlbumGraph>;
 export type GraphAlbum = GraphData["nodes"][number];
 export type SimilarMatch = Json<NonNullable<Awaited<ReturnType<typeof getSimilarAlbums>>>>[number];
 export type VibeResult = Json<Awaited<ReturnType<typeof searchByClapVibe>>>;

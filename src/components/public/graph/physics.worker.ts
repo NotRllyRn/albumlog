@@ -1,0 +1,29 @@
+/// <reference lib="webworker" />
+
+import { GraphLayout, type GraphForces, type LayoutData } from "../../../lib/graph-layout";
+
+export type DragPosition = { index: number; x: number; y: number; pinned: boolean };
+export type PhysicsCommand =
+  | { type: "init"; data: LayoutData }
+  | { type: "configure"; forces: GraphForces; minSimilarity: number; heat: number; limit: number }
+  | { type: "step"; revision: number; buffer: ArrayBuffer; drag?: DragPosition };
+export type PhysicsFrame = { revision: number; positions: Float32Array<ArrayBuffer>; active: boolean };
+
+const worker = self as unknown as DedicatedWorkerGlobalScope;
+let layout: GraphLayout | undefined;
+worker.onmessage = ({ data }: MessageEvent<PhysicsCommand>) => {
+  if (data.type === "init") {
+    layout = new GraphLayout(data.data);
+  } else if (data.type === "configure") {
+    layout?.configure(data.forces, data.minSimilarity);
+    layout?.reheat(data.heat, data.limit);
+  } else if (layout) {
+    const { buffer, drag, revision } = data;
+    if (drag) layout.move(drag.index, drag.x, drag.y, drag.pinned);
+    layout.tick();
+    const positions = new Float32Array(buffer);
+    positions.set(layout.positions);
+    const frame: PhysicsFrame = { revision, positions, active: layout.active };
+    worker.postMessage(frame, [buffer]);
+  }
+};

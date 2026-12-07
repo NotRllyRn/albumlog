@@ -1,12 +1,13 @@
 "use client";
 
 import { Dices, Maximize, Minus, Plus, Search, SlidersHorizontal, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { CoverArt } from "@/components/public/cover-art";
 import { useTheme } from "@/components/public/theme";
+import { DEFAULT_GRAPH_FORCES, DEFAULT_HYBRID_MIN_SIMILARITY, type GraphForces } from "@/lib/graph-layout";
 
-import { DEFAULT_GRAPH_FORCES, GraphEngine, type GraphForces, type HoverInfo, type NodeKind } from "./graph-engine";
+import { GraphEngine, type HoverInfo, type NodeKind } from "./graph-engine";
 import { GraphInspector, type InspectorTarget } from "./graph-inspector";
 import { RandomDialog } from "./random-dialog";
 import { modes, statusName, type AddState, type Discovery, type GraphAlbum, type GraphData, type Mode, type Release, type VibeResult } from "./types";
@@ -18,7 +19,6 @@ const legend: { kind: NodeKind; label: string }[] = [
   { kind: "external", label: "External discovery" },
 ];
 
-const DEFAULT_HYBRID_MIN_SIMILARITY = 0.55;
 const defaultMinSimilarity = (mode: Mode) => (mode === "hybrid" ? DEFAULT_HYBRID_MIN_SIMILARITY : 0);
 
 function kindOf(album: GraphAlbum): NodeKind {
@@ -147,21 +147,22 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
     return () => { instance.destroy(); engine.current = null; };
   }, []);
 
-  useEffect(() => {
+  const setGraph = useEffectEvent((graph: GraphData, mode: Mode) => {
     engine.current?.setGraph(
-      data.nodes.map((node) => ({ id: node.id, title: node.title, kind: kindOf(node) })),
-      data.edges.map(({ source, target, similarity }) => ({ source, target, similarity })),
+      graph.nodes.map((node) => ({ id: node.id, title: node.title, kind: kindOf(node), x: node.x, y: node.y })),
+      graph.edges,
+      { mode, minSimilarity, forces },
     );
-  }, [data]);
+  });
+
+  useEffect(() => {
+    if (currentGraph) setGraph(currentGraph, mode);
+  }, [currentGraph, mode]);
 
   useEffect(() => { engine.current?.invalidateTheme(); }, [theme]);
   useEffect(() => { engine.current?.setHidden(hidden); }, [hidden]);
-  useEffect(() => { engine.current?.setMinSimilarity(minSimilarity); }, [minSimilarity]);
-  const forcesMounted = useRef(false);
-  useEffect(() => {
-    engine.current?.setForces(forces, forcesMounted.current);
-    forcesMounted.current = true;
-  }, [forces]);
+  useEffect(() => { if (currentGraph) engine.current?.setMinSimilarity(minSimilarity); }, [currentGraph, minSimilarity]);
+  useEffect(() => { if (currentGraph) engine.current?.setForces(forces); }, [currentGraph, forces]);
 
   useEffect(() => {
     if (!needsGraph) return;
