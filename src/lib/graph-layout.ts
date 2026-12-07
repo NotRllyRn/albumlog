@@ -6,16 +6,16 @@ export type GraphForces = {
 };
 
 export const DEFAULT_GRAPH_FORCES: GraphForces = {
-  centerStrength: 0.005,
-  repelStrength: 1220,
-  linkStrength: 0.92,
-  linkDistance: 56,
+  centerStrength: 0.013,
+  repelStrength: 2500,
+  linkStrength: 1.0,
+  linkDistance: 600,
 };
 
-export const DEFAULT_HYBRID_MIN_SIMILARITY = 0.55;
-export const SETTLED_SPEED = 0.05;
-export const COLD_TICK_LIMIT = 500;
-export const WARM_TICK_LIMIT = 250;
+export const DEFAULT_HYBRID_MIN_SIMILARITY = 0.6;
+export const SETTLED_SPEED = 0.005;
+export const COLD_TICK_LIMIT = 4000;
+export const WARM_TICK_LIMIT = 1500;
 
 export type GraphPosition = [number, number];
 export type GraphPositions = Record<string, GraphPosition>;
@@ -412,10 +412,10 @@ export class GraphLayout {
     }
     this.maxSpeed = Math.sqrt(maxSpeedSquared);
     this.ticks++;
-    // Give the layout time to move at full strength before cooling into its final positions.
-    if (this.ticks > 12) this.alpha *= 0.953;
+    // Give the layout time to untangle globally before cooling smoothly down to a near-zero stop speed.
+    if (this.ticks > 20) this.alpha *= 0.992;
     this.slowTicks = this.maxSpeed < SETTLED_SPEED ? this.slowTicks + 1 : 0;
-    this.active = this.slowTicks < 4 && this.ticks < this.limit;
+    this.active = this.slowTicks < 6 && this.ticks < this.limit;
   }
 }
 

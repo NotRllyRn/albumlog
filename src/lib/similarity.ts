@@ -238,11 +238,12 @@ export type AlbumGraph = Omit<Awaited<ReturnType<typeof getAlbumGraphData>>, "no
   nodes: (AlbumSummary & { x: number; y: number })[];
 };
 
+const layoutVersion = "2";
 type GraphRevision = { revision: string; layoutRevision: string };
 async function readGraphRevision(db: GraphReader, includeHidden: boolean) {
   const { rows: [revision] } = await db.execute<GraphRevision>(sql`
     select generation || ':' || coalesce(md5(string_agg(${albums.id}::text || ':' || ${albums}.xmin::text, ',' order by ${albums.id})), '') as revision,
-      '1:' || generation || ':' || coalesce(md5(string_agg(${albums.id}::text, ',' order by ${albums.id})), '') as "layoutRevision"
+      ${layoutVersion} || ':' || generation || ':' || coalesce(md5(string_agg(${albums.id}::text, ',' order by ${albums.id})), '') as "layoutRevision"
     from ${albums}
     cross join (select coalesce((select ${appSettings.value}::text from ${appSettings} where ${appSettings.key} = ${graphGenerationKey}), '') as generation) as graph
     where ${publicAlbums(albums, includeHidden)}
@@ -276,8 +277,9 @@ async function buildGraphResponse(db: Database, options: ResolvedGraphOptions) {
           const k = 3;
           const edges = options.k === k && options.minSimilarity === minSimilarity
             ? data.edges : await readGraphEdges(tx, { mode, k, minSimilarity, includeHidden });
+          const previousPositions = stored?.value?.revision?.startsWith(`${layoutVersion}:`) ? positions : undefined;
           ({ positions } = await computeGraphLayout(data.nodes, edges, {
-            previousPositions: positions, minSimilarity, yieldControl: setImmediate,
+            previousPositions, minSimilarity, yieldControl: setImmediate,
           }));
           const value = { revision: layoutRevision, positions };
           await tx.insert(appSettings).values({ key: layoutKey, value }).onConflictDoUpdate({

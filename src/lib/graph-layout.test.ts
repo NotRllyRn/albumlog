@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { computeGraphLayout, createLayoutData, DEFAULT_GRAPH_FORCES, GraphLayout, SETTLED_SPEED } from "./graph-layout";
+import { computeGraphLayout, createLayoutData, DEFAULT_GRAPH_FORCES, GraphLayout, SETTLED_SPEED, WARM_TICK_LIMIT } from "./graph-layout";
 
 const nodes = [{ id: "a" }, { id: "b" }, { id: "c" }];
 const edges = [
@@ -28,7 +28,7 @@ describe("graph layout", () => {
     const warm = await computeGraphLayout(nodes, edges, { previousPositions: initial.positions });
     expect(initial.maxSpeed).toBeLessThan(SETTLED_SPEED);
     expect(warm.maxSpeed).toBeLessThan(SETTLED_SPEED);
-    expect(warm.ticks).toBeLessThan(250);
+    expect(warm.ticks).toBeLessThan(WARM_TICK_LIMIT);
     expect(Math.hypot(warm.positions.c[0] - seeded[4], warm.positions.c[1] - seeded[5])).toBeGreaterThan(1);
     expect(await computeGraphLayout(nodes, edges, { previousPositions: initial.positions })).toEqual(warm);
   });
@@ -69,5 +69,5 @@ describe("graph layout", () => {
       { previousPositions: settled.positions });
     expect(warm.maxSpeed).toBeLessThan(SETTLED_SPEED);
     expect(Object.values(warm.positions).flat().every(Number.isFinite)).toBe(true);
-  }, 20_000);
+  }, 120_000);
 });
