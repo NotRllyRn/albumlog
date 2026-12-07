@@ -46,7 +46,11 @@ WITH next_job AS (
     SELECT id FROM jobs
     WHERE type = 'embed_audio' AND status = 'pending'
       AND run_after <= now() AND attempts < %s
-    ORDER BY run_after, created_at, id
+    ORDER BY COALESCE((
+        SELECT albums.status = 'listen_to' FROM albums
+        WHERE jobs.payload->>'albumId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          AND albums.id = (jobs.payload->>'albumId')::uuid
+    ), false) ASC, run_after, created_at, id
     LIMIT 1 FOR UPDATE SKIP LOCKED
 )
 UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = now()

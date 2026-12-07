@@ -11,6 +11,7 @@ import { publicAlbum } from "@/lib/public-albums";
 import { runWithSpotifyLibrary } from "@/lib/scheduler";
 import { claimSlug } from "@/lib/slug";
 import { isSpotifyAlbumId, isSpotifyError } from "@/lib/spotify";
+import { queueListeningJobs } from "@/lib/tracker";
 
 export const discoveryAddInput = z.strictObject({
   discoveryId: z.string().refine(isRecordId, "Invalid UUID."),
@@ -90,10 +91,8 @@ export async function addDiscoveryAlbum({ discoveryId, spotifyId, saveToSpotify 
       await tx.insert(albumArtists).values({ albumId: album.id, artistId, position: 0 });
     }
     if (created || linkedSpotify) {
-      await tx.insert(jobs).values([
-        { type: "recompute_metadata_vec", payload: { albumId: album.id } },
-        { type: "enrich_album", payload: { albumId: album.id } },
-      ]);
+      await tx.insert(jobs).values({ type: "recompute_metadata_vec", payload: { albumId: album.id } });
+      await queueListeningJobs(tx, album.id, true);
     }
     return { album: { id: album.id, slug: album.slug, title: album.title, status: album.status, spotifyId: album.spotifyId }, created };
   });

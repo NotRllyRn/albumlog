@@ -685,7 +685,8 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     expect(added.metadataVec).toHaveLength(384);
     expect(await db.select().from(albumArtists)).toMatchObject([{ albumId: added.id }]);
 
-    expect(await db.select().from(jobs)).toMatchObject([
+    expect(await db.select().from(jobs).orderBy(asc(jobs.type))).toMatchObject([
+      { type: "embed_audio", status: "pending", payload: { albumId: added.id } },
       { type: "enrich_album", status: "pending", payload: { albumId: added.id } },
     ]);
 
@@ -695,6 +696,18 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     expect(await albumRow(queued.id)).toMatchObject({ status: "in_progress" });
     expect(await db.select().from(jobs).orderBy(asc(jobs.type))).toMatchObject([
       { type: "embed_audio", status: "pending" }, { type: "enrich_album", status: "running" },
+    ]);
+
+    // Once audio vectors already exist from listen_to embedding, starting playback does not re-queue embed_audio.
+    const alreadyEmbedded = makeAlbum("already-embedded");
+    const [embeddedRow] = await db.insert(albums).values({
+      title: alreadyEmbedded.name, slug: alreadyEmbedded.id, spotifyId: alreadyEmbedded.id, status: "listen_to",
+      effnetVec: Array.from({ length: 1280 }, () => 0.1), clapVec: Array.from({ length: 512 }, () => 0.1),
+    }).returning();
+    servePlayback(alreadyEmbedded);
+    await observe(current(alreadyEmbedded, 1, 90_000));
+    expect(await db.select().from(jobs).where(sql`${jobs.payload}->>'albumId' = ${embeddedRow.id}`)).toMatchObject([
+      { type: "enrich_album", status: "pending" },
     ]);
   });
 

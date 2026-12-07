@@ -362,6 +362,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     expect(librarySave).toHaveBeenCalledTimes(2);
     expect(librarySave).toHaveBeenCalledWith([spotifyId]);
     expect(await db.select({ type: jobs.type, payload: jobs.payload }).from(jobs).orderBy(jobs.type)).toEqual([
+      { type: "embed_audio", payload: { albumId: first.album.id } },
       { type: "enrich_album", payload: { albumId: first.album.id } },
       { type: "recompute_metadata_vec", payload: { albumId: first.album.id } },
     ]);

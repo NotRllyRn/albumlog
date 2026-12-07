@@ -118,9 +118,16 @@ export async function importSpotifyAlbum(tx: Transaction, source: SpotifyAlbumSu
   return { album, inserted };
 }
 
-export async function queueListeningJobs(tx: Transaction, albumId: string, startListening: boolean) {
+export async function queueListeningJobs(tx: Transaction, albumId: string, queueAudio: boolean) {
   // The caller has inserted or locked the album row, serializing with Admin refresh.
-  const types = startListening ? (["embed_audio", "enrich_album"] as const) : (["enrich_album"] as const);
+  let needsAudio = queueAudio;
+  if (needsAudio) {
+    const [album] = await tx.select({
+      hasAudio: sql<boolean>`${albums.effnetVec} is not null and ${albums.clapVec} is not null`,
+    }).from(albums).where(eq(albums.id, albumId));
+    if (album?.hasAudio) needsAudio = false;
+  }
+  const types = needsAudio ? (["embed_audio", "enrich_album"] as const) : (["enrich_album"] as const);
   const active = await tx.select({ type: jobs.type }).from(jobs).where(and(
     inArray(jobs.type, types),
     inArray(jobs.status, ["pending", "running"]),
@@ -571,7 +578,7 @@ export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient
           const result = await importSpotifyAlbum(tx, album);
           if (!result.inserted) continue;
           await updateAlbumMetadataVector(tx, result.album.id);
-          await queueListeningJobs(tx, result.album.id, false);
+          await queueListeningJobs(tx, result.album.id, true);
           exact.push({ title: album.name, spotifyId, credits: sourceCredits, ...edition });
           byTitle.set(title, exact);
           existingIds.add(spotifyId);
