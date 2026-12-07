@@ -291,3 +291,50 @@ def test_decode_cancellation_kills_and_reaps_ffmpeg(monkeypatch, tmp_path):
         assert decoder.returncode == -9 and decoder.reaped
 
     asyncio.run(run())
+
+
+def test_matches_curly_apostrophes_punctuation_editions_and_cobilled_artists(monkeypatch):
+    queries = []
+
+    def handler(request):
+        match request.url.host, request.url.path:
+            case "itunes.apple.com", "/search":
+                term = request.url.params["term"]
+                queries.append(term)
+                if "Deluxe" in term:
+                    return httpx.Response(200, json={"results": []})
+                return httpx.Response(200, json={"results": [
+                    {"collectionId": 7, "collectionName": "The Click", "artistName": "AJR"},
+                ]})
+            case "itunes.apple.com", "/lookup":
+                return httpx.Response(200, json={"results": [
+                    {"kind": "song", "trackName": "Overture (2017 Remaster)", "previewUrl": APPLE_CLIP},
+                ]})
+            case "audio-ssl.itunes.apple.com", "/a":
+                return httpx.Response(200, content=b"apple")
+        pytest.fail(f"Unexpected request {request.url}")
+
+    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await previews.fetch_previews(
+                client, "The Click (Deluxe Edition)", "AJR", ["Completely Different Track Name"], 1,
+            )
+
+    assert asyncio.run(run()) == [b"clip"]
+    assert queries == ["AJR The Click (Deluxe Edition)", "AJR The Click"]
+
+
+def test_matching_helpers_handle_apostrophes_commas_diacritics_and_cobilled():
+    assert previews._title_match_rank(
+        "Whatever People Say I Am, That's What I'm Not",
+        "Whatever People Say I Am, That\u2019s What I\u2019m Not",
+    ) == 2
+    assert previews._title_match_rank("The Queen Is Dead (2011 Remaster)", "The Queen Is Dead") == 1
+    assert previews._artist_matches("Tyler, The Creator", "Tyler The Creator")
+    assert previews._artist_matches("Stan Getz & Jo\u00e3o Gilberto", "Joao Gilberto")
+    assert previews._artist_matches("L.A.B", "L.A.B.")
+    assert not previews._artist_matches("Wrong artist", "Artist")
+    assert not previews._artist_matches("Tyler, The Creator", "Tyler")
+
