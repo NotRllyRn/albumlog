@@ -9,7 +9,7 @@ import { AdminArtwork } from "@/components/admin/admin-artwork";
 import {
   albumPatch, emptyAlbum, providerLabels, toAlbumDraft, type AlbumDraft, type AlbumProviderField, type DraftTrack,
 } from "@/components/admin/album-draft";
-import { AlbumLinksField, RatingField, ReviewField, TracklistField } from "@/components/admin/album-editor-fields";
+import { AlbumLinksField, LastfmListenersField, RatingField, ReviewField, TracklistField } from "@/components/admin/album-editor-fields";
 import { ArtworkField, cmsRequest, Field, LockButton } from "@/components/admin/cms-controls";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -154,7 +154,7 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
       setSaved(result.album);
       setDraft(toAlbumDraft(result.album));
       const labels = (fields: string[]) => [...new Set(fields.map((field) =>
-        field === "lastfmPlaycount" ? "Last.fm play count" : providerLabels[field as AlbumProviderField] ?? field,
+        providerLabels[field as AlbumProviderField] ?? field,
       ))];
       const updated = labels(result.appliedFields);
       const locked = labels(result.skippedLockedFields);
@@ -300,6 +300,9 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
                 />
               </Field>
             ))}
+            <LastfmListenersField value={draft.lastfmPlaycount}
+              lock={lock(providerLabels.lastfmPlaycount, "lastfmPlaycount")}
+              onChange={(lastfmPlaycount) => edit({ lastfmPlaycount }, ["lastfmPlaycount"])} />
             <Field id="album-explicit" label="Explicit release" lock={lock("explicit release", "explicit")}>
               <div className="flex min-h-11 items-center">
                 <input type="checkbox" id="album-explicit" className="size-4 accent-primary" checked={draft.explicit}

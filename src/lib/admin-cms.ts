@@ -28,6 +28,7 @@ const albumFields = {
   spotifyId: albums.spotifyId,
   spotifyUrl: albums.spotifyUrl,
   lastfmUrl: albums.lastfmUrl,
+  lastfmPlaycount: albums.lastfmPlaycount,
   mbid: albums.mbid,
   discogsId: albums.discogsId,
   appleMusicId: albums.appleMusicId,
@@ -92,7 +93,12 @@ async function readAlbum(db: Transaction, id: string) {
     .where(eq(albumGenres.albumId, id)).orderBy(asc(genres.name), asc(genres.id));
   const tracklist = await db.select(trackFields).from(tracks).where(eq(tracks.albumId, id))
     .orderBy(asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
-  return { ...album, artists: artistLinks, genres: genreLinks, tracks: tracklist };
+  const count = album.lastfmPlaycount === null ? null : Number(album.lastfmPlaycount);
+  return {
+    ...album,
+    lastfmPlaycount: Number.isSafeInteger(count) ? count : album.lastfmPlaycount?.toString() ?? null,
+    artists: artistLinks, genres: genreLinks, tracks: tracklist,
+  };
 }
 
 export type AlbumDetail = NonNullable<Awaited<ReturnType<typeof readAlbum>>>;
@@ -210,8 +216,12 @@ export async function saveAlbum(input: AlbumInput, id?: string) {
   const { db } = getDatabase();
   const {
     artists: artistLinks, genres: genreLinks, tracks: tracklist, trackHighlights,
-    lockedFields, unlockAll, ...fields
+    lockedFields, unlockAll, lastfmPlaycount, ...metadata
   } = input;
+  const fields = {
+    ...metadata,
+    lastfmPlaycount: lastfmPlaycount == null ? lastfmPlaycount : BigInt(lastfmPlaycount),
+  };
   if (fields.coverUrl && fields.coverPath === undefined) fields.coverPath = null;
   const edited = albumProviderFields.filter((field) => Object.hasOwn(input, field));
   return db.transaction(async (tx) => {

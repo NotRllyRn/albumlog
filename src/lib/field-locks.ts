@@ -1,6 +1,6 @@
 export const albumProviderFields = [
   "title", "releaseType", "releaseDate", "releaseYear", "explicit", "totalTracks", "lengthMs",
-  "coverUrl", "coverPath", "artists", "genres", "tracks", "spotifyUrl", "lastfmUrl", "mbid", "discogsId", "appleMusicId",
+  "coverUrl", "coverPath", "artists", "genres", "tracks", "spotifyUrl", "lastfmUrl", "lastfmPlaycount", "mbid", "discogsId", "appleMusicId",
 ] as const;
 
 export const artistProviderFields = ["name", "image", "mbid", "lastfmUrl"] as const;

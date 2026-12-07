@@ -5,7 +5,7 @@ import { albumProviderFields, isProviderFieldLocked } from "@/lib/field-locks";
 export const emptyAlbum: AlbumDetail = {
   id: "", title: "", slug: "", sortTitle: null, releaseType: "album", status: "listen_to",
   releaseDate: null, releaseYear: null, explicit: false, totalTracks: null, lengthMs: null,
-  coverUrl: null, coverPath: null, spotifyId: null, spotifyUrl: null, lastfmUrl: null, mbid: null,
+  coverUrl: null, coverPath: null, spotifyId: null, spotifyUrl: null, lastfmUrl: null, lastfmPlaycount: null, mbid: null,
   discogsId: null, appleMusicId: null, rating: null, favorite: false, notes: null, reviewBody: null,
   unreleased: false, hidden: false, lockedFields: {}, listenCount: 0, artists: [], genres: [], tracks: [],
 };
@@ -14,7 +14,7 @@ export const providerLabels = {
   title: "Title", releaseType: "Release type", releaseDate: "Release date", releaseYear: "Release year",
   explicit: "Explicit release", totalTracks: "Track count", lengthMs: "Length", coverUrl: "Cover art",
   coverPath: "Cover art", artists: "Artists", genres: "Genres", tracks: "Tracklist",
-  spotifyUrl: "Spotify URL", lastfmUrl: "Last.fm URL", mbid: "MusicBrainz ID",
+  spotifyUrl: "Spotify URL", lastfmUrl: "Last.fm URL", lastfmPlaycount: "Last.fm listeners", mbid: "MusicBrainz ID",
   discogsId: "Discogs ID", appleMusicId: "Apple Music ID",
 } satisfies Record<typeof albumProviderFields[number], string>;
 
@@ -56,6 +56,10 @@ export function albumPatch(saved: AlbumDetail, draft: AlbumDraft, unlockAll: boo
   const patch: AlbumInput = Object.fromEntries(
     scalarFields.filter((field) => draft[field] !== original[field]).map((field) => [field, draft[field]]),
   );
+
+  if (typeof draft.lastfmPlaycount !== "string" && draft.lastfmPlaycount !== original.lastfmPlaycount) {
+    patch.lastfmPlaycount = draft.lastfmPlaycount;
+  }
 
   for (const field of ["artists", "genres"] as const) {
     const links = linkPayload(draft[field]);

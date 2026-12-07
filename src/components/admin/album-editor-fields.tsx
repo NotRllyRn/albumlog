@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, ChevronDown, Plus, Star, Trash2 } from "lucide-reac
 import { useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 
-import type { DraftLink, DraftTrack } from "@/components/admin/album-draft";
+import { providerLabels, type DraftLink, type DraftTrack } from "@/components/admin/album-draft";
 import { Field } from "@/components/admin/cms-controls";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -69,6 +69,22 @@ export function AlbumLinksField({ label, singular, items, lock, ordered, onAdd, 
         onClick={onAdd}>
         <Plus aria-hidden />Add {singular}
       </Button>
+    </Field>
+  );
+}
+
+export function LastfmListenersField({ value, lock, onChange }: {
+  value: number | string | null;
+  lock?: ReactNode;
+  onChange: (value: number | null) => void;
+}) {
+  return (
+    <Field id="album-lastfm-listeners" label={providerLabels.lastfmPlaycount} lock={lock}>
+      <Input id="album-lastfm-listeners" type="number" min={0} max={Number.MAX_SAFE_INTEGER} step={1}
+        value={value ?? ""} className="h-11" onChange={(event) => {
+          const { value, validity } = event.currentTarget;
+          if (!validity.badInput) onChange(value === "" ? null : Number(value));
+        }} />
     </Field>
   );
 }

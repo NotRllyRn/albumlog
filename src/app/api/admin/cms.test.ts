@@ -116,6 +116,15 @@ describe("CMS route guards and input validation", () => {
     expect(responses.every((response) => response.status === 400)).toBe(true);
   });
 
+  it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "123"])(
+    "rejects invalid Last.fm listener count %s",
+    async (lastfmPlaycount) => {
+      session.signedIn = true;
+      const response = await album.PATCH(request("PATCH", "/albums", { lastfmPlaycount }), context(randomUUID()));
+      expect(response.status).toBe(400);
+    },
+  );
+
   it("rejects NUL characters in catalog text before querying PostgreSQL", async () => {
     session.signedIn = true;
     const nul = "Text\u0000";
@@ -303,6 +312,43 @@ describe.skipIf(!testDatabaseUrl)("CMS routes with PostgreSQL", () => {
     expect((await album.DELETE(request("DELETE", "/albums"), id)).status).toBe(200);
     expect((await album.GET(request("GET", "/albums"), id)).status).toBe(404);
     expect((await queue()).status).toBe(404);
+  });
+
+  it("saves, clears, and unlocks the Last.fm listener count", async () => {
+    const created = await albumList.POST(request("POST", "/albums", { title: `Last.fm listeners ${key}` }));
+    expect(created.status).toBe(201);
+    const { album: original } = await created.json() as { album: AlbumDetail };
+    albumIds.push(original.id);
+    const id = context(original.id);
+    const patch = (input: object) => album.PATCH(request("PATCH", "/albums", input), id);
+
+    const lastfmPlaycount = Number.MAX_SAFE_INTEGER;
+    const draft = toAlbumDraft(original);
+    draft.lastfmPlaycount = lastfmPlaycount;
+    draft.lockedFields = { ...draft.lockedFields, lastfmPlaycount: true };
+    const saved = await patch(albumPatch(original, draft, false));
+    expect(saved.status).toBe(200);
+    expect((await saved.json()).album).toMatchObject({ lastfmPlaycount, lockedFields: { lastfmPlaycount: true } });
+
+    const { db } = getDatabase();
+    const [stored] = await db.select({ count: albums.lastfmPlaycount }).from(albums).where(eq(albums.id, original.id));
+    expect(stored.count).toBe(BigInt(lastfmPlaycount));
+
+    const legacyCount = BigInt(lastfmPlaycount) + 2n;
+    await db.update(albums).set({ lastfmPlaycount: legacyCount }).where(eq(albums.id, original.id));
+    const detail = await album.GET(request("GET", "/albums"), id);
+    expect(detail.status).toBe(200);
+    expect((await detail.json()).album.lastfmPlaycount).toBe(legacyCount.toString());
+
+    const unlocked = await patch({ lockedFields: { lastfmPlaycount: false } });
+    expect(unlocked.status).toBe(200);
+    expect((await unlocked.json()).album.lockedFields).not.toHaveProperty("lastfmPlaycount");
+
+    const cleared = await patch({ lastfmPlaycount: null });
+    expect(cleared.status).toBe(200);
+    expect((await cleared.json()).album).toMatchObject({
+      lastfmPlaycount: null, lockedFields: { lastfmPlaycount: true },
+    });
   });
 
   it("automatically locks manual provider IDs and refreshes metadata vectors on CMS writes", async () => {

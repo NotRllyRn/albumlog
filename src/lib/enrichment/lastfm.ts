@@ -10,6 +10,7 @@ type Album = {
   name?: string;
   artist?: string | Artist;
   mbid?: string;
+  listeners?: string | number;
   playcount?: string | number;
   url?: string;
   image?: Image[];
@@ -59,7 +60,7 @@ export async function getAlbumInfo(artist: string, album: string, allowlist = bu
       return name ? [{ ...tag, name }] : [];
     })),
     coverUrl: cover(result.image),
-    lastfmPlaycount: playcount(result.playcount),
+    lastfmPlaycount: playcount(result.listeners) ?? playcount(result.playcount),
     lastfmUrl: httpsUrl(result.url),
     mbid: musicBrainzId(result.mbid),
   };

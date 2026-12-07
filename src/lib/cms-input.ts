@@ -78,6 +78,7 @@ const albumInput = z.strictObject({
   spotifyId: externalId,
   spotifyUrl: url,
   lastfmUrl: url,
+  lastfmPlaycount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
   mbid: externalId,
   discogsId: externalId,
   appleMusicId: externalId,
