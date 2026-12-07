@@ -173,6 +173,13 @@ export class GraphEngine {
   // ---------- Data ----------
 
   setGraph(input: GraphInputNode[], links: GraphInputEdge[]) {
+    if (this.gesture?.node) this.gesture.node.pinned = false;
+    this.gesture = null;
+    const captured = [...this.pointers.keys()];
+    this.pointers.clear();
+    for (const pointerId of captured) {
+      if (this.canvas.hasPointerCapture(pointerId)) this.canvas.releasePointerCapture(pointerId);
+    }
     const previous = this.nodes;
     const next = new Map<string, Node>();
     const neighbors = new Map<string, string[]>();

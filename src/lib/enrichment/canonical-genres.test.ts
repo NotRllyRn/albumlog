@@ -31,4 +31,8 @@ describe("MusicBrainz genre allowlist", () => {
     expect(canonicalizeGenre("shoegaze", allowlist)).toBeNull();
     expect(canonicalizeGenre("indie-rock albums", allowlist)).toBeNull();
   });
+
+  it("uses the same key for Greek casing that changes composition", () => {
+    expect(normalizeGenreKey("Ώͅ")).toBe(normalizeGenreKey("ῴ"));
+  });
 });

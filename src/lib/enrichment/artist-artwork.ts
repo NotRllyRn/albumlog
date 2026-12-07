@@ -1,20 +1,21 @@
 import { setTimeout as delay } from "node:timers/promises";
 
-import { and, desc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull, or, sql } from "drizzle-orm";
 
 import { albumArtists, albums, appSettings, artists, jobs } from "@/db/schema";
 import { CmsError } from "@/lib/cms-api";
 import { getSpotifyClient, isSpotifyError, spotifyCatalogConfigured, type SpotifyClient } from "@/lib/spotify";
 
-import type { Database } from "./catalog";
+import type { Database, Transaction } from "./catalog";
 import { downloadImage } from "./media-download";
 import { httpsUrl } from "./provider-utils";
-import { fetchSpotifyArtistImage, linkedSpotifyArtistIds, resolveSpotifyArtistArtwork } from "./spotify-artwork";
+import { fetchSpotifyArtistImage, linkedSpotifyArtistMatches, resolveSpotifyArtistArtwork } from "./spotify-artwork";
 
 type FetchArtistImage = (spotifyId: string) => Promise<string | null>;
 const artworkSettingPrefix = "spotify_artwork:";
 const artworkMissPrefix = "artist_artwork_miss:";
 const spotifyIdMissPrefix = "artist_spid_miss:";
+const scanCursorKey = "artist_artwork_scan_cursor";
 const dayMs = 24 * 60 * 60 * 1_000;
 const retryDelayMs = 15 * 60 * 1_000;
 const inlineRetryMs = 30_000;
@@ -27,9 +28,13 @@ async function waitUntil(timestamp: number) {
   }
 }
 
-type BackfillOptions = { batchSize?: number; requestDelayMs?: number; missCooldownDays?: number };
+type ScanCursor = { stage: "scan" | "artwork" | "spotifyId"; artistId: string };
+type ScanProgress = { cursor?: ScanCursor };
+type BackfillOptions = { batchSize?: number; requestDelayMs?: number; missCooldownDays?: number; progress?: ScanProgress };
 
-function artistBackfillCandidates(db: Database, batchSize: number, missCooldownDays: number, missPrefix: string) {
+function artistBackfillCandidates(
+  db: Database, batchSize: number, missCooldownDays: number, missPrefix: string, resumeArtistId?: string,
+) {
   const spotifyIdOnly = missPrefix === spotifyIdMissPrefix;
   return db.select({
     id: artists.id, name: artists.name, spotifyId: artists.spotifyId,
@@ -48,6 +53,7 @@ function artistBackfillCandidates(db: Database, batchSize: number, missCooldownD
     ))
     .groupBy(artists.id)
     .orderBy(
+      ...(resumeArtistId ? [desc(eq(artists.id, resumeArtistId))] : []),
       sql`bool_or(${albums.status} in ('reviewed', 'pending_review')) desc nulls last`,
       sql`max(${albums.lastListenedAt}) desc nulls last`,
       sql`max(${albums.updatedAt}) desc nulls last`,
@@ -55,13 +61,22 @@ function artistBackfillCandidates(db: Database, batchSize: number, missCooldownD
     ).limit(batchSize);
 }
 
-async function linkedAlbumIds(db: Database, artistId: string) {
-  const rows = await db.select({ spotifyId: albums.spotifyId }).from(albumArtists)
+async function linkedSpotifyAlbums(db: Database, artistId: string) {
+  const rows = await db.select({ id: albums.id, spotifyId: albums.spotifyId }).from(albumArtists)
     .innerJoin(albums, eq(albumArtists.albumId, albums.id))
     .where(and(eq(albumArtists.artistId, artistId), isNotNull(albums.spotifyId)))
     .orderBy(sql`${albums.lastListenedAt} desc nulls last`, desc(albums.updatedAt), albums.id)
     .limit(5);
-  return rows.flatMap(({ spotifyId }) => spotifyId ? [spotifyId] : []);
+  return rows.flatMap(({ id, spotifyId }) => spotifyId ? [{ id, spotifyId }] : []);
+}
+
+async function stillLinked(tx: Transaction, artistId: string, album: { id: string; spotifyId: string }) {
+  // Album edits lock this row before changing credits. Read the link after acquiring it.
+  const [source] = await tx.select({ id: albums.id }).from(albums)
+    .where(and(eq(albums.id, album.id), eq(albums.spotifyId, album.spotifyId))).for("share");
+  return !!source && (await tx.$count(albumArtists, and(
+    eq(albumArtists.artistId, artistId), eq(albumArtists.albumId, source.id),
+  ))) > 0;
 }
 
 async function recordMiss(db: Database, key: string, failed = false) {
@@ -112,18 +127,23 @@ export async function backfillMissingArtistArtwork(db: Database, {
   batchSize = 30,
   requestDelayMs = 1_500,
   missCooldownDays = 14,
+  progress,
   resolveArtwork = resolveSpotifyArtistArtwork,
   storeRemoteImage = downloadImage,
 }: BackfillOptions & {
   resolveArtwork?: typeof resolveSpotifyArtistArtwork;
   storeRemoteImage?: (url: string) => Promise<string | null>;
 } = {}) {
-  const candidates = await artistBackfillCandidates(db, batchSize, missCooldownDays, artworkMissPrefix);
+  const resume = progress?.cursor;
+  const candidates = await artistBackfillCandidates(
+    db, batchSize, missCooldownDays, artworkMissPrefix, resume?.stage === "artwork" ? resume.artistId : undefined,
+  );
   const lookup = pacedSpotifyLookup(requestDelayMs);
   for (const artist of candidates) {
-    const albumIds = artist.spotifyId ? [] : await linkedAlbumIds(db, artist.id);
+    const linkedAlbums = artist.spotifyId ? [] : await linkedSpotifyAlbums(db, artist.id);
     const key = artworkMissPrefix + artist.id;
-    const resolved = await lookup(() => resolveArtwork(artist, undefined, albumIds));
+    if (progress) progress.cursor = { stage: "artwork", artistId: artist.id };
+    const resolved = await lookup(() => resolveArtwork(artist, undefined, linkedAlbums.map(({ spotifyId }) => spotifyId)));
     if (resolved === undefined) {
       await recordMiss(db, key, true);
       continue;
@@ -149,7 +169,9 @@ export async function backfillMissingArtistArtwork(db: Database, {
       await recordMiss(db, key, true);
       continue;
     }
+    const sourceAlbum = linkedAlbums.find(({ spotifyId }) => spotifyId === resolved.albumSpotifyId);
     const saveArtwork = (spotifyId?: string) => db.transaction(async (tx) => {
+      if (sourceAlbum && !(await stillLinked(tx, artist.id, sourceAlbum))) return;
       const [updated] = await tx.update(artists).set({
         imagePath,
         imageUrl: candidateUrl,
@@ -180,26 +202,34 @@ export async function backfillMissingArtistSpotifyIds(db: Database, {
   batchSize = 50,
   requestDelayMs = 1_500,
   missCooldownDays = 14,
+  progress,
   spotify,
 }: BackfillOptions & { spotify?: Pick<SpotifyClient, "getAlbum"> } = {}) {
-  const candidates = await artistBackfillCandidates(db, batchSize, missCooldownDays, spotifyIdMissPrefix);
+  const resume = progress?.cursor;
+  const candidates = await artistBackfillCandidates(
+    db, batchSize, missCooldownDays, spotifyIdMissPrefix, resume?.stage === "spotifyId" ? resume.artistId : undefined,
+  );
   const lookup = pacedSpotifyLookup(requestDelayMs);
   for (const artist of candidates) {
-    const albumIds = await linkedAlbumIds(db, artist.id);
-    if (!albumIds.length) continue;
+    const linkedAlbums = await linkedSpotifyAlbums(db, artist.id);
+    if (!linkedAlbums.length) continue;
     const key = spotifyIdMissPrefix + artist.id;
-    const spotifyId = await lookup(async () => {
-      for await (const id of linkedSpotifyArtistIds(artist, spotify ?? getSpotifyClient(), albumIds)) return id;
+    if (progress) progress.cursor = { stage: "spotifyId", artistId: artist.id };
+    const match = await lookup(async () => {
+      const albumIds = linkedAlbums.map(({ spotifyId }) => spotifyId);
+      for await (const credit of linkedSpotifyArtistMatches(artist, spotify ?? getSpotifyClient(), albumIds)) return credit;
       return null;
     });
-    if (!spotifyId) {
-      await recordMiss(db, key, spotifyId === undefined);
+    if (!match) {
+      await recordMiss(db, key, match === undefined);
       continue;
     }
 
+    const sourceAlbum = linkedAlbums.find(({ spotifyId }) => spotifyId === match.albumSpotifyId);
     try {
       await db.transaction(async (tx) => {
-        const [updated] = await tx.update(artists).set({ spotifyId, updatedAt: new Date() }).where(and(
+        if (!sourceAlbum || !(await stillLinked(tx, artist.id, sourceAlbum))) return;
+        const [updated] = await tx.update(artists).set({ spotifyId: match.spotifyId, updatedAt: new Date() }).where(and(
           eq(artists.id, artist.id),
           isNull(artists.spotifyId),
           sql`${artists.updatedAt} = ${artist.revision}::timestamptz`,
@@ -226,11 +256,13 @@ export function checkArtistArtworkUpdates(db: Database, fetchImage: FetchArtistI
 }
 
 async function runArtistArtworkCheck(
-  db: Database, fetchImage: FetchArtistImage, { artistId, skipMissingImages, backfill }: ArtworkCheckOptions & {
-    backfill?: () => Promise<void>;
+  db: Database, fetchImage: FetchArtistImage, { artistId, skipMissingImages, scheduled }: ArtworkCheckOptions & {
+    scheduled?: { cursor?: ScanCursor; backfill: boolean };
   } = {},
 ) {
-  const catalog = await db.select({
+  const resume = scheduled?.cursor;
+  const progress: ScanProgress = {};
+  const catalog = resume && resume.stage !== "scan" ? [] : await db.select({
     id: artists.id, spotifyId: artists.spotifyId, imageUrl: artists.imageUrl, lockedFields: artists.lockedFields,
     pendingImageUrl: artists.pendingImageUrl,
     revision: sql<string>`${artists.updatedAt}::text`,
@@ -241,12 +273,13 @@ async function runArtistArtworkCheck(
     .where(artistId ? eq(artists.id, artistId) : and(
       isNotNull(artists.spotifyId),
       skipMissingImages ? or(isNotNull(artists.imagePath), isNotNull(artists.imageUrl)) : undefined,
+      resume ? gte(artists.id, resume.artistId) : undefined,
     ))
     .orderBy(artists.id);
   if (artistId && !catalog.length) throw new ArtistNotFound();
 
   const result = { checked: 0, queued: 0, skippedLocked: 0, failed: 0 };
-  const payload = () => ({ ...result, ...(artistId && { artistId }) });
+  const payload = () => ({ ...result, ...(artistId && { artistId }), ...(scheduled && { scheduled: true }) });
   try {
     for (const artist of catalog) {
       if (!artist.spotifyId) continue;
@@ -256,6 +289,7 @@ async function runArtistArtworkCheck(
       }
 
       result.checked++;
+      progress.cursor = { stage: "scan", artistId: artist.id };
       let image: string | undefined;
       const lookup = () => fetchImage(artist.spotifyId!);
       try {
@@ -300,18 +334,33 @@ async function runArtistArtworkCheck(
       });
       if (queued) result.queued++;
     }
-    await backfill?.();
+    if (scheduled?.backfill) {
+      progress.cursor = resume;
+      if (resume?.stage !== "spotifyId") await backfillMissingArtistArtwork(db, { progress });
+      await backfillMissingArtistSpotifyIds(db, { progress });
+    }
   } catch (error) {
     const rateLimited = isSpotifyError(error) && error.status === 429;
-    await db.insert(jobs).values({
-      type: "check_artist_artwork", status: "failed", attempts: 1, payload: payload(),
-      lastError: rateLimited ? "Spotify rate limit reached." : "Artist artwork check failed.",
-      runAfter: new Date(rateLimited && error.retryAt ? error.retryAt : Date.now() + retryDelayMs),
+    await db.transaction(async (tx) => {
+      if (scheduled && rateLimited && progress.cursor) {
+        const value = progress.cursor;
+        await tx.insert(appSettings).values({ key: scanCursorKey, value }).onConflictDoUpdate({
+          target: appSettings.key, set: { value, updatedAt: new Date() },
+        });
+      }
+      await tx.insert(jobs).values({
+        type: "check_artist_artwork", status: "failed", attempts: 1, payload: payload(),
+        lastError: rateLimited ? "Spotify rate limit reached." : "Artist artwork check failed.",
+        runAfter: new Date(rateLimited && error.retryAt ? error.retryAt : Date.now() + retryDelayMs),
+      });
     });
     throw error;
   }
 
-  await db.insert(jobs).values({ type: "check_artist_artwork", status: "completed", attempts: 1, payload: payload() });
+  await db.transaction(async (tx) => {
+    if (scheduled) await tx.delete(appSettings).where(eq(appSettings.key, scanCursorKey));
+    await tx.insert(jobs).values({ type: "check_artist_artwork", status: "completed", attempts: 1, payload: payload() });
+  });
   return result;
 }
 
@@ -323,17 +372,16 @@ export async function runDailyArtistArtworkCheck(db: Database, fetchImage?: Fetc
     const lock = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(781935501, 1) as acquired`);
     if (!lock.rows[0]?.acquired) return;
     const [last] = await tx.select({ status: jobs.status, finishedAt: jobs.updatedAt, runAfter: jobs.runAfter }).from(jobs)
-      .where(and(eq(jobs.type, "check_artist_artwork"), sql`not (${jobs.payload} ? 'artistId')`))
+      .where(and(eq(jobs.type, "check_artist_artwork"), sql`${jobs.payload}->'scheduled' = 'true'::jsonb`))
       .orderBy(desc(jobs.updatedAt)).limit(1);
     if (last && Date.now() < (last.status === "completed" ? last.finishedAt.getTime() + dayMs : last.runAfter.getTime())) return;
 
+    const [stored] = await tx.select({ cursor: sql<ScanCursor>`${appSettings.value}` }).from(appSettings)
+      .where(eq(appSettings.key, scanCursorKey));
     // Scan via the pool so only short transactions lock artist rows.
     return runArtistArtworkCheck(db, fetchImage ?? fetchSpotifyArtistImage, {
       skipMissingImages: !fetchImage,
-      backfill: fetchImage ? undefined : async () => {
-        await backfillMissingArtistArtwork(db);
-        await backfillMissingArtistSpotifyIds(db);
-      },
+      scheduled: { cursor: stored?.cursor, backfill: !fetchImage },
     });
   });
 }

@@ -291,17 +291,33 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     expect(await page("page=10000&limit=100")).toEqual({ albums: [], page: 10000, limit: 100, total: 1, hasMore: false });
   });
 
+  it("paginates the queue without query parameters", async () => {
+    const queueSize = 50;
+    await db.insert(albums).values(Array.from({ length: queueSize }, (_, index) => ({
+      slug: `default-queue-${index}`, title: `Queue ${index}`, lastfmPlaycount: BigInt(queueSize - index),
+    })));
+
+    const first = await (await queue(request("/listen-to"))).json();
+    expect(first).toMatchObject({ page: 1, limit: 48, total: queueSize, hasMore: true });
+    expect(first.albums).toHaveLength(48);
+    expect(await (await queue(request("/listen-to?page=2"))).json()).toMatchObject({
+      albums: [{ slug: "default-queue-48" }, { slug: "default-queue-49" }], page: 2, limit: 48, total: queueSize, hasMore: false,
+    });
+  });
+
   it("finds a nearby queued record below the first 100 reviewed matches", async () => {
     const strong = [1, ...Array<number>(383).fill(0)];
     const weak = [0.1, 1, ...Array<number>(382).fill(0)];
+    const strongAudio = [1, ...Array<number>(1279).fill(0)];
+    const weakAudio = [0.5, Math.sqrt(0.75), ...Array<number>(1278).fill(0)];
     const [source] = await db.insert(albums).values({
-      title: "Source", slug: "source", status: "reviewed", metadataVec: strong,
+      title: "Source", slug: "source", status: "reviewed", metadataVec: strong, effnetVec: strongAudio,
     }).returning();
     await db.insert(albums).values(Array.from({ length: 101 }, (_, index) => ({
       slug: `reviewed-${index}`, title: "Reviewed", status: "reviewed" as const, metadataVec: strong,
     })));
     await db.insert(albums).values([
-      { slug: "near-queue", title: "Queue", metadataVec: weak },
+      { slug: "near-queue", title: "Queue", metadataVec: weak, effnetVec: weakAudio },
       { slug: "hidden-queue", title: "Hidden queue", metadataVec: strong, hidden: true },
       { slug: "unembedded-queue", title: "Unembedded queue" },
     ]);
@@ -309,6 +325,9 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
       matches: [{ album: { slug: "near-queue", status: "listen_to" }, similarity: expect.closeTo(0.1, 2) }],
+    });
+    expect(await (await queue(request(`/listen-to?nearAlbumId=${source.id}`))).json()).toMatchObject({
+      matches: [{ album: { slug: "near-queue" }, similarity: expect.closeTo(0.42, 2) }],
     });
     expect((await queue(request(`/listen-to?nearAlbumId=${randomUUID()}`))).status).toBe(404);
   });

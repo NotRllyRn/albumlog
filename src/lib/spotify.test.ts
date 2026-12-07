@@ -197,6 +197,17 @@ describe("Spotify requests", () => {
     expect(store.write).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { items: [{ id: "first" }], offset: 0, next: "next" },
+    { items: [], offset: 1, next: "next" },
+  ])("rejects non-advancing album track pages (%j)", async (invalidPage) => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(Response.json({ id: "album", tracks: { items: [{ id: "first" }], offset: 0, next: "next" } }));
+    request.mockResolvedValueOnce(Response.json(invalidPage));
+    await expect(spotify.getAlbum("album")).rejects.toMatchObject({ status: 502 });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it("uses album PUT and DELETE and falls back to library URIs in Development Mode", async () => {
     const { request, spotify } = setup();
     request.mockResolvedValueOnce(noContent());

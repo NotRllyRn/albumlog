@@ -62,10 +62,13 @@ function collectGenres(source: Provider, group: WeightedTag[] | undefined, allow
 function selectGenres(...tiers: [string, Genre][][]) {
   const selected = new Map<string, Genre>();
   for (const [key, tag] of tiers.flat()) {
-    if (selected.size >= MAX_AUTO_GENRES) break;
     if (!selected.has(key)) selected.set(key, tag);
   }
   return [...selected];
+}
+
+function genreSlug(key: string) {
+  return Array.from(key.replaceAll(" ", "-")).slice(0, 230).join("").replace(/-$/, "");
 }
 
 async function resolveGenre(tx: Transaction, key: string, name: string) {
@@ -73,7 +76,7 @@ async function resolveGenre(tx: Transaction, key: string, name: string) {
     .where(sql`lower(${genres.name}) = lower(${name})`).orderBy(genres.id).limit(1);
   if (existing) return existing;
 
-  const baseSlug = key.replaceAll(" ", "-").slice(0, 230).replace(/-$/, "");
+  const baseSlug = genreSlug(key);
   for (let suffix = 1; ; suffix++) {
     const slug = suffix === 1 ? baseSlug : `${baseSlug}-${suffix}`;
     const [inserted] = await tx.insert(genres).values({ slug, name }).onConflictDoNothing()
@@ -84,19 +87,41 @@ async function resolveGenre(tx: Transaction, key: string, name: string) {
   }
 }
 
+function albumGenreLinks(db: Database | Transaction, albumId: string) {
+  return db.select({ genreId: albumGenres.genreId, source: albumGenres.source, name: genres.name }).from(albumGenres)
+    .innerJoin(genres, eq(genres.id, albumGenres.genreId))
+    .where(eq(albumGenres.albumId, albumId))
+    .orderBy(desc(albumGenres.weight), albumGenres.genreId);
+}
+
+function protectedGenreKeys(links: Awaited<ReturnType<typeof albumGenreLinks>>) {
+  return new Set(links.filter(({ source }) => !autoGenreSources.includes(source))
+    .map(({ name }) => normalizeGenreKey(name)));
+}
+
 async function saveGenres(tx: Transaction, albumId: string, tags: [string, Genre][]) {
+  const current = await albumGenreLinks(tx, albumId);
+  const protectedKeys = protectedGenreKeys(current);
+  const candidates = tags.filter(([key]) => !protectedKeys.has(key)).slice(0, MAX_AUTO_GENRES);
+  const resolved = new Map<string, string>();
+  // Both workers acquire genre rows in UTF-8 slug order, independent of provider ranking.
+  const sorted = candidates.map(([key, { name }]) => ({ key, name, slug: Buffer.from(genreSlug(key)) }))
+    .sort((a, b) => Buffer.compare(a.slug, b.slug) || Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)));
+  for (const { key, name } of sorted) {
+    resolved.set(key, (await resolveGenre(tx, key, name)).id);
+  }
+
+  const usedIds = new Set(current.filter(({ source }) => !autoGenreSources.includes(source)).map(({ genreId }) => genreId));
   const links: (typeof albumGenres.$inferInsert)[] = [];
-  for (const [key, { name, weight, source }] of tags) {
-    const genre = await resolveGenre(tx, key, name);
-    if (!links.some(({ genreId }) => genreId === genre.id)) {
-      links.push({ albumId, genreId: genre.id, weight, source });
-    }
+  for (const [key, { weight, source }] of candidates) {
+    const genreId = resolved.get(key)!;
+    if (usedIds.has(genreId)) continue;
+    links.push({ albumId, genreId, weight, source });
+    usedIds.add(genreId);
   }
 
   const selected = new Set(links.map(({ genreId }) => genreId));
-  const existing = await tx.select().from(albumGenres)
-    .where(and(eq(albumGenres.albumId, albumId), inArray(albumGenres.source, autoGenreSources)))
-    .orderBy(desc(albumGenres.weight), albumGenres.genreId);
+  const existing = current.filter(({ source }) => autoGenreSources.includes(source));
   const retained = (links.length
     ? existing.filter(({ genreId, source }) => source === audioGenreSource && !selected.has(genreId))
     : existing).slice(0, MAX_AUTO_GENRES - links.length);
@@ -164,7 +189,10 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
   const spotifyCover = httpsUrl(spotifyAlbum?.images[0]?.url);
 
   const musicBrainzGenres = collectGenres("musicbrainz", musicBrainzInfo?.genres, allowlist);
-  const needsGenres = !isProviderFieldLocked(album.lockedFields, "genres") && musicBrainzGenres.length < MAX_AUTO_GENRES;
+  const genresUnlocked = !isProviderFieldLocked(album.lockedFields, "genres");
+  const protectedKeys = genresUnlocked && musicBrainzGenres.length >= MAX_AUTO_GENRES
+    ? protectedGenreKeys(await albumGenreLinks(db, album.id)) : undefined;
+  const needsGenres = genresUnlocked && musicBrainzGenres.filter(([key]) => !protectedKeys?.has(key)).length < MAX_AUTO_GENRES;
   const coverUnlocked = !isProviderFieldLocked(album.lockedFields, "coverPath");
   const localCover = coverUnlocked && album.coverPath && (!spotifyCover || spotifyCover === album.coverUrl)
     ? await readImage(album.coverPath) : null;
@@ -226,8 +254,10 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
     const releaseDate = musicBrainzInfo?.releaseDate ?? spotifyDate ?? (current.releaseDate ? undefined : fallbackDate);
     const releaseYear = musicBrainzInfo?.releaseYear ?? (releaseDate ? Number(releaseDate.slice(0, 4)) : undefined);
     const unchangedCover = current.coverPath === album.coverPath && current.coverUrl === album.coverUrl;
-    const coverUrl = unchangedCover && !localCover
-      ? cover?.url ?? spotifyCover ?? (isProviderFieldLocked(current.lockedFields, "coverUrl")
+    const coverLocked = isProviderFieldLocked(current.lockedFields, "coverPath");
+    const storedCover = cover && unchangedCover && !coverLocked ? await storeImage(cover.bytes) : undefined;
+    const coverUrl = unchangedCover && !localCover && (storedCover || !current.coverPath || coverLocked)
+      ? cover?.url ?? spotifyCover ?? (coverLocked
         ? lastfmInfo?.coverUrl ?? appleInfo?.coverUrl ?? discogsInfo?.coverUrl : undefined)
       : undefined;
     const edits = applyProviderUpdate({ ...current, genres: tags, tracks: tracklist }, {
@@ -267,16 +297,11 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
       }
     }
 
-    if (changes.coverUrl && current.coverPath) changes.coverPath = null;
-    if (cover && unchangedCover) {
-      if (isProviderFieldLocked(current.lockedFields, "coverPath")) result.skippedLockedFields.push("coverPath");
-      else {
-        const stored = await storeImage(cover.bytes);
-        if (stored) {
-          changes.coverPath = stored.path;
-          result.appliedFields.push("coverPath");
-        }
-      }
+    if (storedCover) {
+      changes.coverPath = storedCover.path;
+      result.appliedFields.push("coverPath");
+    } else if (cover && unchangedCover && coverLocked) {
+      result.skippedLockedFields.push("coverPath");
     }
 
     if (!isProviderFieldLocked(current.lockedFields, "genres") && await saveGenres(tx, current.id, tags)) {

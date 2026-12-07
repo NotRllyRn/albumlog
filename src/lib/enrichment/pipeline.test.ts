@@ -10,7 +10,7 @@ import { POST as enrichRoute } from "@/app/api/admin/albums/[id]/enrich/route";
 import { GET as discoveryRoute } from "@/app/api/discovery/[albumId]/route";
 import { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, artists, externalDiscoveryCache, genres, tracks } from "@/db/schema";
-import { readImage } from "@/lib/media";
+import { readImage, storeImage } from "@/lib/media";
 
 import * as apple from "./apple-music";
 import * as discogs from "./discogs";
@@ -113,7 +113,7 @@ describe("metadata providers", () => {
     expect(await searchReleaseGroup("Catalog artist", "Catalog album")).toBeNull();
   });
 
-  it("authenticates Discogs and chooses the earliest matching release", async () => {
+  it("authenticates Discogs and chooses the earliest exact match before numbered artists", async () => {
     vi.stubEnv("DISCOGS_TOKEN", "discogs-key");
     vi.stubEnv("DISCOGS_CONSUMER_KEY", "consumer-key");
     vi.stubEnv("DISCOGS_CONSUMER_SECRET", "consumer-secret");
@@ -123,11 +123,12 @@ describe("metadata providers", () => {
       return { results: [
         { id: 1, title: "Other - Album", year: "1980" },
         { id: 2, title: "Artist - Album", year: "2024" },
-        { id: 3, title: "Artist (2) - Album", year: "1990", genre: ["Rock"], style: ["Indie Rock"], cover_image: "https://example.com/art" },
+        { id: 3, title: "Artist (2) - Album", year: "1990" },
+        { id: 4, title: "Artist - Album", year: "1995", genre: ["Rock"], style: ["Indie Rock"], cover_image: "https://example.com/art" },
       ] };
     });
     expect(await discogs.searchRelease("Artist", "Album")).toEqual({
-      discogsId: "3", releaseYear: 1990, coverUrl: "https://example.com/art",
+      discogsId: "4", releaseYear: 1995, coverUrl: "https://example.com/art",
       tags: [{ name: "Indie Rock", weight: 1 }, { name: "Rock", weight: 0.85 }],
     });
   });
@@ -274,6 +275,40 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
       expect((await enrichAlbum(db, album.id)).providersUsed).toEqual(["discogs"]);
       expect(fetch.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(["musicbrainz.org", "api.discogs.com"]);
       expect((await enrichAlbum(db, album.id, { includeFallbacks: true })).providersUsed).toEqual(["apple_music", "discogs"]);
+    } finally {
+      await rm(media, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps cached artwork until a Spotify replacement is stored", { timeout: 10_000 }, async () => {
+    const media = await mkdtemp(join(tmpdir(), "albumlog-enrichment-test-"));
+    vi.stubEnv("MEDIA_DIR", media);
+    vi.stubEnv("SPOTIFY_ACCESS_TOKEN", "catalog-token");
+    vi.stubGlobal("albumlogSpotify", undefined);
+    const spotifyId = randomUUID().replaceAll("-", "").slice(0, 22);
+    const oldUrl = "https://i.scdn.co/image/old";
+    const newUrl = "https://i.scdn.co/image/new";
+    try {
+      const cached = (await storeImage(jpeg))!;
+      const { db, album } = await seedAlbum({ spotifyId, coverPath: cached.path, coverUrl: oldUrl });
+      mockHttp((url) => url.hostname === "api.spotify.com"
+        ? { id: spotifyId, name: album.title, album_type: "album", images: [{ url: newUrl }], tracks: { items: [] } }
+        : {});
+      const download = vi.mocked(fetchRemoteImage).mockRejectedValueOnce(new Error("Offline"))
+        .mockResolvedValueOnce(Buffer.from("invalid image")).mockResolvedValueOnce(jpeg);
+      const saved = async () => (await db.select().from(albums).where(eq(albums.id, album.id)))[0];
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await enrichAlbum(db, album.id);
+        expect(await saved()).toMatchObject({ coverUrl: oldUrl, coverPath: cached.path });
+        expect(await readImage(cached.path)).toMatchObject({ bytes: jpeg });
+      }
+      await enrichAlbum(db, album.id);
+      const replaced = await saved();
+      expect(replaced.coverUrl).toBe(newUrl);
+      expect(replaced.coverPath).not.toBe(cached.path);
+      expect(await readImage(replaced.coverPath!)).toMatchObject({ bytes: jpeg });
+      expect(download.mock.calls).toEqual([[newUrl], [newUrl], [newUrl]]);
     } finally {
       await rm(media, { recursive: true, force: true });
     }
@@ -497,6 +532,26 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     const remaining = await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id));
     expect(remaining).toHaveLength(7);
     expect(remaining).toEqual(expect.arrayContaining([...links.slice(0, 5), ...links.slice(7)]));
+  });
+
+  it("keeps audio tags when MusicBrainz matches protected links and uses free slots for Discogs", async () => {
+    const { db, album, artist } = await seedAlbum({ mbid, releaseDate: "1999", lockedFields: { coverPath: true } });
+    const sources = ["manual", "wordpress_import", "manual", "wordpress_import", "manual", "discogs_effnet"];
+    const names = sources.map(() => "Test genre " + randomUUID());
+    const discogsName = "Discogs genre " + randomUUID();
+    genreNames.push(...names, discogsName);
+    const rows = await db.insert(genres).values(names.map((name) => ({ name, slug: randomUUID() }))).returning();
+    const links = rows.map(({ id }, index) => ({ albumId: album.id, genreId: id, weight: 1, source: sources[index] }));
+    await db.insert(albumGenres).values(links);
+    vi.stubEnv("DISCOGS_TOKEN", "discogs-test");
+    mockHttp((url) => url.hostname === "api.discogs.com"
+      ? { results: [{ id: 101, title: `${artist.name} - ${album.title}`, style: [discogsName] }] }
+      : { ...group(artist.name, album.title), genres: names.slice(0, 5).map((name) => ({ name, count: 1 })) });
+
+    await enrichAlbum(db, album.id);
+    const remaining = await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id));
+    expect(remaining).toHaveLength(7);
+    expect(remaining).toEqual(expect.arrayContaining([...links, expect.objectContaining({ source: "discogs" })]));
   });
 
   it("caches successful empty discovery for seven days but retries provider failures", async () => {

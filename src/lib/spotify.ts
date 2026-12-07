@@ -392,11 +392,17 @@ export class SpotifyClient {
     const album = await this.apiRequest<AlbumResponse>(path, "GET", true);
     if (!album) throw new SpotifyError("Spotify album is unavailable.", 502);
     let page = album.tracks ?? await this.apiRequest<SpotifyPage<SpotifyTrack>>(`${path}/tracks?limit=50`, "GET", true);
-    const tracks = [...(page?.items ?? [])];
-    while (page?.next && page.items.length) {
-      const offset = page.offset + page.items.length;
+    const tracks: SpotifyTrack[] = [];
+    let offset = 0;
+    while (page) {
+      const nextOffset = page.offset + page.items.length;
+      if (page.offset !== offset || (page.next && nextOffset <= offset)) {
+        throw new SpotifyError("Spotify returned an invalid album tracks offset. Retry the request.", 502);
+      }
+      tracks.push(...page.items);
+      if (!page.next) break;
+      offset = nextOffset;
       page = await this.apiRequest<SpotifyPage<SpotifyTrack>>(`${path}/tracks?limit=50&offset=${offset}`, "GET", true);
-      if (page) tracks.push(...page.items);
     }
     return { ...album, tracks };
   }

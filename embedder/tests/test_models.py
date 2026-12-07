@@ -1,5 +1,6 @@
 import json
 import os
+from threading import Event
 from unittest.mock import Mock
 
 import numpy as np
@@ -86,6 +87,12 @@ def album_worker(*args):
 def text_worker(*args):
     install_fake_models()
     models._run_text(*args)
+
+
+def stalled_worker(connection, *_args):
+    with connection:
+        connection.send(("loaded", ("test",)))
+        Event().wait(60)
 
 
 @pytest.fixture
@@ -189,6 +196,31 @@ def test_failed_text_worker_is_reaped_and_next_request_restarts_it(model_runtime
     assert events()[-1][0] != text_pid
 
 
+@pytest.mark.parametrize("kind", ["album", "text"])
+def test_stalled_worker_times_out_and_is_reaped(monkeypatch, kind):
+    manager = models.Models(Settings("unused"))
+    monkeypatch.setattr(models, f"_run_{kind}", stalled_worker)
+    monkeypatch.setattr(models, f"{kind.upper()}_TIMEOUT_SECONDS", 0.2)
+    start = manager._start_worker
+    pids = []
+
+    def record_pid(*args):
+        process, connection = start(*args)
+        pids.append(process.pid)
+        return process, connection
+
+    monkeypatch.setattr(manager, "_start_worker", record_pid)
+    with pytest.raises(TimeoutError, match="Model worker timed out"):
+        if kind == "album":
+            manager.embed_album([pcm([1, 0])])
+        else:
+            manager.embed_text("stall")
+    assert len(pids) == 1
+    assert_reaped(pids[0])
+    assert not manager.loaded_models
+    assert manager._text_worker is None
+
+
 def test_effnet_pools_both_outputs_across_batches(monkeypatch):
     monkeypatch.setattr(models, "_resample", lambda audio, rate: audio)
     net = object.__new__(models.EffNetEmbedder)
@@ -241,6 +273,7 @@ def test_effnet_predictions_rank_deduplicate_and_cap(monkeypatch):
     assert models.genre_key(" Ｒ＆Ｂ ") == "r b"
     assert models.genre_key("Drum ’n’ Bass") == "drum and bass"
     assert models.genre_key("Électro") == "électro"
+    assert models.genre_key("Ώͅ") == models.genre_key("ῴ")
 
 
 @pytest.mark.parametrize("score,expected", [(0.079, []), (0.08, ["house"]), (0.149, ["house"]), (0.15, ["house", "techno"])])

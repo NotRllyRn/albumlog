@@ -24,19 +24,20 @@ export async function searchRelease(artist: string, title: string) {
   url.search = new URLSearchParams({ type: "release", artist, release_title: title, per_page: "10" }).toString();
   const response = await fetchProvider(url, { Authorization: authorization, "User-Agent": "albumlog/0.1" });
   const { results } = await providerJson<{ results?: Release[] }>(response);
+  const expected = `${artist} - ${title}`;
   const matches = Array.isArray(results)
-    ? results.filter((item) => {
+    ? results.flatMap((item) => {
       const resultTitle = providerText(item?.title);
-      return resultTitle && Number.isSafeInteger(item.id) && item.id! > 0 &&
-        (matchesName(resultTitle, `${artist} - ${title}`) ||
-          matchesName(withoutArtistNumber(resultTitle), `${artist} - ${title}`));
+      if (!resultTitle || !Number.isSafeInteger(item.id) || item.id! <= 0) return [];
+      const exact = matchesName(resultTitle, expected);
+      return exact || matchesName(withoutArtistNumber(resultTitle), expected) ? [{ item, exact }] : [];
     })
     : [];
   if (!matches.length) return null;
-  // Discogs indexes editions individually, so prefer the earliest dated match.
   const year = (item: Release) => releaseDate(item.year)?.length === 4 ? Number(item.year) : undefined;
-  matches.sort((left, right) => (year(left) ?? Infinity) - (year(right) ?? Infinity));
-  const item = matches[0];
+  matches.sort((left, right) => Number(right.exact) - Number(left.exact) ||
+    (year(left.item) ?? Infinity) - (year(right.item) ?? Infinity));
+  const { item } = matches[0];
   return {
     discogsId: String(item.id),
     releaseYear: year(item),

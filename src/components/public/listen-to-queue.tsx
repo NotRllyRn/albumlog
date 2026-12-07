@@ -110,7 +110,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
           albums: [...merged.values()],
           total: body.total,
           page: body.page,
-          hasMore: body.hasMore && merged.size > current.albums.length,
+          hasMore: body.hasMore,
         };
       });
     } catch {

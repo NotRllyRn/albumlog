@@ -1,7 +1,7 @@
 "use client";
 
 import { Dices, Search, SlidersHorizontal, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { AlbumDialog } from "@/components/public/album-dialog";
 import { ActiveChips, FilterDrawer, activeChips } from "@/components/public/catalog-filters";
@@ -48,6 +48,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   const [shownAlbums, setShownAlbums] = useState(data.albums);
   const searchInput = useRef<HTMLInputElement>(null);
   const pickTimer = useRef<number>(0);
+  const moreRequest = useRef<AbortController | null>(null);
 
   const key = filtersToParams(filters).toString();
   const loading = key !== loadedKey && failure?.key !== key;
@@ -79,7 +80,9 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
       .then(async (response) => {
         if (response.status === 400) throw new Error("Those filters don't fit together. Check that each range starts before it ends.");
         if (!response.ok) throw new Error("The crate didn't load. Try again in a moment.");
-        setData(await response.json());
+        const next: CatalogPage = await response.json();
+        if (controller.signal.aborted) return;
+        setData(next);
         setLoadedKey(key);
         setFailure(null);
       })
@@ -88,6 +91,8 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
       });
     return () => controller.abort();
   }, [key, loadedKey]);
+
+  useLayoutEffect(() => () => moreRequest.current?.abort(), [key]);
 
   // Keep the address bar shareable: filters plus the open album.
   useEffect(() => {
@@ -173,17 +178,26 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   }
 
   async function loadMore() {
+    if (key !== loadedKey || (moreRequest.current && !moreRequest.current.signal.aborted)) return;
+    const controller = new AbortController();
+    moreRequest.current = controller;
+    const { signal } = controller;
     setLoadingMore(true);
+    setFailure(null);
     try {
-      const response = await fetch(catalogUrl(key, { limit: catalogPageSize, page: data.page + 1 }));
+      const response = await fetch(catalogUrl(key, { limit: catalogPageSize, page: data.page + 1 }), { signal });
       if (!response.ok) throw new Error();
       const next: CatalogPage = await response.json();
+      if (signal.aborted) return;
       const seen = new Set(albums.map(({ id }) => id));
       setData({ ...next, albums: [...albums, ...next.albums.filter(({ id }) => !seen.has(id))] });
     } catch {
-      setFailure({ key, message: "More records didn't load. Try again." });
+      if (!signal.aborted) setFailure({ key, message: "More records didn't load. Try again." });
     } finally {
-      setLoadingMore(false);
+      if (moreRequest.current === controller) {
+        moreRequest.current = null;
+        setLoadingMore(false);
+      }
     }
   }
 
@@ -282,7 +296,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
             <button type="button" className="btn-secondary" onClick={() => update({ ...drawerDefaults, q: "" })}>Reset search and filters</button>
           </div>
         )}
-        {albums.length < data.total && !loading && (
+        {albums.length < data.total && key === loadedKey && (
           <div className="load-more">
             <button type="button" className="btn-secondary" onClick={loadMore} disabled={loadingMore}>
               {loadingMore ? "Loading…" : `Show more records (${data.total - albums.length} left)`}

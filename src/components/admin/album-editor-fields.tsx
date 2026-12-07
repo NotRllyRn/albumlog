@@ -88,7 +88,10 @@ export function RatingField({ rating, onChange }: { rating: number | null; onCha
         <Input
           type="number" id="rating-number" min={0} max={100} step={1} placeholder="–"
           value={rating ?? ""} className="h-11 w-20 font-mono tabular-nums"
-          onChange={(event) => onChange(event.target.value === "" ? null : Number(event.target.value))}
+          onChange={(event) => {
+            const { value, validity } = event.currentTarget;
+            if (!validity.badInput) onChange(value === "" ? null : Number(value));
+          }}
         />
         <span className="font-mono text-muted-foreground">/ 100</span>
       </div>

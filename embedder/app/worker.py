@@ -58,7 +58,7 @@ SELECT albums.title, coalesce(
     (SELECT artists.name FROM album_artists
      JOIN artists ON artists.id = album_artists.artist_id
      WHERE album_artists.album_id = albums.id
-     ORDER BY album_artists.position, artists.id LIMIT 1),
+     ORDER BY (album_artists.role = 'primary') DESC, album_artists.position, artists.id LIMIT 1),
     ''
 ) AS artist
 FROM albums WHERE albums.id = %s
@@ -81,7 +81,8 @@ WHERE id = %s
 
 GENRE_STATE = """
 SELECT NOT COALESCE((locked_fields->>'genres')::boolean, false) AS unlocked,
-       (SELECT count(*) FROM album_genres WHERE album_id = albums.id) AS genre_count
+       (SELECT count(*) FROM album_genres WHERE album_id = albums.id
+        AND source IN ('musicbrainz', 'discogs', 'lastfm', 'discogs_effnet')) AS genre_count
 FROM albums WHERE id = %s
 """
 
@@ -126,13 +127,16 @@ def save_audio_genres(conn, album_id: UUID, predictions: list[tuple[str, float]]
     settings = conn.execute(CANONICAL_GENRES).fetchone()
     names = settings["names"] if settings else None
     canonical = {genre_key(name): name for name in names if isinstance(name, str)} if isinstance(names, list) else {}
-    inserted = 0
+    candidates = {}
     for style, score in predictions:
         key = genre_key(style)
         base_slug = key.replace(" ", "-")[:230].rstrip("-")
         if not base_slug or not isfinite(score):
             continue
-        name = canonical.get(key, style)
+        candidates.setdefault(key, (base_slug, canonical.get(key, style), score))
+
+    resolved = {}
+    for key, (base_slug, name, _) in sorted(candidates.items(), key=lambda item: (item[1][0], item[0])):
         genre = conn.execute(FIND_GENRE_NAME, (name,)).fetchone()
         if genre is None:
             for suffix in count(1):
@@ -143,7 +147,11 @@ def save_audio_genres(conn, album_id: UUID, predictions: list[tuple[str, float]]
                 genre = conn.execute(FIND_GENRE_SLUG, (slug,)).fetchone()
                 if genre is not None and genre_key(genre["name"]) == key:
                     break
-        inserted += conn.execute(INSERT_ALBUM_GENRE, (album_id, genre["id"], round(score, 4))).rowcount
+        resolved[key] = genre["id"]
+
+    inserted = 0
+    for key, (_, _, score) in candidates.items():
+        inserted += conn.execute(INSERT_ALBUM_GENRE, (album_id, resolved[key], round(score, 4))).rowcount
         if inserted >= limit:
             break
     if inserted:

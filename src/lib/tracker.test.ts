@@ -113,6 +113,8 @@ describe("album playback qualification", () => {
     expect(qualifiesForAlbumTracking(playback)).toBe(true);
     expect(qualifiesForAlbumTracking({ ...playback, context: { type: "album", uri: "spotify:album:uri" } })).toBe(false);
     expect(qualifiesForAlbumTracking({ ...playback, is_playing: false })).toBe(false);
+    expect(qualifiesForAlbumTracking({ ...playback, shuffle_state: undefined })).toBe(false);
+    expect(qualifiesForAlbumTracking({ ...playback, progress_ms: 240_001 })).toBe(false);
   });
 });
 
@@ -281,6 +283,51 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     expect(await getNowPlaying(now)).toMatchObject({
       isPlaying: true, isAlbumListening: false, track: { spotifyTrackId: autoplay.tracks[0].id },
     });
+  });
+
+  it.each([
+    { elapsed: 40_500, qualified: true, listens: 1 },
+    { elapsed: 35_500, qualified: true, listens: 0 },
+    { elapsed: 40_500, qualified: false, listens: 1 },
+    { elapsed: 35_500, qualified: false, listens: 0 },
+  ])("credits a short outro only when timing fits (switch $qualified, $elapsed ms)", async ({ elapsed, qualified, listens }) => {
+    const album = makeAlbum("prior-outro", 2);
+    album.tracks[0].duration_ms = 60_000;
+    album.tracks[1].duration_ms = 5_000;
+    const next = qualified ? makeAlbum("outro-next", 1) : album;
+    servePlayback(album);
+    await observe(current(album, 1, 25_000));
+    const row = await albumRow(album.id);
+    await db.insert(tracks).values(album.tracks.map((item) => ({
+      albumId: row.id, trackNumber: item.track_number, title: item.name, spotifyId: item.id, durationMs: item.duration_ms,
+    })));
+
+    expect(await observe(current(next, 1, 500), elapsed)).toMatchObject({ completedListens: listens });
+    expect(await albumRow(album.id)).toMatchObject({ listenCount: listens });
+    expect(await db.select().from(listenEvents)).toMatchObject(listens ? [{ albumId: row.id, tracksPlayed: 2, totalTracks: 2 }] : []);
+  });
+
+  it("sanitizes Spotify strings and skips tracking progress beyond the item duration", async () => {
+    const album = makeAlbum("nul\0-album", 1);
+    album.name = "Nul\0 Album";
+    album.artists = [{ id: "artist\0-id", name: "Nul\0 Artist" }];
+    album.tracks[0].name = "Nul\0 Track";
+    album.tracks[0].artists = album.artists;
+    servePlayback(album);
+
+    expect(await observe(current(album, 1, 2_000_000))).toEqual({ isPlaying: true, completedListens: 0 });
+    expect(await db.select().from(albums)).toEqual([]);
+    expect(await db.select().from(playbackState)).toMatchObject([{
+      positionMs: null, trackSpotifyId: "nul-album-track-1",
+    }]);
+
+    await observe(current(album, 1, 10_000));
+    expect(await albumRow("nul-album")).toMatchObject({ title: "Nul Album", listenCount: 0 });
+    expect(await db.select().from(artists)).toMatchObject([{ spotifyId: "artist-id", name: "Nul Artist" }]);
+    expect(await db.select().from(inProgressTracks)).toMatchObject([{ trackSpotifyId: "nul-album-track-1", playedMs: 10_000 }]);
+    expect(await db.select().from(appSettings).where(eq(appSettings.key, "live_playback"))).toMatchObject([{
+      value: { trackTitle: "Nul Track", albumTitle: "Nul Album", artistName: "Nul Artist" },
+    }]);
   });
 
   it.each([

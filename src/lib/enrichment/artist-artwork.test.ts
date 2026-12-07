@@ -67,25 +67,41 @@ it("selects an exact Spotify artist from search and rejects ambiguous names", as
   await expect(findSpotifyArtistArtwork(artist, spotify)).rejects.toMatchObject({ status: 409 });
 });
 
-it.each([
-  { credits: [{ id: "headliner", name: "Headliner" }] },
-  { credits: [{ id: "guest1", name: "Guest" }, { id: "guest2", name: "GUEST" }] },
-])("skips linked albums without a unique matching Spotify artist", async ({ credits }) => {
+it("uses search when an album has no matching Spotify credits", async () => {
   const artist = { name: " Guest ", spotifyId: null };
   const spotify = {
     getAlbum: vi.fn(async () => ({
-      id: "album", name: "Album", album_type: "album" as const, artists: credits,
+      id: "album", name: "Album", album_type: "album" as const, artists: [{ id: "headliner", name: "Headliner" }],
       images: [], total_tracks: 0, tracks: [],
     })),
     getArtist: vi.fn(async () => ({ images: [{ url: original }] })),
-    searchArtists: vi.fn(async () => []),
+    searchArtists: vi.fn(async () => [{ id: "guest", name: "Guest", images: [{ url: replacement }] }]),
   };
-  expect(await resolveSpotifyArtistArtwork(artist, spotify, ["album"])).toEqual({ spotifyId: null, imageUrl: null });
+  expect(await resolveSpotifyArtistArtwork(artist, spotify, ["album"])).toEqual({ spotifyId: "guest", imageUrl: replacement });
   expect(spotify.getArtist).not.toHaveBeenCalled();
   expect(spotify.searchArtists).toHaveBeenCalledExactlyOnceWith("Guest");
 });
 
+it("leaves same-name album credits unresolved even when Spotify search returns one artist", async () => {
+  const spotify = {
+    getAlbum: vi.fn(async () => ({
+      id: "album", name: "Album", album_type: "album" as const,
+      artists: [{ id: "headliner", name: "Shared Name" }, { id: "guest", name: "SHARED NAME" }],
+      images: [], total_tracks: 0, tracks: [],
+    })),
+    getArtist: vi.fn(async () => ({ images: [{ url: original }] })),
+    searchArtists: vi.fn(async () => [{ id: "headliner", name: "Shared Name", images: [{ url: original }] }]),
+  };
+  expect(await resolveSpotifyArtistArtwork({ name: "Shared Name", spotifyId: null }, spotify, ["album", "other"]))
+    .toEqual({ spotifyId: null, imageUrl: null });
+  expect(spotify.getAlbum).toHaveBeenCalledExactlyOnceWith("album");
+  expect(spotify.getArtist).not.toHaveBeenCalled();
+  expect(spotify.searchArtists).not.toHaveBeenCalled();
+});
+
 const testDatabaseUrl = process.env.ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL;
+const cursorKey = "artist_artwork_scan_cursor";
+const scheduledCheck = and(eq(jobs.type, "check_artist_artwork"), sql`${jobs.payload}->'scheduled' = 'true'::jsonb`);
 describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
   const startedAt = new Date();
   const artistIds: string[] = [];
@@ -113,6 +129,7 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
         await db.delete(appSettings).where(inArray(appSettings.key, artistIds.map((id) => "spotify_artwork:" + id)));
       }
       await db.delete(jobs).where(and(eq(jobs.type, "check_artist_artwork"), gte(jobs.createdAt, startedAt)));
+      await db.delete(appSettings).where(eq(appSettings.key, cursorKey));
     } finally {
       await pool.end();
       vi.unstubAllEnvs();
@@ -173,6 +190,23 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
       expect(saved).toMatchObject({
         imagePath, imageUrl: replacement, spotifyId: "resolvedArtist", pendingImageUrl: null, pendingImageDetectedAt: null,
       });
+    });
+
+    it("discards album-derived artwork when the source album loses its Spotify ID", async () => {
+      const { db } = connection();
+      const artist = await seedArtist({ spotifyId: null, imageUrl: null });
+      const album = await linkReviewedAlbum(artist.id);
+      const resolveArtwork = async () => ({
+        imageUrl: replacement, spotifyId: "resolvedArtist", albumSpotifyId: album.spotifyId!,
+      });
+      const storeRemoteImage = async () => {
+        await db.update(albums).set({ spotifyId: null }).where(eq(albums.id, album.id));
+        return imagePath;
+      };
+      await backfillMissingArtistArtwork(db, { requestDelayMs, resolveArtwork, storeRemoteImage });
+
+      const [saved] = await db.select().from(artists).where(eq(artists.id, artist.id));
+      expect(saved).toMatchObject({ imageUrl: null, imagePath: null, spotifyId: null });
     });
 
     it("records misses, skips them during cooldown and retries them after expiry", async () => {
@@ -294,11 +328,15 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
         ? vi.spyOn(SpotifyClient.prototype, "getAlbum").mockRejectedValueOnce(rateLimit)
           .mockResolvedValue(spotifyAlbum(album.spotifyId!, [{ id: "newSpotifyId", name: artist.name }]))
         : vi.spyOn(SpotifyClient.prototype, "getArtist").mockRejectedValueOnce(rateLimit).mockResolvedValue({ images: [] });
-      const checkJobs = and(eq(jobs.type, "check_artist_artwork"), gte(jobs.createdAt, new Date()));
+      const checkJobs = and(scheduledCheck, gte(jobs.createdAt, new Date()));
       try {
+        await checkArtistArtworkUpdates(db, async () => null);
         await expect(runDailyArtistArtworkCheck(db)).rejects.toBe(rateLimit);
         const [failed] = await db.select().from(jobs).where(checkJobs);
         expect(failed).toMatchObject({ status: "failed", runAfter: new Date(retryAt) });
+        expect(await db.select().from(appSettings).where(eq(appSettings.key, cursorKey))).toMatchObject([{
+          value: { stage: stage === "artwork" ? "artwork" : "spotifyId", artistId: artist.id },
+        }]);
         expect(await runDailyArtistArtworkCheck(db)).toBeUndefined();
         expect(lookup).toHaveBeenCalledTimes(1);
 
@@ -306,8 +344,10 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
         expect(await runDailyArtistArtworkCheck(db)).toMatchObject({ failed: 0 });
         expect(lookup).toHaveBeenCalledTimes(2);
         expect(await db.$count(jobs, and(checkJobs, eq(jobs.status, "completed")))).toBe(1);
+        expect(await db.$count(appSettings, eq(appSettings.key, cursorKey))).toBe(0);
       } finally {
         await db.delete(jobs).where(checkJobs);
+        await db.delete(appSettings).where(eq(appSettings.key, cursorKey));
       }
     });
 
@@ -327,6 +367,22 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
       expect(saved).toMatchObject({ spotifyId: "resolvedArtist", imageUrl: original });
       const [skipped] = await db.select().from(artists).where(eq(artists.id, unlinked.id));
       expect(skipped.spotifyId).toBeNull();
+    });
+
+    it.each(["unlink", "change Spotify ID"])("rechecks the source album after a concurrent %s", async (edit) => {
+      const { db } = connection();
+      const artist = await seedArtist({ spotifyId: null });
+      const album = await linkReviewedAlbum(artist.id);
+      const getAlbum = vi.fn(async (id: string) => {
+        if (edit === "unlink") await db.delete(albumArtists).where(eq(albumArtists.albumId, album.id));
+        else await db.update(albums).set({ spotifyId: "differentAlbum" }).where(eq(albums.id, album.id));
+        return spotifyAlbum(id, [{ id: "resolvedArtist", name: artist.name }]);
+      });
+      await backfillMissingArtistSpotifyIds(db, { requestDelayMs, spotify: { getAlbum } });
+
+      expect(getAlbum).toHaveBeenCalledExactlyOnceWith(album.spotifyId);
+      const [saved] = await db.select().from(artists).where(eq(artists.id, artist.id));
+      expect(saved.spotifyId).toBeNull();
     });
 
     it("cools down Spotify ID misses and duplicate IDs while saving other artists", async () => {
@@ -442,7 +498,7 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
   it("runs one all-artist scan per day even with concurrent scheduler calls", async () => {
     const { db } = connection();
     await db.update(jobs).set({ updatedAt: new Date(Date.now() - 25 * 60 * 60 * 1_000) })
-      .where(and(eq(jobs.type, "check_artist_artwork"), sql`not (${jobs.payload} ? 'artistId')`, gte(jobs.createdAt, startedAt)));
+      .where(and(scheduledCheck, gte(jobs.createdAt, startedAt)));
 
     const fetch = vi.fn(async () => null);
     const results = await Promise.all([runDailyArtistArtworkCheck(db, fetch), runDailyArtistArtworkCheck(db, fetch)]);
@@ -451,5 +507,39 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
     fetch.mockClear();
     expect(await runDailyArtistArtworkCheck(db, fetch)).toBeUndefined();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("resumes a rate-limited scheduled scan at the same artist even after a manual check", async () => {
+    const { db } = connection();
+    const checkJobs = and(scheduledCheck, gte(jobs.createdAt, startedAt));
+    await db.update(jobs).set({ updatedAt: sql`now() - interval '25 hours'` }).where(checkJobs);
+    const catalog = [await seedArtist(), await seedArtist(), await seedArtist()].sort((a, b) => a.id.localeCompare(b.id));
+    const [first, limited, last] = catalog;
+    const retryAt = Date.now() + 60_000;
+    const rateLimit = new SpotifyError("Try later.", 429, retryAt);
+    let limitedOnce = false;
+    const fetch = vi.fn(async (id: string) => {
+      if (id === limited.spotifyId && !limitedOnce) {
+        limitedOnce = true;
+        throw rateLimit;
+      }
+      return original;
+    });
+    const queried = () => fetch.mock.calls.map(([id]) => id).filter((id) => catalog.some(({ spotifyId }) => id === spotifyId));
+    await expect(runDailyArtistArtworkCheck(db, fetch)).rejects.toBe(rateLimit);
+    expect(queried()).toEqual([first.spotifyId, limited.spotifyId]);
+    expect(await db.select().from(appSettings).where(eq(appSettings.key, cursorKey))).toMatchObject([{
+      value: { stage: "scan", artistId: limited.id },
+    }]);
+
+    fetch.mockClear();
+    await checkArtistArtworkUpdates(db, async () => original);
+    expect(await runDailyArtistArtworkCheck(db, fetch)).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+    await db.update(jobs).set({ runAfter: sql`now() - interval '1 second'` })
+      .where(and(checkJobs, eq(jobs.status, "failed")));
+    await runDailyArtistArtworkCheck(db, fetch);
+    expect(queried()).toEqual([limited.spotifyId, last.spotifyId]);
+    expect(await db.$count(appSettings, eq(appSettings.key, cursorKey))).toBe(0);
   });
 });

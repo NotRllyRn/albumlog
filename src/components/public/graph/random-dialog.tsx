@@ -17,8 +17,9 @@ type Scope = "all" | "near";
 async function pickNear(album: GraphAlbum, mode: Mode, focus: number, signal: AbortSignal) {
   const response = await fetch(`/api/listen-to?nearAlbumId=${album.id}&mode=${mode}`, { signal, cache: "no-store" });
   if (!response.ok) throw new Error();
-  const { matches: pool } = await response.json() as { matches: Json<NonNullable<Awaited<ReturnType<typeof getNearbyListenTo>>>> };
-  const weights = pool.map(({ similarity }, rank) => popularityWeight(rank, pool.length, focus) * (0.2 + Math.max(0, similarity)));
+  const { matches } = await response.json() as { matches: Json<NonNullable<Awaited<ReturnType<typeof getNearbyListenTo>>>> };
+  const pool = matches.filter(({ similarity }) => similarity > 0);
+  const weights = pool.map(({ similarity }, rank) => popularityWeight(rank, pool.length, focus) * (0.2 + similarity));
   let draw = Math.random() * weights.reduce((sum, weight) => sum + weight, 0);
   const chosen = pool.find((_, index) => (draw -= weights[index]) < 0) ?? pool.at(-1);
   return { album: chosen?.album ?? null, poolSize: pool.length };

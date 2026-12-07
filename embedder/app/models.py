@@ -30,6 +30,8 @@ EFFNET_SHA256 = "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43
 CLAP_ID = "laion/larger_clap_music"
 CLAP_REVISION = "a0b4534a14f58e20944452dff00a22a06ce629d1"
 SPAWN = get_context("spawn")
+ALBUM_TIMEOUT_SECONDS = 600
+TEXT_TIMEOUT_SECONDS = 60
 
 
 EFFNET_CLASSES = tuple(json.loads(Path(__file__).with_name("discogs_effnet_classes.json").read_text(encoding="utf-8")))
@@ -43,8 +45,9 @@ class AlbumEmbedding:
 
 
 def genre_key(name: str) -> str:
-    normalized = normalize("NFKC", name).lower()
+    normalized = normalize("NFKD", normalize("NFKC", name).lower())
     key = " ".join("".join(char if category(char)[0] in "LMN" else " " for char in normalized).split())
+    key = normalize("NFC", key)
     if key in {"rnb", "r n b", "r and b"}:
         return "r b"
     if key in {"drum bass", "drum n bass"}:
@@ -300,10 +303,15 @@ class Models:
             child.close()
         return process, parent
 
-    def _receive(self, connection: Connection):
+    def _receive(self, connection: Connection, timeout: float):
+        deadline = monotonic() + timeout
         while True:
             try:
+                if not connection.poll(max(0, deadline - monotonic())):
+                    raise TimeoutError("Model worker timed out before returning an embedding")
                 kind, value = connection.recv()
+            except TimeoutError:
+                raise
             except (EOFError, OSError) as exc:
                 raise RuntimeError("Model worker exited before returning an embedding") from exc
             if kind == "loaded":
@@ -339,7 +347,7 @@ class Models:
             self._unload_text()
             process, connection = self._start_worker(_run_album, clips)
             try:
-                result = self._receive(connection)
+                result = self._receive(connection, ALBUM_TIMEOUT_SECONDS)
                 process.join(timeout=5)
                 return result
             finally:
@@ -357,7 +365,7 @@ class Models:
             _, connection = self._text_worker
             try:
                 connection.send(query)
-                result = self._receive(connection)
+                result = self._receive(connection, TEXT_TIMEOUT_SECONDS)
             except BaseException:
                 self._unload_text()
                 raise

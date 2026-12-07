@@ -321,7 +321,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
               <div id="links-threshold-panel" className="links-pop" role="region" aria-label="Graph links and forces">
                 <div className="links-pop-head">
                   <label htmlFor="links-threshold-range" className="links-pop-label">Min similarity</label>
-                  <span className="links-pop-value num">{minPct === 0 ? "All" : `≥ ${minPct}%`}</span>
+                  <span className="links-pop-value num">≥ {minPct}%</span>
                 </div>
                 <input
                   id="links-threshold-range"
@@ -331,7 +331,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                   max={99}
                   step={1}
                   value={minPct}
-                  aria-valuetext={minPct === 0 ? "All links" : `At least ${minPct} percent similarity`}
+                  aria-valuetext={`At least ${minPct} percent similarity`}
                   style={{ "--fill": `${(minPct / 99) * 100}%` } as React.CSSProperties}
                   onChange={(event) => {
                     setMinSimilarity(Number(event.target.value) / 100);

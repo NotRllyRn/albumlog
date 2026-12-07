@@ -1,7 +1,10 @@
+import os
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import psycopg
 import pytest
+from psycopg.rows import dict_row
 
 from embedder.app import previews, worker
 from embedder.app.config import Settings
@@ -123,17 +126,44 @@ def test_audio_genres_skip_empty_keys_and_nonfinite_weights(queue):
     assert statements[-1] == (worker.CANONICAL_GENRES, ())
 
 
-@pytest.mark.parametrize("job_status", [None, "pending", "running", "completed"])
-def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
-    import os
+def test_audio_genres_resolve_rows_in_slug_order(queue):
+    consumer, _, statements, results, _, _ = queue
+    results[worker.GENRE_STATE] = {"unlocked": True, "genre_count": 0}
+    results[worker.INSERT_GENRE] = {"id": uuid4()}
+    consumer.models.embed_album_with_genres.return_value.genres = [("Techno", 0.9), ("House", 0.6)]
+    assert consumer.process_next()
+    assert [args for sql, args in statements if sql == worker.INSERT_GENRE] == [
+        ("house", "House"), ("techno", "Techno"),
+    ]
 
-    import psycopg
-    from psycopg.rows import dict_row
 
+@pytest.fixture
+def postgres_url():
     url = os.environ.get("ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL")
     if not url:
         pytest.skip("Requires migrated PostgreSQL")
-    with psycopg.connect(url, row_factory=dict_row, client_encoding="UTF8") as conn, conn.transaction(force_rollback=True):
+    return url
+
+
+def test_fetch_album_prefers_primary_credit(postgres_url):
+    with psycopg.connect(postgres_url, row_factory=dict_row) as conn, conn.transaction(force_rollback=True):
+        album_id = conn.execute(
+            "INSERT INTO albums (slug, title) VALUES (%s, 'Test Album') RETURNING id", (str(uuid4()),),
+        ).fetchone()["id"]
+        for position, role, name in [(0, "guest", "Guest"), (1, "primary", "Primary")]:
+            artist_id = conn.execute(
+                "INSERT INTO artists (slug, name) VALUES (%s, %s) RETURNING id", (str(uuid4()), name),
+            ).fetchone()["id"]
+            conn.execute(
+                "INSERT INTO album_artists (album_id, artist_id, position, role) VALUES (%s, %s, %s, %s)",
+                (album_id, artist_id, position, role),
+            )
+        assert conn.execute(worker.FETCH_ALBUM, (album_id,)).fetchone()["artist"] == "Primary"
+
+
+@pytest.mark.parametrize("job_status", [None, "pending", "running", "completed"])
+def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(postgres_url, job_status):
+    with psycopg.connect(postgres_url, row_factory=dict_row) as conn, conn.transaction(force_rollback=True):
         album_id = conn.execute(
             "INSERT INTO albums (slug, title) VALUES (%s, 'Test Album') RETURNING id", (str(uuid4()),),
         ).fetchone()["id"]
@@ -154,7 +184,12 @@ def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
             "INSERT INTO album_genres (album_id, genre_id, source) VALUES (%s, %s, 'musicbrainz')",
             (album_id, genre_id),
         )
-        conn.execute("INSERT INTO genres (slug, name) VALUES (%s, 'Manual Genre')", (collision_slug,))
+        manual_id = conn.execute(
+            "INSERT INTO genres (slug, name) VALUES (%s, 'Manual Genre') RETURNING id", (collision_slug,),
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO album_genres (album_id, genre_id, source) VALUES (%s, %s, 'manual')", (album_id, manual_id),
+        )
         if job_status:
             conn.execute(
                 """INSERT INTO jobs (type, status, payload)
@@ -175,6 +210,7 @@ def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
         ).fetchall()
         assert rows == [
             {"slug": collision_slug + "-2", "name": audio_style, "source": "discogs_effnet", "weight": pytest.approx(0.2223)},
+            {"slug": collision_slug, "name": "Manual Genre", "source": "manual", "weight": 1},
             {"slug": "test-" + slug, "name": style.upper(), "source": "musicbrainz", "weight": 1},
         ]
         statuses = [row["status"] for row in conn.execute(pending, (str(album_id),))]

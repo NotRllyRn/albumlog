@@ -58,7 +58,7 @@ function introSlides(data: RecapData | null, close: () => void): Slide[] {
           {summary ? <p className="rc-big num rc-rise">{integer.format(summary.totalAlbums)}</p> : <div className="rc-disc rc-rise" />}
           <h2 className="rc-h rc-rise rc-d1">{summary ? <>albums, played <em>front to back</em>.</> : <>A crate of albums, played <em>front to back</em>.</>}</h2>
           <p className="rc-p rc-rise rc-d2">
-            Every record is logged from Spotify, rated out of ten, and filed here
+            Every record is logged from Spotify, rated out of 100, and filed here
             {summary ? ` alongside ${plural(summary.totalArtists, "artist")}` : ""}.
           </p>
         </>

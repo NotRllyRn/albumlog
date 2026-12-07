@@ -127,6 +127,19 @@ describe.skipIf(!dbUrl)("Spotify liked track sync", () => {
     expect(await db.select().from(appSettings).where(eq(appSettings.key, stateKey))).toEqual([]);
   });
 
+  it.each([saved("third"), saved("first", newer)])("rejects a changed head with the same total (%j)", async (changed) => {
+    const { db } = database;
+    await db.update(tracks).set({ spotifyLiked: true }).where(eq(tracks.spotifyId, "third"));
+    const filler = Array.from({ length: 49 }, (_, i) => saved(`other-${i}`));
+    spotify.getSavedTracks.mockResolvedValueOnce(page([saved("first"), ...filler], 0, 51))
+      .mockResolvedValueOnce(page([saved("unmatched")], 50, 51))
+      .mockResolvedValueOnce(page([changed, ...filler], 0, 51));
+
+    await expect(run()).rejects.toMatchObject({ status: 502 });
+    expect(await likedIds()).toEqual(["third"]);
+    expect(await db.select().from(appSettings).where(eq(appSettings.key, stateKey))).toEqual([]);
+  });
+
   it("clears unlikes when the library total drops", async () => {
     spotify.getSavedTracks.mockResolvedValueOnce(page([saved("first"), saved("third")]))
       .mockResolvedValueOnce(page([saved("third")]));

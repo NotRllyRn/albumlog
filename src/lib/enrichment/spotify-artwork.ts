@@ -4,12 +4,14 @@ import { getSpotifyClient, isSpotifyError, type SpotifyClient } from "@/lib/spot
 import { httpsUrl, providerText } from "./provider-utils";
 
 type ArtistIdentity = { spotifyId: string | null; name: string };
+type LinkedArtist = { spotifyId: string; albumSpotifyId: string };
+type ArtworkResolution = { imageUrl: string | null; spotifyId: string | null; albumSpotifyId?: string };
 
-export async function* linkedSpotifyArtistIds(
+export async function* linkedSpotifyArtistMatches(
   artist: ArtistIdentity,
   spotify: Pick<SpotifyClient, "getAlbum">,
   linkedAlbumSpotifyIds: string[],
-) {
+): AsyncGenerator<LinkedArtist | null> {
   const exactName = artist.name.trim().normalize("NFC").toLowerCase();
   for (const albumSpotifyId of linkedAlbumSpotifyIds.slice(0, 5)) {
     if (!/^[0-9a-z]+$/i.test(albumSpotifyId)) continue;
@@ -18,8 +20,13 @@ export async function* linkedSpotifyArtistIds(
       const matches = (album?.artists ?? []).filter((credit) =>
         providerText(credit?.name)?.normalize("NFC").toLowerCase() === exactName,
       );
+      if (matches.length > 1) {
+        // A collision makes name search unsafe even if it returns only one artist.
+        yield null;
+        return;
+      }
       const [match] = matches;
-      if (matches.length === 1 && match?.id && /^[0-9a-z]+$/i.test(match.id)) yield match.id;
+      if (match?.id && /^[0-9a-z]+$/i.test(match.id)) yield { spotifyId: match.id, albumSpotifyId };
     } catch (error) {
       if (isSpotifyError(error) && error.status === 404) continue;
       throw error;
@@ -51,7 +58,7 @@ export async function resolveSpotifyArtistArtwork(
   artist: ArtistIdentity,
   spotify: Pick<SpotifyClient, "getArtist" | "searchArtists"> & Partial<Pick<SpotifyClient, "getAlbum">> = getSpotifyClient(),
   linkedAlbumSpotifyIds: string[] = [],
-): Promise<{ imageUrl: string | null; spotifyId: string | null }> {
+): Promise<ArtworkResolution> {
   const lookupById = async (id: string) => {
     try {
       return { imageUrl: await fetchSpotifyArtistImage(id, spotify), spotifyId: id };
@@ -68,9 +75,10 @@ export async function resolveSpotifyArtistArtwork(
 
   // Prefer resolving the exact Spotify artist ID from the artist's linked albums instead of guessing by name.
   if (spotify.getAlbum && linkedAlbumSpotifyIds.length > 0) {
-    for await (const id of linkedSpotifyArtistIds(artist, { getAlbum: spotify.getAlbum.bind(spotify) }, linkedAlbumSpotifyIds)) {
-      const found = await lookupById(id);
-      if (found.imageUrl || found.spotifyId) return found;
+    for await (const match of linkedSpotifyArtistMatches(artist, { getAlbum: spotify.getAlbum.bind(spotify) }, linkedAlbumSpotifyIds)) {
+      if (!match) return { imageUrl: null, spotifyId: null };
+      const found = await lookupById(match.spotifyId);
+      if (found.spotifyId) return { ...found, albumSpotifyId: match.albumSpotifyId };
     }
   }
 

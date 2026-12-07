@@ -46,8 +46,9 @@ export function syncLikedTracks(
       }
     }
 
-    let page = await getPage(0);
-    const total = page.total;
+    const firstPage = await getPage(0);
+    let page = firstPage;
+    const total = firstPage.total;
     const full = forceFull || !previous || !(Date.now() - Date.parse(previous.lastFullSyncAt) < fullSyncIntervalMs)
       || total < previous.total;
     const cutoff = !full && previous.lastAddedAt ? Date.parse(previous.lastAddedAt) : -Infinity;
@@ -88,7 +89,12 @@ export function syncLikedTracks(
 
     if (full && offset > 0) {
       const head = await getPage(0);
-      if (head.offset !== 0 || head.total !== total) {
+      if (head.offset !== 0 || head.total !== total || !head.next || head.items.length !== firstPage.items.length ||
+          head.items.some(({ added_at, track }, index) => {
+            const original = firstPage.items[index];
+            return added_at !== original.added_at || track?.id !== original.track?.id ||
+              track?.linked_from?.id !== original.track?.linked_from?.id;
+          })) {
         throw new SpotifyError("Spotify saved tracks changed during pagination. Retry the sync.", 502);
       }
     }

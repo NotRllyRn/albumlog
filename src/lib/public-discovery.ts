@@ -1,4 +1,5 @@
 import { and, asc, avg, count, eq, inArray, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
@@ -7,7 +8,7 @@ import {
   albumSummaryFields, publicAlbum, publicArtistFields, publicGenreFields, queuedAlbum, withAlbumTaxonomy,
 } from "@/lib/public-albums";
 import { popularityWeight } from "@/lib/popularity";
-import { getSimilarAlbums, type SimilarityMode } from "@/lib/similarity";
+import type { SimilarityMode } from "@/lib/similarity";
 
 const visibleQueue = and(publicAlbum, queuedAlbum);
 const queueOrder = [sql`${albums.lastfmPlaycount} desc nulls last`, asc(albums.id)];
@@ -68,14 +69,34 @@ export function getListenToPage(page = 1, limit = queuePageSize) {
 
 export async function getNearbyListenTo(albumId: string, mode: SimilarityMode) {
   const { db } = getDatabase();
-  // The shared ranker has no status filter. Keep its ranked catalog before capping queue matches.
-  const ranked = await getSimilarAlbums(db, albumId, { mode, limit: 2_147_483_647 });
-  if (!ranked) return null;
-  const queued = ranked.filter(({ status }) => status === "listen_to").slice(0, 100);
-  if (!queued.length) return [];
+  const source = alias(albums, "source_album");
+  const models = mode === "hybrid" ? ["metadata", "effnet"] as const : [mode];
+  const scores = sql.join(models.map((model) => sql`
+    nullif(1 - (${albums[`${model}Vec`]} <=> ${source[`${model}Vec`]}), 'NaN'::double precision) as ${sql.identifier(model)}
+  `), sql`, `);
+  // Match the graph's hybrid weighting, falling back to the available model.
+  const score = mode === "hybrid" ? sql`coalesce(scores.metadata * 0.20 + scores.effnet * 0.80, scores.metadata, scores.effnet)`
+    : sql`scores.${sql.identifier(mode)}`;
 
-  const similarities = new Map(queued.map(({ id, similarity }) => [id, similarity]));
   return db.transaction(async (tx) => {
+    const { rows: ranked } = await tx.execute<{ id: string; similarity: number } | { id: null }>(sql`
+      select nearest.id, nearest.similarity
+      from ${albums} as source_album
+      left join lateral (
+        select ${albums.id} as id, ${score} as similarity
+        from ${albums}
+        cross join lateral (select ${scores} offset 0) as scores
+        where ${visibleQueue} and ${albums.id} <> ${source.id} and ${score} is not null
+        order by similarity desc, ${albums.id}
+        limit 100
+      ) as nearest on true
+      where ${eq(source.id, albumId)} and ${eq(source.hidden, false)}
+        and ${inArray(source.status, ["reviewed", "pending_review", "listen_to"])}
+    `);
+    if (!ranked.length) return null;
+    const similarities = new Map(ranked.flatMap((match) => match.id ? [[match.id, match.similarity] as const] : []));
+    if (!similarities.size) return [];
+
     const rows = await tx.select(albumSummaryFields).from(albums)
       .where(and(visibleQueue, inArray(albums.id, [...similarities.keys()]))).orderBy(...queueOrder);
     const records = await withAlbumTaxonomy(tx, rows);

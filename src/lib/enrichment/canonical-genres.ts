@@ -11,7 +11,8 @@ const settingsKey = "canonical_genres";
 const refreshInterval = 24 * 60 * 60_000;
 
 export function normalizeGenreKey(raw: string) {
-  const key = raw.normalize("NFKC").toLowerCase().replace(/[^\p{Letter}\p{Mark}\p{Number}]+/gu, " ").trim();
+  const key = raw.normalize("NFKC").toLowerCase().normalize("NFKD")
+    .replace(/[^\p{Letter}\p{Mark}\p{Number}]+/gu, " ").trim().normalize("NFC");
   if (key === "rnb" || key === "r n b" || key === "r and b") return "r b";
   if (key === "drum bass" || key === "drum n bass") return "drum and bass";
   return key;
