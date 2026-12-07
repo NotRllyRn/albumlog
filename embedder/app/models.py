@@ -161,11 +161,11 @@ class EffNetEmbedder:
         ])
         if len(mel) < 128:
             mel = np.pad(mel, ((0, 128 - len(mel)), (0, 0)), mode="edge")
-        patches = np.stack([mel[start:start + 128] for start in range(0, len(mel) - 127, 62)])
+        patch_starts = range(0, len(mel) - 127, 62)
         activations = []
         embeddings = []
-        for start in range(0, len(patches), 8):
-            batch = patches[start:start + 8]
+        for start in range(0, len(patch_starts), 8):
+            batch = np.stack([mel[offset:offset + 128] for offset in patch_starts[start:start + 8]])
             scores, vectors = self.session.run(
                 ["activations", "embeddings"], {"melspectrogram": batch},
             )

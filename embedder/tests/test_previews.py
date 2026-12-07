@@ -1,4 +1,6 @@
 import asyncio
+import json
+import signal
 from pathlib import Path
 from subprocess import CalledProcessError
 from unittest.mock import AsyncMock
@@ -7,15 +9,27 @@ import httpx
 import pytest
 
 from embedder.app import previews
+from embedder.app.config import Settings
 
 APPLE_CLIP = "https://audio-ssl.itunes.apple.com/a"
 DEEZER_CLIP = "https://cdnt-preview.dzcdn.net/b"
+YOUTUBE_ID = "abc123DEF_9"
+YOUTUBE_URL = f"https://www.youtube.com/watch?v={YOUTUBE_ID}"
 
 
-def fetch(handler, tracks, limit=1):
+def youtube_entry(**overrides):
+    return {"id": YOUTUBE_ID, "title": "Song", "artist": "Artist", "duration": 180, **overrides}
+
+
+def metadata_process(*entries):
+    metadata = json.dumps({"entries": entries}).encode()
+    return AsyncMock(returncode=0, communicate=AsyncMock(return_value=(metadata, None)))
+
+
+def fetch(handler, tracks, limit=1, *, title="Album", artist="Artist", settings=None):
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            return await previews.fetch_previews(client, "Album", "Artist", tracks, limit)
+            return await previews.fetch_previews(client, title, artist, tracks, limit, settings=settings)
 
     return asyncio.run(run())
 
@@ -71,13 +85,16 @@ def test_itunes_then_deezer_and_temp_cleanup(monkeypatch, apple_status):
         return b"deezer clip"
 
     monkeypatch.setattr(previews, "_decode", decode)
-    clips = fetch(handler, ["TRACK"])
+    spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    clips = fetch(handler, ["TRACK"], settings=Settings("unused"))
 
     assert len(clips) == 1
     assert clips[0] == (b"apple clip" if apple_status == 200 else b"deezer clip")
     assert ("api.deezer.com/search/album" in requests) == (apple_status != 200)
     assert temp_paths
     assert all(not path.exists() and not path.parent.exists() for path in temp_paths)
+    spawn.assert_not_awaited()
 
 
 def test_deezer_catalog_supplies_track_names_without_local_tracks(monkeypatch):
@@ -182,13 +199,23 @@ def test_limits_attempts_even_when_both_catalogs_have_more_tracks(monkeypatch):
         catalog = [(track, f"{url}/{i}") for i, track in enumerate(tracks)]
         monkeypatch.setattr(previews, provider, AsyncMock(return_value=catalog))
     requests = []
+    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"song clip"))
 
     def handler(request):
-        requests.append(request.url.host)
-        return httpx.Response(404)
+        host = request.url.host
+        if host in {"audio-ssl.itunes.apple.com", "cdnt-preview.dzcdn.net"}:
+            requests.append(host)
+            return httpx.Response(200 if str(request.url) == APPLE_CLIP else 404)
+        if request.url.params.get("entity") == "song":
+            assert requests == ["audio-ssl.itunes.apple.com"] * budget + ["cdnt-preview.dzcdn.net"] * budget
+            track = previews.select_tracks(tracks, 1)[0]
+            return httpx.Response(200, json={"results": [
+                {"kind": "song", "trackName": track, "artistName": "Artist", "previewUrl": APPLE_CLIP},
+            ]})
+        return empty_catalog(request)
 
-    assert fetch(handler, tracks) == []
-    assert requests == ["audio-ssl.itunes.apple.com"] * budget + ["cdnt-preview.dzcdn.net"] * budget
+    assert fetch(handler, tracks) == [b"song clip"]
+    assert len(requests) == 2 * budget + 1
 
 
 @pytest.mark.parametrize("declares_length", [True, False])
@@ -204,7 +231,9 @@ def test_catalog_rejects_oversize_bodies_and_falls_back(monkeypatch, declares_le
     def handler(request):
         if request.url.host == "itunes.apple.com":
             assert request.headers["accept-encoding"] == "identity"
-            return httpx.Response(200, headers=headers, stream=stream)
+            if request.url.params["country"] == "US":
+                return httpx.Response(200, headers=headers, stream=stream)
+            return empty_catalog(request)
         assert str(request.url) == DEEZER_CLIP
         return httpx.Response(200)
 
@@ -249,7 +278,7 @@ def test_album_deadline_interrupts_stream_and_returns_partial_clips(monkeypatch)
     monkeypatch.setattr(previews, "_itunes_tracks", AsyncMock(return_value=[
         ("First", APPLE_CLIP), ("Second", APPLE_CLIP + "/slow"),
     ]))
-    deezer = AsyncMock()
+    deezer = AsyncMock(return_value=[])
     monkeypatch.setattr(previews, "_deezer_tracks", deezer)
     monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
 
@@ -258,9 +287,12 @@ def test_album_deadline_interrupts_stream_and_returns_partial_clips(monkeypatch)
             return httpx.Response(200)
         return httpx.Response(200, stream=stream)
 
-    assert len(fetch(handler, ["First", "Second"], 2)) == 1
+    spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert len(fetch(handler, ["First", "Second"], 2, settings=Settings("unused"))) == 1
     assert stream.closed
-    deezer.assert_not_awaited()
+    deezer.assert_awaited_once()
+    spawn.assert_not_awaited()
 
 
 def test_decode_cancellation_kills_and_reaps_ffmpeg(monkeypatch, tmp_path):
@@ -268,6 +300,7 @@ def test_decode_cancellation_kills_and_reaps_ffmpeg(monkeypatch, tmp_path):
         started = asyncio.Event()
 
         class Decoder:
+            pid = 12345
             returncode = None
             reaped = False
 
@@ -278,10 +311,13 @@ def test_decode_cancellation_kills_and_reaps_ffmpeg(monkeypatch, tmp_path):
                 self.reaped = True
                 return b"", b""
 
-            def kill(self):
-                self.returncode = -9
-
         decoder = Decoder()
+
+        def kill(pid, sig):
+            assert (pid, sig) == (decoder.pid, signal.SIGKILL)
+            decoder.returncode = -sig
+
+        monkeypatch.setattr(previews.os, "killpg", kill)
         monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=decoder))
         task = asyncio.create_task(previews._decode(tmp_path / "preview"))
         await asyncio.wait_for(started.wait(), timeout=1)
@@ -338,3 +374,594 @@ def test_matching_helpers_handle_apostrophes_commas_diacritics_and_cobilled():
     assert not previews._artist_matches("Wrong artist", "Artist")
     assert not previews._artist_matches("Tyler, The Creator", "Tyler")
 
+
+
+@pytest.mark.parametrize("suffix", ["- Single", "- EP", "(Single)", "(EP)"])
+def test_format_characters_and_single_editions(suffix):
+    title = "\u200ewhatever\u200bnow\u200fis\ufeffcalled"
+    assert previews._clean_query(title) == "whatevernowiscalled"
+    assert previews._key(title) == "whatevernowiscalled"
+    assert previews._title_match_rank(f"{title} {suffix}", "whatevernowiscalled") == 1
+    assert previews._base_title(f"{title} - single session") == "whatevernowiscalled - single session"
+
+
+def test_itunes_looks_up_japanese_release_in_matching_storefront(monkeypatch):
+    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    requests = []
+
+    def handler(request):
+        country = request.url.params.get("country")
+        requests.append((request.url.path, country))
+        if request.url.path == "/search":
+            assert request.url.params["term"] == "宇多田ヒカル 初恋"
+            wrong_artist = {"collectionId": 1, "collectionName": "初恋", "artistName": "別人"}
+            release = {"collectionId": 2, "collectionName": "初恋", "artistName": "宇多田ヒカル"}
+            return httpx.Response(200, json={"results": [wrong_artist if country == "US" else release]})
+        if request.url.path == "/lookup":
+            assert request.url.params["id"] == "2"
+            return httpx.Response(200, json={"results": [
+                {"kind": "song", "trackName": "初恋", "previewUrl": APPLE_CLIP},
+            ]})
+        assert str(request.url) == APPLE_CLIP
+        return httpx.Response(200)
+
+    assert fetch(handler, [], title="\u200e初恋", artist="宇多田ヒカル") == [b"clip"]
+    assert requests == [("/search", "US"), ("/search", "JP"), ("/lookup", "JP"), ("/a", None)]
+
+
+@pytest.mark.parametrize("provider", ["itunes", "deezer"])
+@pytest.mark.parametrize("artist,expected_artist,album,collection,fallback_query", [
+    ("Artist", "Artist & Guest", "Album", "Some other release", False),
+    ("Artist", "Various Artists", "Sidewalk Stories", "Sidewalk Stories", True),
+    (None, "Any Artist", "Album", "Album - Single", True),
+])
+def test_song_fallback_matches_track_and_artist_or_release(
+    monkeypatch, provider, artist, expected_artist, album, collection, fallback_query,
+):
+    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    requests = []
+
+    def result(track, performer, collection, url):
+        if provider == "itunes":
+            return {"kind": "song", "trackName": track, "artistName": performer,
+                    "collectionName": collection, "collectionArtistName": artist, "previewUrl": url}
+        return {"title": track, "artist": {"name": performer},
+                "album": {"title": collection, "artist": {"name": artist}}, "preview": url}
+
+    def handler(request):
+        url = request.url
+        params = url.params
+        is_itunes = url.host == "itunes.apple.com"
+        requests.append((url.host, url.path, params.get("entity")))
+        if str(url) == APPLE_CLIP:
+            return httpx.Response(200)
+        assert url.host in {"itunes.apple.com", "api.deezer.com"}, url
+        results = []
+        if (params.get("entity") == "song" if is_itunes else url.path == "/search/track"):
+            expected_query = f"{album if fallback_query else artist} Accordion"
+            query = params.get("term") if is_itunes else params.get("q")
+            if is_itunes == (provider == "itunes") and query == expected_query:
+                wrong_credit_album = album if artist else "Unrelated Album"
+                results = [
+                    result("Different track", expected_artist, collection, APPLE_CLIP + "/wrong-title"),
+                    result("Accordion", "Unrelated Artist", wrong_credit_album, APPLE_CLIP + "/wrong-credit"),
+                    result("Accordion", expected_artist, collection, "https://outside.example/clip"),
+                    result("\u200eAccordion (2017 Remaster)", expected_artist, collection, APPLE_CLIP),
+                ]
+        return httpx.Response(200, json={"results" if is_itunes else "data": results})
+
+    spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert fetch(handler, ["First", "Accordion", "Last"], title=album, artist=artist,
+                 settings=Settings("unused")) == [b"clip"]
+    assert requests[:3] == [
+        ("itunes.apple.com", "/search", "album"),
+        ("itunes.apple.com", "/search", "album"),
+        ("api.deezer.com", "/search/album", None),
+    ]
+    spawn.assert_not_awaited()
+
+
+def empty_catalog(request):
+    key = "results" if request.url.host == "itunes.apple.com" else "data"
+    return httpx.Response(200, json={key: []})
+
+
+def test_song_fallback_uses_title_when_album_has_no_tracks(monkeypatch):
+    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    storefronts = []
+
+    def handler(request):
+        if str(request.url) == APPLE_CLIP:
+            return httpx.Response(200)
+        if request.url.params.get("entity") == "song":
+            assert request.url.params["term"] == "Artist Album"
+            country = request.url.params["country"]
+            storefronts.append(country)
+            results = [] if country == "US" else [
+                {"kind": "song", "trackName": "Album", "artistName": "Artist", "previewUrl": APPLE_CLIP},
+            ]
+            return httpx.Response(200, json={"results": results})
+        return empty_catalog(request)
+
+    assert fetch(handler, []) == [b"clip"]
+    assert storefronts == ["US", "JP"]
+
+
+@pytest.mark.parametrize("size,expected", [(None, "25M"), (1000, "1000")])
+def test_ytdlp_only_after_both_providers_exhaust_album_and_song_lookups(monkeypatch, size, expected):
+    requests = []
+    output_paths = []
+
+    def handler(request):
+        requests.append((request.url.path, request.url.params.get("entity")))
+        return empty_catalog(request)
+
+    async def spawn(*args, **kwargs):
+        assert requests[:3] == [("/search", "album"), ("/search", "album"), ("/search/album", None)]
+        assert ("/search", "song") in requests[3:]
+        assert requests[-1] == ("/search/track", None)
+        assert args[0] == "yt-dlp"
+        if "--dump-single-json" in args:
+            assert "--skip-download" in args and args[-2:] == ("--", "ytsearch5:-flag")
+            return metadata_process(
+                youtube_entry(id="abcdefghijk", title="-flag (cover)", track="-flag", album="-flag"),
+                youtube_entry(title="-flag", album="-flag"),
+            )
+        assert args[-2:] == ("--", YOUTUBE_URL)
+        assert args[args.index("--max-filesize") + 1] == expected
+        formats = args[args.index("--format") + 1].split("/")
+        assert formats == [f"bestaudio[{size_field}<={expected}][protocol^=http][protocol!=http_dash_segments]"
+                           for size_field in ("filesize", "filesize_approx")]
+        output = Path(args[args.index("--output") + 1]).parent / "yt-a.webm"
+        output_paths.append(output)
+        output.write_bytes(b"audio")
+        assert kwargs["start_new_session"]
+        return AsyncMock(returncode=0, communicate=AsyncMock(return_value=(None, None)))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    decode = AsyncMock(return_value=b"full song")
+    monkeypatch.setattr(previews, "_decode", decode)
+    options = {} if size is None else {"ytdlp_max_filesize_bytes": size}
+    settings = Settings("unused", ytdlp_max_seconds=150, **options)
+    assert fetch(handler, [], title="-flag", artist=None, settings=settings) == [b"full song"]
+    [path] = output_paths
+    decode.assert_awaited_once_with(path, 150)
+    assert not path.parent.exists()
+
+
+def test_disabled_ytdlp_returns_no_clip(monkeypatch):
+    spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert fetch(empty_catalog, [], settings=Settings("unused", enable_ytdlp_fallback=False)) == []
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.parametrize("name,size", [("yt-a.webm", 4), ("yt-a.webm.part", 2)])
+def test_ytdlp_rejects_oversize_or_partial_download(monkeypatch, name, size):
+    output_paths = []
+
+    async def spawn(*args, **_):
+        if "--dump-single-json" in args:
+            return metadata_process(youtube_entry(title="Album"))
+        directory = Path(args[args.index("--output") + 1]).parent
+        output_paths.append(directory)
+        (directory / name).write_bytes(b"x" * size)
+        return AsyncMock(returncode=0, communicate=AsyncMock(return_value=(None, None)))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    decode = AsyncMock()
+    monkeypatch.setattr(previews, "_decode", decode)
+    assert fetch(empty_catalog, [], settings=Settings("unused", ytdlp_max_filesize_bytes=3)) == []
+    decode.assert_not_awaited()
+    assert output_paths and all(not directory.exists() for directory in output_paths)
+
+
+@pytest.mark.parametrize("program", ["yt-dlp", "ffmpeg"])
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
+def test_ytdlp_fallback_reaps_stuck_process_and_cleans_files(monkeypatch, program, stop):
+    async def run():
+        started = asyncio.Event()
+        directories = []
+
+        class Process:
+            pid = 12345
+            returncode = None
+            reaped = False
+
+            async def communicate(self):
+                started.set()
+                if self.returncode is None:
+                    await asyncio.Event().wait()
+                self.reaped = True
+                return b"", b""
+
+        process = Process()
+
+        def kill(pid, sig):
+            assert (pid, sig) == (process.pid, signal.SIGKILL)
+            process.returncode = -sig
+
+        async def spawn(*args, **_):
+            if "--dump-single-json" in args:
+                return metadata_process(youtube_entry())
+            if args[0] == "yt-dlp":
+                directory = Path(args[args.index("--output") + 1]).parent
+                directories.append(directory)
+                (directory / "yt-a.m4a").touch()
+                if program == "ffmpeg":
+                    return AsyncMock(returncode=0, communicate=AsyncMock(return_value=(None, None)))
+            assert args[0] == program
+            return process
+
+        monkeypatch.setattr(previews.os, "killpg", kill)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        timeout = 0.1 if stop == "timeout" else 90
+        task = asyncio.create_task(previews._youtube_clip(
+            "Album", "Artist", ["Song"], Settings("unused", ytdlp_timeout_seconds=timeout),
+        ))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if stop == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert await task is None
+        assert process.returncode == -signal.SIGKILL and process.reaped
+        assert directories and all(not directory.exists() for directory in directories)
+
+    asyncio.run(run())
+
+
+def test_ytdlp_settings_from_env(monkeypatch):
+    for name, value in {
+        "DATABASE_URL": "unused",
+        "ENABLE_YTDLP_FALLBACK": "false",
+        "YTDLP_TIMEOUT_SECONDS": "45",
+        "YTDLP_MAX_SECONDS": "120",
+        "YTDLP_MAX_FILESIZE_BYTES": "1000000",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    settings = Settings.from_env()
+    assert settings.enable_ytdlp_fallback is False
+    assert settings.ytdlp_timeout_seconds == 45
+    assert settings.ytdlp_max_seconds == 120
+    assert settings.ytdlp_max_filesize_bytes == 1000000
+
+
+def test_stalled_album_provider_leaves_time_for_song_lookup(monkeypatch):
+    async def stall(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(previews, "_itunes_tracks", stall)
+    monkeypatch.setattr(previews, "ALBUM_LOOKUP_SECONDS", 0.08)
+    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    def handler(request):
+        if request.url.path == "/search/track":
+            return httpx.Response(200, json={"data": [
+                {"title": "Song", "artist": {"name": "Artist"}, "preview": DEEZER_CLIP},
+            ]})
+        if str(request.url) == DEEZER_CLIP:
+            return httpx.Response(200)
+        return empty_catalog(request)
+
+    assert fetch(handler, ["Song"], settings=Settings("unused")) == [b"clip"]
+    spawn.assert_not_awaited()
+
+
+def test_repeated_cancellation_during_spawn_and_reap_is_shielded(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        finish_spawn = asyncio.Event()
+        reaping = asyncio.Event()
+        finish_reap = asyncio.Event()
+
+        async def communicate():
+            reaping.set()
+            await finish_reap.wait()
+            return b"", b""
+
+        process = AsyncMock(pid=12345, communicate=AsyncMock(side_effect=communicate))
+
+        async def spawn(*args, **kwargs):
+            started.set()
+            await finish_spawn.wait()
+            return process
+
+        def kill(pid, sig):
+            assert (pid, sig) == (process.pid, signal.SIGKILL)
+            process.returncode = -sig
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(previews.os, "killpg", kill)
+        task = asyncio.create_task(previews._run_process(
+            "yt-dlp", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        ))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        finish_spawn.set()
+        await asyncio.wait_for(reaping.wait(), timeout=1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        finish_reap.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert process.returncode == -signal.SIGKILL
+        process.communicate.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_key_preserves_kana_voicing_and_non_latin_marks():
+    assert previews._key("か") != previews._key("が")
+    assert previews._key("が") == previews._key("か\u3099")
+    assert previews._key("は") != previews._key("ぱ")
+    assert previews._key("م") != previews._key("مُ")
+    assert previews._key("João") == previews._key("Joao")
+
+
+@pytest.mark.parametrize("us_previews", [[], ["", "https://outside.example/untrusted"]])
+def test_itunes_tries_japan_when_us_release_has_no_usable_urls(monkeypatch, us_previews):
+    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    lookups = []
+
+    def handler(request):
+        params = request.url.params
+        if request.url.path == "/search":
+            return httpx.Response(200, json={"results": [
+                {"collectionId": 1, "collectionName": "Album", "artistName": "Artist"},
+            ]})
+        if request.url.path == "/lookup":
+            lookups.append((params["country"], params["id"]))
+            return httpx.Response(200, json={"results": [
+                {"kind": "song", "trackName": "Song", "previewUrl": preview}
+                for preview in (us_previews if params["country"] == "US" else [APPLE_CLIP])
+            ]})
+        assert str(request.url) == APPLE_CLIP
+        return httpx.Response(200)
+
+    assert fetch(handler, ["Song"]) == [b"clip"]
+    assert lookups == [("US", "1"), ("JP", "1")]
+
+
+@pytest.mark.parametrize("album", [
+    "Greatest Hits", "Best Of", "Essentials", "Anthology", "Live at Somewhere", "Unplugged", "Self-Titled",
+    "The Ultimate Collection", "The Complete Sessions", "Recordings - Complete", "Gold", "Platinum",
+    "Definitive Recordings",
+])
+def test_song_without_matching_performer_rejects_generic_releases(album):
+    song = previews.Song("Distinguished Song", "Various Artists", album, APPLE_CLIP)
+    assert not previews._song_matches(song, album, "Artist", "distinguished song")
+    assert not previews._song_matches(song, album, "", "distinguished song")
+    assert not previews._song_matches(song, album, None, "distinguished song")
+
+
+@pytest.mark.parametrize("performer,collection", [("Different Artist", "Sidewalk Stories"),
+                                                   (None, "Sidewalk Stories"),
+                                                   ("Various Artists", "Sidewalk Stories - EP")])
+def test_song_requires_matching_performer_or_exact_various_artists_release(performer, collection):
+    song = previews.Song("Distinguished Song", performer, collection, APPLE_CLIP)
+    assert not previews._song_matches(song, "Sidewalk Stories", "Artist", "distinguished song")
+
+
+def test_song_match_recognizes_featured_track_credit():
+    song = previews.Song("Intro (feat. Artist)", "Different Artist", "Some Other Album", APPLE_CLIP)
+    assert previews._song_matches(song, "Greatest Hits", "Artist", "intro")
+
+
+@pytest.mark.parametrize("failure", [429, 503, "http timeout", "stage timeout", "protocol", "transport"])
+@pytest.mark.parametrize("phase", ["album", "song"])
+def test_transient_catalog_failure_suppresses_youtube(monkeypatch, failure, phase):
+    attempts = []
+    youtube = AsyncMock()
+    monkeypatch.setattr(previews, "_youtube_clip", youtube)
+    monkeypatch.setattr(previews, "ITUNES_REQUEST_INTERVAL_SECONDS", 0)
+    if failure == "stage timeout":
+        monkeypatch.setattr(previews, "ALBUM_LOOKUP_SECONDS", 0.12)
+
+    async def handler(request):
+        params = request.url.params
+        if request.url.host == "itunes.apple.com":
+            attempts.append(params["entity"])
+            if params.get("entity") == phase:
+                if failure == "http timeout":
+                    raise httpx.ReadTimeout("stalled catalog", request=request)
+                if failure == "protocol":
+                    raise httpx.RemoteProtocolError("disconnected catalog", request=request)
+                if failure == "transport":
+                    raise httpx.TransportError("unavailable catalog", request=request)
+                if failure == "stage timeout":
+                    await asyncio.Event().wait()
+                return httpx.Response(failure, headers={"Retry-After": "90"} if failure == 429 else {})
+        return empty_catalog(request)
+
+    with pytest.raises(previews.PreviewCatalogUnavailable) as exc:
+        fetch(handler, ["Song"], settings=Settings("unused"))
+    assert phase in attempts
+    if failure == 429:
+        assert attempts.count(phase) == 1
+        assert "HTTP 429" in str(exc.value)
+    assert exc.value.retry_after == (90 if failure == 429 else 0)
+    youtube.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_preview_download_rate_limit_uses_http_date_for_retry(monkeypatch, status):
+    monkeypatch.setattr(previews, "time", lambda: 1_700_000_000)
+    monkeypatch.setattr(previews, "ITUNES_REQUEST_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(previews, "_itunes_tracks", AsyncMock(return_value=[("Song", APPLE_CLIP)]))
+    youtube = AsyncMock()
+    monkeypatch.setattr(previews, "_youtube_clip", youtube)
+
+    def handler(request):
+        if str(request.url) == APPLE_CLIP:
+            return httpx.Response(status, headers={"Retry-After": "Tue, 14 Nov 2023 22:15:00 GMT"})
+        assert request.url.host != "itunes.apple.com"
+        return empty_catalog(request)
+
+    with pytest.raises(previews.PreviewCatalogUnavailable) as exc:
+        fetch(handler, ["Song"], settings=Settings("unused"))
+    assert exc.value.retry_after == 100
+    youtube.assert_not_awaited()
+
+
+def test_itunes_song_searches_are_deduplicated_capped_and_paced(monkeypatch):
+    interval = 0.015
+    monkeypatch.setattr(previews, "ITUNES_REQUEST_INTERVAL_SECONDS", interval)
+    requests = []
+
+    def handler(request):
+        if request.url.host == "itunes.apple.com":
+            params = request.url.params
+            requests.append((params["entity"], params["country"], params["term"], asyncio.get_running_loop().time()))
+        return empty_catalog(request)
+
+    assert fetch(handler, ["First", "First\u200b", "Second", "Third", "Fourth"], 5) == []
+    song_queries = [(country, term) for entity, country, term, _ in requests if entity == "song"]
+    assert len(song_queries) == len(set(song_queries)) == previews.MAX_ITUNES_SONG_SEARCHES
+    times = [time for *_, time in requests]
+    assert all(next_time - time >= interval * 0.9 for time, next_time in zip(times, times[1:]))
+
+
+@pytest.mark.parametrize("variant", [
+    "guitar cover", "piano cover", "karaoke", "instrumental", "nightcore", "slowed",
+    "reverb", "8D audio", "reaction", "tutorial", "live",
+])
+def test_youtube_metadata_rejects_variant_even_with_matching_music_metadata(variant):
+    video = youtube_entry(title=f"Artist - Song ({variant})", track="Song")
+    assert previews._youtube_video({"entries": [video]}, "Album", "Artist", "Song") is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"duration": 29},
+    {"duration": 900},
+    {"duration": None},
+    {"artist": "Unrelated Artist", "channel": "Unrelated Artist - Topic"},
+    {"title": "Another Song"},
+    {"id": "https://outside.example/media"},
+])
+def test_youtube_metadata_rejects_unrelated_or_unusable_candidates(overrides):
+    assert previews._youtube_video({"entries": [youtube_entry(**overrides)]}, "Album", "Artist", "Song") is None
+
+
+def test_youtube_metadata_requires_queried_track_and_allows_expected_live():
+    album_video = youtube_entry(id="abcdefghijk", title="Named Concert (Live)", artist="Artist", was_live=True)
+    track_video = youtube_entry(
+        title="Artist - My Song (Live) [Official Audio]", artist=None, channel="Artist - Topic",
+        live_status="was_live",
+    )
+    assert previews._youtube_video(
+        {"entries": [album_video, track_video]}, "Named Concert (Live)", "Artist", "My Song (Live)",
+    ) == YOUTUBE_URL
+    assert previews._youtube_video({"entries": [album_video]}, "Named Concert (Live)", "Artist", "My Song") is None
+    assert previews._youtube_video(
+        {"entries": [album_video]}, "Named Concert (Live)", "Artist", None,
+    ) == "https://www.youtube.com/watch?v=abcdefghijk"
+
+
+def test_youtube_self_titled_album_cannot_match_an_artist_prefix():
+    video = youtube_entry(title="Artist - Unrelated Track", channel="Artist - Topic")
+    assert previews._youtube_video({"entries": [video]}, "Artist", "Artist", "Song") is None
+
+
+def test_youtube_never_downloads_when_all_search_results_are_rejected(monkeypatch):
+    spawn = AsyncMock(return_value=metadata_process(
+        youtube_entry(title="Song (guitar cover)", track="Song"),
+        youtube_entry(title="Song", artist="Unrelated artist", channel="Unrelated artist - Topic"),
+        youtube_entry(title="Another Track", artist="Artist"),
+    ))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    assert fetch(empty_catalog, ["Song"], settings=Settings("unused")) == []
+    spawn.assert_awaited_once()
+    args = spawn.call_args.args
+    assert "--dump-single-json" in args and "--skip-download" in args
+    assert args[-2:] == ("--", "ytsearch5:Artist Song")
+
+
+@pytest.mark.parametrize("us_failure", [404, "decode"])
+def test_itunes_reserves_japan_attempt_after_us_preview_failures(monkeypatch, us_failure):
+    monkeypatch.setattr(previews, "ITUNES_REQUEST_INTERVAL_SECONDS", 0)
+    lookups = []
+    downloads = []
+    limit = previews.MAX_ATTEMPTS_PER_PROVIDER
+    tracks = [f"Song {index}" for index in range(limit)]
+    japan_url = APPLE_CLIP + "/jp"
+
+    def handler(request):
+        url = request.url
+        if url.path == "/search":
+            return httpx.Response(200, json={"results": [
+                {"collectionId": 1, "collectionName": "Album", "artistName": "Artist"},
+            ]})
+        if url.path == "/lookup":
+            country = url.params["country"]
+            lookups.append(country)
+            rows = [(tracks[0], japan_url)] if country == "JP" else [
+                (track, f"{APPLE_CLIP}/us/{index}") for index, track in enumerate(tracks)
+            ]
+            return httpx.Response(200, json={"results": [
+                {"kind": "song", "trackName": track, "previewUrl": preview} for track, preview in rows
+            ]})
+        assert url.host == "audio-ssl.itunes.apple.com", url
+        downloads.append(str(url))
+        if str(url) == japan_url:
+            return httpx.Response(200, content=b"jp")
+        return httpx.Response(404 if us_failure == 404 else 200, content=b"us")
+
+    async def decode(path):
+        if path.read_bytes() == b"us":
+            raise CalledProcessError(1, "ffmpeg")
+        return b"Japanese clip"
+
+    monkeypatch.setattr(previews, "_decode", decode)
+    assert fetch(handler, tracks) == [b"Japanese clip"]
+    assert lookups == ["US", "JP"]
+    assert len(downloads) == limit and downloads[-1] == japan_url
+
+
+@pytest.mark.parametrize("live_fields", [
+    {"was_live": True},
+    {"live_status": "is_live"},
+    {"live_status": "was_live"},
+    {"live_status": "is_upcoming"},
+])
+@pytest.mark.parametrize("track", ["Song", "A Place to Live", "Live Forever"])
+def test_youtube_live_metadata_requires_explicit_live_recording(track, live_fields):
+    video = youtube_entry(title=track, **live_fields)
+    assert previews._youtube_video({"entries": [video]}, "Album", "Artist", track) is None
+
+
+@pytest.mark.parametrize("artist_fields", [
+    {"artist": "Different Artist"},
+    {"artist": None, "artists": ["Different Artist"]},
+    {"artist": None, "artists": "Different Artist"},
+    {"artist": "Different Artist", "artists": ["Artist"]},
+    {"artist": "Artist", "artists": ["Different Artist"]},
+])
+def test_youtube_explicit_artist_conflict_overrides_matching_channel(artist_fields):
+    video = youtube_entry(channel="Artist - Topic", uploader="Artist", **artist_fields)
+    assert previews._youtube_video({"entries": [video]}, "Album", "Artist", "Song") is None
+
+
+@pytest.mark.parametrize("variant", [
+    "piano cover", "guitar cover", "acoustic cover", "vocal cover", "drum cover",
+    "bass cover", "violin cover", "cover by Someone", "cover",
+])
+def test_youtube_album_named_cover_does_not_allow_cover_videos(variant):
+    video = youtube_entry(title=f"Song ({variant})", track="Song")
+    assert previews._youtube_video({"entries": [video]}, "The Cover Album", "Artist", "Song") is None
+
+
+def test_youtube_allows_cover_phrase_explicitly_requested():
+    video = youtube_entry(title="Song (Guitar Cover)")
+    assert previews._youtube_video({"entries": [video]}, "Album", "Artist", "Song (Guitar Cover)") == YOUTUBE_URL

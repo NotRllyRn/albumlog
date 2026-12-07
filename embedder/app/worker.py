@@ -12,6 +12,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .config import Settings
+from .previews import PreviewCatalogUnavailable
 
 if TYPE_CHECKING:
     from .models import Models
@@ -164,6 +165,7 @@ class Worker:
         self.models = models
         self._wake = Event()
         self._stop = Event()
+        self._provider_cooldown_until: dict[str, float] = {}
 
     def wake(self) -> None:
         self._wake.set()
@@ -208,6 +210,8 @@ class Worker:
             except Exception as exc:
                 terminal = job["attempts"] >= MAX_ATTEMPTS
                 delay = 0 if terminal else RETRY_DELAY_SECONDS * 2 ** (job["attempts"] - 1)
+                if not terminal and isinstance(exc, PreviewCatalogUnavailable):
+                    delay = max(delay, exc.retry_after)
                 error = f"{type(exc).__name__}: {exc}".replace(chr(0), "")[:2000]
                 log.warning("Audio job %s attempt %s failed: %s", job["id"], job["attempts"], error)
                 conn.execute(FAIL_JOB, (
@@ -215,11 +219,14 @@ class Worker:
                 ))
             return True
 
-    async def _fetch_previews(self, title: str, artist: str, tracks: list[str]) -> list[bytes]:
+    async def _fetch_previews(self, title: str, artist: str | None, tracks: list[str]) -> list[bytes]:
         from .previews import fetch_previews
 
         async with httpx.AsyncClient(timeout=15) as client:
-            return await fetch_previews(client, title, artist, tracks, self.settings.max_preview_tracks)
+            return await fetch_previews(
+                client, title, artist, tracks, self.settings.max_preview_tracks, settings=self.settings,
+                provider_cooldown_until=self._provider_cooldown_until,
+            )
 
     def _embed(self, conn, job) -> None:
         payload = job["payload"]
@@ -234,7 +241,7 @@ class Worker:
         tracks = [row["title"] for row in conn.execute(FETCH_TRACKS, (album_id,))]
         clips = asyncio.run(self._fetch_previews(album["title"], album["artist"], tracks))
         if not clips:
-            raise ValueError("No usable iTunes or Deezer previews were available")
+            raise ValueError("No usable audio was available from the configured providers")
         embedding = self.models.embed_album_with_genres(clips)
         vectors = [str(vector) for vector in embedding.vectors]
 

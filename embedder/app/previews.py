@@ -1,17 +1,24 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import signal
 import subprocess
 import unicodedata
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from math import isfinite
+from email.utils import parsedate_to_datetime
+from math import ceil, isfinite
 from pathlib import Path
 from struct import iter_unpack
 from tempfile import TemporaryDirectory
+from time import monotonic, time
+from typing import NamedTuple
 
 import httpx
+
+from .config import Settings
 
 log = logging.getLogger(__name__)
 
@@ -22,10 +29,26 @@ MAX_CATALOG_BYTES = 2 * 1024 * 1024
 MAX_DEEZER_PAGES = 5
 MAX_ATTEMPTS_PER_PROVIDER = 10
 ALBUM_LOOKUP_SECONDS = 20
+MAX_ITUNES_SONG_SEARCHES = 5
+ITUNES_REQUEST_INTERVAL_SECONDS = 0.25
 ITUNES = "https://itunes.apple.com"
 DEEZER = "https://api.deezer.com"
 PREVIEW_DOMAINS = ("itunes.apple.com", "mzstatic.com", "dzcdn.net", "deezer.com")
 IDENTITY_ENCODING = {"Accept-Encoding": "identity"}
+
+
+class Song(NamedTuple):
+    title: object
+    artist: object
+    album: object
+    url: object
+
+
+class PreviewCatalogUnavailable(RuntimeError):
+    def __init__(self, retry_after: int, detail: str = ""):
+        message = "Preview providers temporarily unavailable"
+        super().__init__(f"{message} ({detail})" if detail else message)
+        self.retry_after = retry_after
 
 _EDITION_KEYWORDS = (
     r"deluxe|super\s+deluxe|expanded|extended|remaster(?:ed)?|anniversary|"
@@ -34,17 +57,38 @@ _EDITION_KEYWORDS = (
     r"original\s+motion\s+picture\s+soundtrack|soundtrack"
 )
 _TRAILING_BRACKET_EDITION_RE = re.compile(
-    rf"\s*[\(\[]\s*(?:(?:\d{{4}}\s+)?(?:{_EDITION_KEYWORDS})[^\)\]]*|\d{{4}}\s+remaster[^\)\]]*)\s*[\)\]]\s*$",
+    rf"\s*[\(\[]\s*(?:(?:\d{{4}}\s+)?(?:{_EDITION_KEYWORDS})[^\)\]]*|single|ep)\s*[\)\]]\s*$",
     re.IGNORECASE,
 )
 _TRAILING_DASH_EDITION_RE = re.compile(
-    rf"\s*[-–—]\s*(?:(?:\d{{4}}\s+)?(?:{_EDITION_KEYWORDS}).*|\d{{4}}\s+remaster.*)\s*$",
+    rf"\s*[-–—]\s*(?:(?:\d{{4}}\s+)?(?:{_EDITION_KEYWORDS}).*|single|ep)\s*$",
     re.IGNORECASE,
 )
-_FEAT_RE = re.compile(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]", re.IGNORECASE)
-_ARTIST_SPLIT_RE = re.compile(r"\s*(?:&|/|;|\band\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*", re.IGNORECASE)
-_PUNCT_RE = re.compile(r"[^\w\s]+", re.UNICODE)
+_FEAT_RE = re.compile(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+([^\)\]]+)[\)\]]", re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(r"\s*(?:&|/|;|\band\b(?!\s+the\b)|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*", re.IGNORECASE)
 _APOSTROPHE_RE = re.compile(r"['’‘`´]")
+_GENERIC_RELEASE_RE = re.compile(
+    r"\b(?:collection|ultimate|anthology|essentials|greatest|best of|complete|gold|platinum|definitive|hits|"
+    r"live|unplugged|self titled)\b",
+)
+_GENERIC_TRACK_RE = re.compile(r"(?:intro|outro|interlude|untitled|track|instrumental|theme)(?: \d+)?$")
+_YOUTUBE_VARIANT_RE = re.compile(
+    r"\b(?:karaoke|instrumental|nightcore|slowed|sped up|reverb|8d(?: audio)?|reaction|tutorial|live)\b",
+)
+_YOUTUBE_COVER_RE = re.compile(
+    r"\b(?:(?:piano|guitar|acoustic|vocal|drum|bass|violin) cover|cover by|cover)\b",
+)
+_LIVE_RECORDING_RE = re.compile(
+    r"\blive\s+(?:at|in|from|on|album|recording|version|performance)\b|"
+    r"(?:^|[-\[(])\s*live(?:\s+\d{4})?\s*(?:[\])]|$)",
+    re.IGNORECASE,
+)
+_YOUTUBE_LABEL_RE = re.compile(
+    r"(?:\s*[\[(]\s*|\s+(?:[-|]\s*)?)(?:official(?: music)? (?:audio|video)|audio|lyrics?(?: video)?|visuali[sz]er)"
+    r"\s*[\])]?\s*$", re.IGNORECASE,
+)
+_YOUTUBE_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+_YOUTUBE_TITLE_SEPARATOR_RE = re.compile(r"\s+[-|]\s+|:\s+")
 
 
 def select_tracks(tracks: list[str], limit: int) -> list[str]:
@@ -57,7 +101,7 @@ def select_tracks(tracks: list[str], limit: int) -> list[str]:
 
 
 def _clean_query(name: str) -> str:
-    text = unicodedata.normalize("NFKC", name)
+    text = unicodedata.normalize("NFKC", "".join(ch for ch in name if unicodedata.category(ch) != "Cf"))
     text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2013", "-").replace("\u2014", "-")
     return " ".join(text.split())
@@ -66,11 +110,22 @@ def _clean_query(name: str) -> str:
 def _key(name: str) -> str:
     cleaned = _clean_query(name)
     decomposed = unicodedata.normalize("NFKD", cleaned)
-    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    folded = stripped.casefold()
+    stripped = []
+    latin = False
+    for ch in decomposed:
+        if unicodedata.category(ch) == "Mn":
+            if latin:
+                continue
+        else:
+            latin = unicodedata.name(ch, "").startswith("LATIN ")
+        stripped.append(ch)
+    folded = unicodedata.normalize("NFC", "".join(stripped).casefold())
     folded = _APOSTROPHE_RE.sub("", folded)
     folded = folded.replace("&", " and ")
-    folded = _PUNCT_RE.sub(" ", folded)
+    folded = "".join(
+        ch if ch.isalnum() or ch == "_" or unicodedata.category(ch).startswith("M") else " "
+        for ch in folded
+    )
     normalized = " ".join(folded.split())
     return normalized or " ".join(cleaned.casefold().split())
 
@@ -92,7 +147,8 @@ def _track_key(name: str) -> str:
 
 def _title_match_rank(candidate: str, expected: str) -> int:
     """Return 2 for exact normalized match, 1 for base-title match, 0 for no match."""
-    if _key(candidate) == _key(expected):
+    candidate_key = _key(candidate)
+    if candidate_key and candidate_key == _key(expected):
         return 2
     cand_base = _key(_base_title(candidate))
     exp_base = _key(_base_title(expected))
@@ -130,8 +186,8 @@ def _artist_matches(candidate: str, expected: str) -> bool:
     return bool(cand_parts & exp_parts)
 
 
-def _matches(name: str, expected: str) -> bool:
-    return _key(name) == _key(expected)
+def _distinctive_track(key: str) -> bool:
+    return (" " in key or len(key) >= 7) and not _GENERIC_TRACK_RE.fullmatch(key)
 
 
 async def _bounded_body(response: httpx.Response, limit: int, label: str) -> AsyncIterator[bytes]:
@@ -159,6 +215,54 @@ async def _json(client: httpx.AsyncClient, url: str, **params) -> dict:
     return payload
 
 
+class _ITunesRequests:
+    def __init__(self, client: httpx.AsyncClient):
+        self.client = client
+        self.next_request_at = 0.0
+        self.song_queries: set[tuple[str, str]] = set()
+
+    async def request(self, endpoint: str, **params) -> dict:
+        loop = asyncio.get_running_loop()
+        delay = self.next_request_at - loop.time()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            return await _json(self.client, f"{ITUNES}/{endpoint}", **params)
+        finally:
+            self.next_request_at = loop.time() + ITUNES_REQUEST_INTERVAL_SECONDS
+
+
+def _transient(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status == 429 or 500 <= status < 600
+    return isinstance(exc, (TimeoutError, httpx.TransportError))
+
+
+def _error_detail(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
+def _retry_after(exc: Exception) -> int:
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return 0
+    header = exc.response.headers.get("Retry-After", "").strip()
+    if header.isascii() and header.isdigit() and len(header) <= 10:
+        return int(header)
+    with suppress(ValueError, TypeError, OverflowError):
+        return max(0, ceil(parsedate_to_datetime(header).timestamp() - time()))
+    return 0
+
+
+def _limits_provider(exc: Exception) -> bool:
+    return isinstance(exc, httpx.HTTPStatusError) and (
+        exc.response.status_code == 429
+        or (exc.response.status_code == 503 and "Retry-After" in exc.response.headers)
+    )
+
+
 def _search_queries(title: str, artist: str) -> list[str]:
     clean_artist = _clean_query(artist)
     clean_title = _clean_query(title)
@@ -173,10 +277,14 @@ def _pick_best_release(results: list[dict], title_field: str, get_artist, title:
     best = None
     best_rank = 0
     for release in results:
-        rank = _title_match_rank(release.get(title_field, ""), title)
+        name = release.get(title_field)
+        if not isinstance(name, str):
+            continue
+        rank = _title_match_rank(name, title)
         if not rank:
             continue
-        if artist and not _artist_matches(get_artist(release), artist):
+        credit = get_artist(release)
+        if artist and (not isinstance(credit, str) or not _artist_matches(credit, artist)):
             continue
         if rank > best_rank:
             best = release
@@ -186,25 +294,29 @@ def _pick_best_release(results: list[dict], title_field: str, get_artist, title:
     return best
 
 
-async def _itunes_tracks(client: httpx.AsyncClient, title: str, artist: str) -> list[tuple[str, str]]:
+async def _itunes_tracks(itunes: _ITunesRequests, title: str, artist: str, country: str) -> list[tuple[str, str]]:
+    seen_releases = set()
     for query in _search_queries(title, artist):
-        results = (await _json(
-            client, f"{ITUNES}/search", term=query,
-            entity="album", country="US", limit=25,
+        results = (await itunes.request(
+            "search", term=query,
+            entity="album", country=country, limit=25,
         ))["results"]
         release = _pick_best_release(
             results, "collectionName", lambda r: r.get("artistName", ""), title, artist,
         )
-        if not release:
+        if not release or release["collectionId"] in seen_releases:
             continue
-        songs = (await _json(
-            client, f"{ITUNES}/lookup", id=release["collectionId"], entity="song", country="US",
+        seen_releases.add(release["collectionId"])
+        songs = (await itunes.request(
+            "lookup", id=release["collectionId"], entity="song", country=country,
         ))["results"]
-        songs = sorted(
-            (song for song in songs if song.get("kind") == "song"),
+        usable = sorted(
+            (song for song in songs if song.get("kind") == "song"
+             and isinstance(song.get("trackName"), str) and _usable_preview_url(song.get("previewUrl"))),
             key=lambda song: (song.get("discNumber", 1), song.get("trackNumber", 0)),
         )
-        return [(song["trackName"], song.get("previewUrl", "")) for song in songs]
+        if usable:
+            return [(song["trackName"], song["previewUrl"]) for song in usable]
     return []
 
 
@@ -232,12 +344,69 @@ async def _deezer_tracks(client: httpx.AsyncClient, title: str, artist: str) -> 
     return []
 
 
-async def _catalog(fetch, client: httpx.AsyncClient, title: str, artist: str) -> list[tuple[str, str]]:
+async def _catalog(fetch, *args) -> list:
     try:
-        return await fetch(client, title, artist)
+        return await fetch(*args)
     except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        if _transient(exc):
+            raise
         log.warning("Preview provider %s failed: %s", fetch.__name__, exc)
         return []
+
+
+async def _itunes_songs(itunes: _ITunesRequests, query: str, country: str) -> list[Song]:
+    query_key = (country, _key(query))
+    if query_key in itunes.song_queries or len(itunes.song_queries) >= MAX_ITUNES_SONG_SEARCHES:
+        return []
+    itunes.song_queries.add(query_key)
+    results = (await itunes.request(
+        "search", term=query, entity="song", country=country, limit=25,
+    ))["results"]
+    return [
+        Song(song.get("trackName"), song.get("artistName"), song.get("collectionName"), song.get("previewUrl"))
+        for song in results if song.get("kind") == "song"
+    ]
+
+
+async def _deezer_songs(client: httpx.AsyncClient, query: str) -> list[Song]:
+    tracks = (await _json(client, f"{DEEZER}/search/track", q=query, limit=25))["data"]
+    return [Song(song.get("title"), (song.get("artist") or {}).get("name"),
+                 (song.get("album") or {}).get("title"), song.get("preview")) for song in tracks]
+
+
+def _song_matches(song: Song, title: str, artist: str | None, track_key: str) -> bool:
+    if not isinstance(song.title, str) or _track_key(song.title) != track_key:
+        return False
+    various_artists = isinstance(song.artist, str) and _key(song.artist) == "various artists"
+    if artist and not various_artists:
+        credits = (song.artist, *_FEAT_RE.findall(_clean_query(song.title)))
+        return any(isinstance(credit, str) and _artist_matches(credit, artist) for credit in credits)
+    album_key = _key(_base_title(title))
+    if not isinstance(song.album, str) or not album_key or album_key == _key(artist or ""):
+        return False
+    if any(_GENERIC_RELEASE_RE.search(_key(name)) for name in (title, song.album)):
+        return False
+    return _title_match_rank(song.album, title) >= (2 if artist else 1)
+
+
+async def _song_urls(
+    client: httpx.AsyncClient, itunes: _ITunesRequests, provider: str, title: str, artist: str, track: str,
+) -> AsyncIterator[str]:
+    album = _base_title(title)
+    queries = dict.fromkeys(f"{prefix} {track}".strip() for prefix in (artist or album, album))
+    track_key = _track_key(track)
+    if not track_key:
+        return
+    countries = ("US", "JP") if provider == ITUNES else (None,)
+    for query in queries:
+        for country in countries:
+            songs = await (
+                _catalog(_itunes_songs, itunes, query, country) if country
+                else _catalog(_deezer_songs, client, query)
+            )
+            for song in songs:
+                if _song_matches(song, title, artist, track_key) and _usable_preview_url(song.url):
+                    yield song.url
 
 
 def _usable_preview_url(url: object) -> bool:
@@ -265,23 +434,47 @@ async def _download(client: httpx.AsyncClient, url: str, path: Path) -> None:
                 clip.write(chunk)
 
 
-async def _decode(path: Path) -> bytes:
-    process = await asyncio.create_subprocess_exec(
+async def _kill_and_reap(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    try:
+        process = await spawn
+    except OSError:
+        return
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    await process.communicate()
+
+
+async def _run_process(*args: str, stdout: int, stderr: int) -> bytes | None:
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        *args, stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True,
+    ))
+    try:
+        process = await asyncio.shield(spawn)
+        output, errors = await process.communicate()
+    except asyncio.CancelledError:
+        cleanup = asyncio.create_task(_kill_and_reap(spawn))
+        # Keep the process group and its pipes owned until cleanup finishes, even on repeated cancellation.
+        while True:
+            try:
+                await asyncio.shield(cleanup)
+                break
+            except asyncio.CancelledError:
+                if cleanup.cancelled():
+                    raise
+        raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, args[0], stderr=errors)
+    return output
+
+
+async def _decode(path: Path, seconds: int = PREVIEW_SECONDS) -> bytes:
+    stdout = await _run_process(
         "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-filter_threads", "1",
-        "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,mp3,aac,wav",
-        "-i", str(path), "-map", "0:a:0", "-t", str(PREVIEW_SECONDS),
+        "-protocol_whitelist", "file,pipe", "-format_whitelist", "ogg,matroska,webm,mov,mp3,aac,wav",
+        "-i", str(path), "-map", "0:a:0", "-t", str(seconds),
         "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
-    try:
-        stdout, stderr = await process.communicate()
-    finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await process.communicate()
-    if process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, "ffmpeg", stderr=stderr)
     if (
         not stdout
         or len(stdout) % 4
@@ -291,53 +484,256 @@ async def _decode(path: Path) -> bytes:
     return stdout
 
 
+def _album_candidates(
+    catalog: list[tuple[str, str]], tracks: list[str], sampled: set[str], limit: int,
+) -> list[tuple[str, str]]:
+    urls = {}
+    for name, url in catalog:
+        if isinstance(name, str) and _usable_preview_url(url):
+            urls.setdefault(_track_key(name), url)
+    ordered = dict.fromkeys(_track_key(track) for track in tracks)
+    matched = [track for track in ordered if track in urls and track not in sampled]
+    unmatched = [track for track in urls if track not in ordered and track not in sampled]
+    candidates = matched + unmatched
+    selected = select_tracks(candidates, limit)
+    return [(track, urls[track]) for track in selected + [track for track in candidates if track not in selected]]
+
+
+def _youtube_video(metadata: object, album: str, artist: str, track: str | None) -> str | None:
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), list):
+        return None
+    query_title = track or album
+    album_key, query_key = _track_key(album), _track_key(query_title)
+    expected_variants = set(_YOUTUBE_VARIANT_RE.findall(_key(f"{query_title} {album}")))
+    expected_covers = set(_YOUTUBE_COVER_RE.findall(_key(query_title)))
+    expected_covers.update(phrase for phrase in _YOUTUBE_COVER_RE.findall(_key(album)) if phrase != "cover")
+    expects_live = bool(_LIVE_RECORDING_RE.search(query_title) or _LIVE_RECORDING_RE.search(album))
+    if not query_key:
+        return None
+    best_url = None
+    best_score = 0
+    for entry in metadata["entries"][:5]:
+        if not isinstance(entry, dict):
+            continue
+        video_id, duration, title = entry.get("id"), entry.get("duration"), entry.get("title")
+        if not (isinstance(video_id, str) and _YOUTUBE_ID_RE.fullmatch(video_id)
+                and isinstance(duration, (int, float)) and 30 <= duration < 900
+                and isinstance(title, str)):
+            continue
+        live = entry.get("was_live") is True or entry.get("live_status") in ("is_live", "was_live", "is_upcoming")
+        if live and not expects_live:
+            continue
+        title_key = _key(title)
+        if (set(_YOUTUBE_VARIANT_RE.findall(title_key)) - expected_variants
+                or set(_YOUTUBE_COVER_RE.findall(title_key)) - expected_covers):
+            continue
+
+        clean_title = _clean_query(title)
+        title_without_label = _YOUTUBE_LABEL_RE.sub("", clean_title)
+        title_keys = {_track_key(clean_title), _track_key(title_without_label)}
+        parts = _YOUTUBE_TITLE_SEPARATOR_RE.split(title_without_label)
+        if artist and len(parts) > 1:
+            if _artist_matches(parts[0], artist):
+                title_keys.add(_track_key(" - ".join(parts[1:])))
+            if _artist_matches(parts[-1], artist):
+                title_keys.add(_track_key(" - ".join(parts[:-1])))
+        metadata_track = entry.get("track")
+        if query_key not in title_keys and not (isinstance(metadata_track, str) and _track_key(metadata_track) == query_key):
+            continue
+
+        primary = entry.get("artist")
+        primary = primary.strip() if isinstance(primary, str) else ""
+        artists = entry.get("artists")
+        if isinstance(artists, str):
+            artists = [artists]
+        credits = [
+            credit for credit in artists if isinstance(credit, str) and credit.strip()
+        ] if isinstance(artists, list) else []
+        if artist and (
+            (primary and not _artist_matches(primary, artist))
+            or (credits and not any(_artist_matches(credit, artist) for credit in credits))
+        ):
+            continue
+        creator = entry.get("creator")
+        credited = bool(primary or credits) or (
+            isinstance(creator, str) and bool(creator.strip()) and _artist_matches(creator, artist)
+        )
+        channel_match = any(
+            isinstance(channel, str) and _artist_matches(re.sub(r"\s*-\s*Topic$", "", channel, flags=re.I), artist)
+            for channel in (entry.get("channel"), entry.get("uploader"))
+        )
+        if artist and not (credited or channel_match):
+            continue
+        if not artist:
+            metadata_album = entry.get("album")
+            if not (
+                isinstance(metadata_album, str) and _title_match_rank(metadata_album, album) > 0
+                or query_key == album_key and _distinctive_track(query_key) and credited
+            ):
+                continue
+        score = 1 + int(credited)
+        if score > best_score:
+            best_score = score
+            best_url = f"https://www.youtube.com/watch?v={video_id}"
+    return best_url
+
+
+async def _youtube_clip(title: str, artist: str, tracks: list[str], settings: Settings) -> bytes | None:
+    album = _base_title(title)
+    track = _clean_query(select_tracks(tracks, 1)[0]) if tracks else None
+    prefix = artist or album
+    query_title = track or album
+    query = f"{prefix} {query_title}".strip() if _key(prefix) != _key(query_title) else query_title
+    if not query:
+        return None
+    max_bytes = settings.ytdlp_max_filesize_bytes
+    max_filesize = "25M" if max_bytes == 25 * 1024 * 1024 else str(max_bytes)
+    direct = "[protocol^=http][protocol!=http_dash_segments]"
+    audio_format = f"bestaudio[filesize<={max_filesize}]{direct}/bestaudio[filesize_approx<={max_filesize}]{direct}"
+    command = ("yt-dlp", "--no-config", "--no-playlist", "--no-exec", "--no-warnings", "--quiet",
+               "--socket-timeout", "15")
+    try:
+        with TemporaryDirectory(prefix="albumlog-youtube-") as directory:
+            async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+                metadata = await _run_process(
+                    *command, "--dump-single-json", "--skip-download", "--ignore-errors", "--extractor-retries", "1",
+                    "--", f"ytsearch5:{query}",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                )
+                url = _youtube_video(json.loads(metadata or b"null"), album, artist, track)
+                if not url:
+                    return None
+                await _run_process(
+                    *command, "--format", audio_format, "--max-filesize", max_filesize,
+                    "--match-filter", "duration >= 30 & duration < 900", "--retries", "1",
+                    "--output", str(Path(directory) / "yt-%(id)s.%(ext)s"), "--", url,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                files = [path for path in Path(directory).glob("yt-*") if path.is_file()]
+                if len(files) != 1 or files[0].name.endswith((".part", ".ytdl")):
+                    return None
+                if files[0].stat().st_size > max_bytes:
+                    return None
+                return await _decode(files[0], settings.ytdlp_max_seconds)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        log.warning("Could not read YouTube audio for %r (%s)", query, type(exc).__name__)
+        return None
+
+
 async def fetch_previews(
-    client: httpx.AsyncClient, title: str, artist: str, tracks: list[str], limit: int,
+    client: httpx.AsyncClient, title: str, artist: str | None, tracks: list[str], limit: int,
+    *, settings: Settings | None = None, provider_cooldown_until: dict[str, float] | None = None,
 ) -> list[bytes]:
+    if limit <= 0:
+        return []
+    artist = _clean_query(artist or "")
     clips = []
     seen_urls = set()
     sampled = set()
-    if limit <= 0:
-        return clips
+    itunes = _ITunesRequests(client)
+    album_stages = (
+        (ITUNES, "US", _itunes_tracks, (itunes, title, artist, "US")),
+        (ITUNES, "JP", _itunes_tracks, (itunes, title, artist, "JP")),
+        (DEEZER, None, _deezer_tracks, (client, title, artist)),
+    )
+    stages = album_stages + ((ITUNES, None, None, ()), (DEEZER, None, None, ()))
+    cooldowns = {} if provider_cooldown_until is None else provider_cooldown_until
+    blocked_providers = set()
+    itunes_album_attempts = 0
+    transient_error = None
+    retry_after = 0
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + ALBUM_LOOKUP_SECONDS
 
-    try:
-        async with asyncio.timeout(ALBUM_LOOKUP_SECONDS):
-            with TemporaryDirectory(prefix="albumlog-previews-") as directory:
-                path = Path(directory) / "preview"
-                for fetch in (_itunes_tracks, _deezer_tracks):
-                    catalog = await _catalog(fetch, client, title, artist)
-                    urls = {}
-                    for name, url in catalog:
-                        if not isinstance(name, str) or not _usable_preview_url(url):
-                            continue
-                        urls.setdefault(_track_key(name), url)
-                    if tracks:
-                        ordered = dict.fromkeys(_track_key(track) for track in tracks)
-                        matched = [track for track in ordered if track in urls and track not in sampled]
-                        unmatched = [track for track in urls if track not in ordered and track not in sampled]
-                        candidates = matched + unmatched
-                    else:
-                        candidates = [track for track in urls if track not in sampled]
-                    selected = select_tracks(candidates, limit - len(clips))
-                    attempts = 0
-                    for track in selected + [track for track in candidates if track not in selected]:
-                        if attempts >= MAX_ATTEMPTS_PER_PROVIDER:
-                            break
-                        url = urls[track]
-                        if url in seen_urls:
-                            continue
-                        seen_urls.add(url)
-                        attempts += 1
-                        try:
-                            await _download(client, url, path)
-                            clips.append(await _decode(path))
-                            sampled.add(track)
+    with TemporaryDirectory(prefix="albumlog-previews-") as directory:
+        path = Path(directory) / "preview"
+
+        def record_transient(exc: Exception) -> int:
+            nonlocal transient_error, retry_after
+            transient_error = exc
+            delay = _retry_after(exc)
+            retry_after = max(retry_after, delay)
+            return delay
+
+        async def add_clip(track: str, url: str) -> bool:
+            nonlocal attempts
+            if url in seen_urls:
+                return False
+            seen_urls.add(url)
+            attempts += 1
+            try:
+                await _download(client, url, path)
+                clips.append(await _decode(path))
+                sampled.add(track)
+                return True
+            except (httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                if _limits_provider(exc):
+                    raise
+                if _transient(exc):
+                    record_transient(exc)
+                log.warning("Could not read preview for %r (%s)", track, _error_detail(exc))
+                return False
+            finally:
+                path.unlink(missing_ok=True)
+
+        for index, (provider, country, fetch, args) in enumerate(stages):
+            if index == len(album_stages) and clips:
+                break
+            if (country == "JP" and clips) or provider in blocked_providers:
+                continue
+            cooldown_remaining = cooldowns.get(provider, 0) - monotonic()
+            if cooldown_remaining > 0:
+                retry_after = max(retry_after, ceil(cooldown_remaining))
+                blocked_providers.add(provider)
+                continue
+            cooldowns.pop(provider, None)
+            attempts = itunes_album_attempts if country == "JP" else 0
+            # Leave time for the remaining stages if a provider stalls.
+            remaining_stages = (len(album_stages) if clips and fetch else len(stages)) - index
+            timeout = (deadline - loop.time()) / remaining_stages
+            try:
+                async with asyncio.timeout(timeout):
+                    if fetch:
+                        catalog = await _catalog(fetch, *args)
+                        candidates = _album_candidates(catalog, tracks, sampled, limit - len(clips))
+                        for track, url in candidates:
+                            # Reserve an attempt for Japan until the US storefront yields audio.
+                            reserve = int(country == "US" and not clips)
+                            if attempts >= MAX_ATTEMPTS_PER_PROVIDER - reserve:
+                                break
+                            await add_clip(track, url)
                             if len(clips) == limit:
                                 return clips
-                        except (httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError) as exc:
-                            log.warning("Could not read preview for %r (%s)", track, type(exc).__name__)
-                        finally:
-                            path.unlink(missing_ok=True)
-    except TimeoutError:
-        log.warning("Preview lookup timed out for %r by %r", title, artist)
+                    else:
+                        for track in select_tracks(tracks or [title], limit):
+                            name = _clean_query(track)
+                            key = _track_key(name)
+                            if key in sampled or attempts >= MAX_ATTEMPTS_PER_PROVIDER:
+                                continue
+                            async for url in _song_urls(client, itunes, provider, title, artist, name):
+                                if await add_clip(key, url):
+                                    break
+                                if attempts >= MAX_ATTEMPTS_PER_PROVIDER:
+                                    break
+                            if len(clips) == limit:
+                                return clips
+            except (TimeoutError, httpx.HTTPError) as exc:
+                delay = record_transient(exc)
+                if _limits_provider(exc):
+                    blocked_providers.add(provider)
+                    if delay:
+                        cooldowns[provider] = max(cooldowns.get(provider, 0), monotonic() + delay)
+                log.warning("Preview lookup unavailable at %s for %r by %r (%s)",
+                            provider, title, artist, _error_detail(exc))
+            finally:
+                if country == "US":
+                    itunes_album_attempts = attempts
+
+    if not clips and (transient_error is not None or retry_after):
+        detail = _error_detail(transient_error) if transient_error is not None else "provider cooling down"
+        raise PreviewCatalogUnavailable(retry_after, detail) from transient_error
+    if not clips and settings and settings.enable_ytdlp_fallback:
+        clip = await _youtube_clip(title, artist, tracks, settings)
+        if clip:
+            clips.append(clip)
     return clips

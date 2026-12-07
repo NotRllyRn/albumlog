@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import nullcontext
 from threading import Event
 from unittest.mock import Mock
 
@@ -237,6 +238,27 @@ def test_effnet_pools_both_outputs_across_batches(monkeypatch):
     np.testing.assert_allclose(embedding, 8 / 9)
     np.testing.assert_allclose(scores, 8 / 9)
     assert [call.args[0] for call in net.session.run.call_args_list] == [["activations", "embeddings"]] * 2
+    assert [call.args[1]["melspectrogram"].shape[0] for call in net.session.run.call_args_list] == [8, 1]
+
+
+def test_clap_uses_bounded_windows_and_weights_the_last_partial_window():
+    clap = object.__new__(models.ClapEmbedder)
+    clap.torch = Mock(inference_mode=nullcontext)
+    clap.processor = Mock(side_effect=lambda **args: {"length": len(args["audio"])})
+
+    def features(length):
+        vector = Mock()
+        vector.cpu.return_value.numpy.return_value = np.array([length / models.SAMPLE_RATE])
+        return [vector]
+
+    clap.model = Mock()
+    clap.model.get_audio_features.side_effect = features
+    audio = np.zeros(235 * models.SAMPLE_RATE, dtype=np.float32)
+    result = clap.embed_audio(audio)
+    np.testing.assert_allclose(result, [(23 * 10 * 10 + 5 * 5) / 235])
+    assert [call.kwargs["length"] for call in clap.model.get_audio_features.call_args_list] == [
+        10 * models.SAMPLE_RATE,
+    ] * 23 + [5 * models.SAMPLE_RATE]
 
 
 @pytest.mark.parametrize("scores", [

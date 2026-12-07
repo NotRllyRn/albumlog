@@ -1,7 +1,9 @@
+import asyncio
 import os
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import httpx
 import psycopg
 import pytest
 from psycopg.rows import dict_row
@@ -53,6 +55,9 @@ def test_claim_and_complete_audio_job(queue):
     assert statements[2] == ("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (str(job["id"]),))
     assert statements_by_sql[worker.FETCH_ALBUM] == (album_id,)
     assert previews.fetch_previews.call_args.args[1:] == ("Album", "Artist", ["Track 1", "Track 2"], 5)
+    assert previews.fetch_previews.call_args.kwargs == {
+        "settings": consumer.settings, "provider_cooldown_until": consumer._provider_cooldown_until,
+    }
     assert statements_by_sql[worker.COMPLETE_JOB] == (job["id"], 1)
     saved = statements_by_sql[worker.SAVE_VECTORS]
     assert [vector.count("1.0") for vector in saved[:2]] == [1280, 512]
@@ -82,8 +87,63 @@ def test_no_previews_retries(queue):
     consumer, _, statements, _, _, _ = queue
     previews.fetch_previews.return_value = []
     assert consumer.process_next()
-    assert "No usable iTunes or Deezer previews" in dict(statements)[worker.FAIL_JOB][1]
+    assert "No usable audio was available from the configured providers" in dict(statements)[worker.FAIL_JOB][1]
     consumer.models.embed_album_with_genres.assert_not_called()
+
+
+@pytest.mark.parametrize("attempt,retry_after,expected", [(1, 120, 120), (2, 10, 60), (3, 120, 0)])
+def test_transient_catalog_failure_honors_retry_after(queue, attempt, retry_after, expected):
+    consumer, _, statements, _, job, _ = queue
+    job["attempts"] = attempt
+    previews.fetch_previews.side_effect = previews.PreviewCatalogUnavailable(retry_after)
+
+    assert consumer.process_next()
+    status, error, delay, *_ = dict(statements)[worker.FAIL_JOB]
+    assert status == ("failed" if attempt == worker.MAX_ATTEMPTS else "pending")
+    assert delay == expected and "Preview providers temporarily unavailable" in error
+    consumer.models.embed_album_with_genres.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("limited_host", ["itunes.apple.com", "api.deezer.com"])
+def test_worker_skips_rate_limited_provider_across_jobs_until_retry_after(monkeypatch, status, limited_host):
+    now = 1_000.0
+    requests = []
+    youtube = AsyncMock(return_value=None)
+    monkeypatch.setattr(previews, "monotonic", lambda: now)
+    monkeypatch.setattr(previews, "ITUNES_REQUEST_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(previews, "_youtube_clip", youtube)
+
+    def handler(request):
+        host = request.url.host
+        requests.append(host)
+        if host == limited_host and now == 1_000:
+            return httpx.Response(status, headers={"Retry-After": "90"})
+        key = "results" if host == "itunes.apple.com" else "data"
+        return httpx.Response(200, json={key: []})
+
+    client_type = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client_type(transport=transport, **kwargs))
+    consumer = worker.Worker(Settings("unused"), MagicMock())
+    with pytest.raises(previews.PreviewCatalogUnavailable) as first:
+        asyncio.run(consumer._fetch_previews("First Album", "Artist", ["First Song"]))
+    assert first.value.retry_after == 90
+    assert requests.count(limited_host) == 1
+
+    now += 20
+    requests.clear()
+    with pytest.raises(previews.PreviewCatalogUnavailable) as second:
+        asyncio.run(consumer._fetch_previews("Second Album", "Artist", ["Second Song"]))
+    assert second.value.retry_after == 70
+    assert set(requests) == {"itunes.apple.com", "api.deezer.com"} - {limited_host}
+    youtube.assert_not_awaited()
+
+    now += 70
+    requests.clear()
+    assert asyncio.run(consumer._fetch_previews("Third Album", "Artist", ["Third Song"])) == []
+    assert limited_host in requests
+    youtube.assert_awaited_once()
 
 
 def test_invalid_payload_is_a_failed_attempt(queue):
