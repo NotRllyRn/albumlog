@@ -99,6 +99,8 @@ export async function getLikedUnloggedReport(db: Database | Transaction) {
         ...liked.artistNames.map(normalize).filter(Boolean).flatMap((name) => byArtistName.get(name) ?? []),
       ];
       const byArtist = new Map(sameArtist.map((row) => [row.album.id, row]));
+      const exactTitle = normalize(liked.title);
+      if (exactTitle && [...byArtist.values()].some(({ album }) => normalize(album.title) === exactTitle)) continue;
       const mbid = catalogRow?.mbid ? normalize(catalogRow.mbid) : null;
       const title = normalizeBaseAlbumTitle(liked.title);
       const byDuplicate = new Map<string, LikedUnloggedItem["potentialDuplicates"][number]>();
