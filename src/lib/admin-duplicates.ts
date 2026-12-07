@@ -8,6 +8,7 @@ import { CmsError } from "@/lib/cms-api";
 import { getDuplicateSnapshot, getIgnoredDuplicateGroups, ignoredDuplicateGroupsKey } from "@/lib/duplicate-editions";
 import type { Transaction } from "@/lib/enrichment/catalog";
 import { queueMetadataVectorJobs } from "@/lib/metadata-vec";
+import { ignoredLibrarySpotifyIdsKey } from "@/lib/tracker";
 
 const albumId = z.guid().toLowerCase();
 const albumIds = z.array(albumId).min(1).max(1000)
@@ -147,9 +148,27 @@ export function applyDuplicateAction(action: DuplicateAction) {
         target: appSettings.key, set: { value, updatedAt: new Date() },
       });
     } else {
+      const removedIds = action.action === "merge" ? action.sourceIds : action.albumIds;
+      const removedSpotifyIds = (await tx.select({ spotifyId: albums.spotifyId }).from(albums)
+        .where(inArray(albums.id, removedIds)))
+        .map(({ spotifyId }) => spotifyId)
+        .filter((spotifyId): spotifyId is string => typeof spotifyId === "string" && spotifyId.length > 0);
       if (action.action === "merge") await mergeEditionData(tx, action.targetId, action.sourceIds);
-      for (const id of action.action === "merge" ? action.sourceIds : action.albumIds) {
+      for (const id of removedIds) {
         await deleteAlbumInTransaction(tx, id);
+      }
+      if (removedSpotifyIds.length > 0) {
+        const [existingIgnored] = await tx.select({ value: appSettings.value }).from(appSettings)
+          .where(eq(appSettings.key, ignoredLibrarySpotifyIdsKey));
+        const merged = Array.from(new Set([
+          ...(Array.isArray(existingIgnored?.value)
+            ? existingIgnored.value.filter((item): item is string => typeof item === "string")
+            : []),
+          ...removedSpotifyIds,
+        ]));
+        await tx.insert(appSettings).values({ key: ignoredLibrarySpotifyIdsKey, value: merged }).onConflictDoUpdate({
+          target: appSettings.key, set: { value: merged, updatedAt: new Date() },
+        });
       }
     }
     return readReview(tx);

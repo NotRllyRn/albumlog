@@ -15,7 +15,26 @@ type Notifier = (notice: PendingReviewNotice) => Promise<void>;
 
 const livePlaybackKey = "live_playback";
 const spotifyLibrarySyncKey = "spotify_library_sync";
+export const ignoredLibrarySpotifyIdsKey = "ignored_library_spotify_ids";
 const spotifyLibrarySyncIntervalMs = 24 * 60 * 60_000;
+
+function normalizeExactText(value: string) {
+  return stripNul(value)
+    .normalize("NFKC")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+export function exactAlbumReleaseKey(title: string, primaryArtist: string) {
+  const normTitle = normalizeExactText(title);
+  const normArtist = normalizeExactText(primaryArtist);
+  return normTitle && normArtist ? `${normArtist}\0${normTitle}` : null;
+}
 const trackingAlbumFields = {
   id: albums.id,
   title: albums.title,
@@ -452,6 +471,24 @@ export async function pollSpotifyPlayback(
 }
 
 export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient, "getSavedAlbums">) {
+  const [existingRows, ignoredSetting] = await Promise.all([
+    db.select({ title: albums.title, artist: artists.name })
+      .from(albums)
+      .innerJoin(albumArtists, and(eq(albumArtists.albumId, albums.id), eq(albumArtists.position, 0)))
+      .innerJoin(artists, eq(artists.id, albumArtists.artistId)),
+    db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, ignoredLibrarySpotifyIdsKey)),
+  ]);
+  const existingExactKeys = new Set<string>();
+  for (const row of existingRows) {
+    const key = exactAlbumReleaseKey(row.title, row.artist);
+    if (key) existingExactKeys.add(key);
+  }
+  const ignoredSpotifyIds = new Set<string>(
+    Array.isArray(ignoredSetting[0]?.value)
+      ? ignoredSetting[0].value.filter((item): item is string => typeof item === "string")
+      : [],
+  );
+
   let imported = 0;
   let offset = 0;
   for (;;) {
@@ -461,9 +498,12 @@ export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient
       throw new SpotifyError("Spotify returned an invalid saved albums offset. Retry the sync.", 502);
     }
     for (const { album } of page.items) {
-      if (!album || !stripNul(album.id)) continue;
-      imported += await db.transaction(async (tx) => {
-        const existing = await findAlbum(tx, stripNul(album.id));
+      const spotifyId = album ? stripNul(album.id) : "";
+      if (!album || !spotifyId || ignoredSpotifyIds.has(spotifyId)) continue;
+      const exactKey = exactAlbumReleaseKey(album.name, album.artists[0]?.name ?? "");
+      if (exactKey && existingExactKeys.has(exactKey)) continue;
+      const inserted = await db.transaction(async (tx) => {
+        const existing = await findAlbum(tx, spotifyId);
         if (existing) return 0;
         const result = await importSpotifyAlbum(tx, album);
         if (!result.inserted) return 0;
@@ -471,6 +511,10 @@ export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient
         await queueListeningJobs(tx, result.album.id, false);
         return 1;
       });
+      if (inserted) {
+        imported += inserted;
+        if (exactKey) existingExactKeys.add(exactKey);
+      }
     }
     if (!page.next) return { imported };
     offset = nextOffset;
