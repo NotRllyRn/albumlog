@@ -6,6 +6,7 @@ import {
   albumArtists, albums, appSettings, artists, inProgressTracks, jobs, lists,
   playbackState, posts, tracks,
 } from "@/db/schema";
+import { activeProgressEdition, livePlaybackKey, splitProgressTrackId, type ActiveProgressEdition } from "@/lib/spotify-progress";
 
 export const adminAlbumFields = {
   id: albums.id,
@@ -22,6 +23,8 @@ export const adminAlbumFields = {
 
 type TrackedTrack = Pick<typeof inProgressTracks.$inferSelect, "playedMs" | "durationMs" | "completed"> & {
   trackSpotifyId?: string;
+  editionTotalTracks?: number | null;
+  updatedAt?: Date;
 };
 
 export type CatalogTrackSlot = {
@@ -34,61 +37,84 @@ export function albumProgress(
   tracked: TrackedTrack[],
   knownTotal: number | null,
   catalogTracks?: CatalogTrackSlot[],
+  active?: ActiveProgressEdition,
 ) {
-  const fractionOf = (track: TrackedTrack) =>
-    track.completed ? 1 : track.durationMs > 0 ? Math.max(0, Math.min(track.playedMs / track.durationMs, 1)) : 0;
+  const maxCatalogTrackNum = catalogTracks?.length && catalogTracks.every(({ discNumber }) => discNumber === 1)
+    ? Math.max(...catalogTracks.map(({ trackNumber }) => trackNumber)) : 0;
+  const catalogTotal = Math.max(knownTotal ?? 0, catalogTracks?.length ?? 0, maxCatalogTrackNum);
+  const editions = Map.groupBy(tracked.map((track) => ({ track, ...splitProgressTrackId(track.trackSpotifyId) })), ({ edition }) => edition);
+  const report = (edition: string, entries: Array<{ track: TrackedTrack; spotifyId?: string }>) => {
+    const liveTotal = active?.edition === edition ? active.totalTracks : null;
+    const latest = entries.map(({ track }) => track).filter(({ editionTotalTracks }) => (editionTotalTracks ?? 0) > 0)
+      .sort((a, b) => (b.updatedAt?.getTime() ?? 0) - (a.updatedAt?.getTime() ?? 0))[0];
+    const spotifyTotal = liveTotal ?? latest?.editionTotalTracks;
+    return edition ? progressForEdition(entries, spotifyTotal ?? catalogTotal)
+      : progressForEdition(entries, Math.max(catalogTotal, spotifyTotal ?? 0), catalogTracks, liveTotal == null);
+  };
+  const activeTracks = active ? editions.get(active.edition) : undefined;
+  if (active && activeTracks) return report(active.edition, activeTracks);
+  const reports = [...editions].map(([edition, entries]) => report(edition, entries));
+  reports.sort((a, b) => b.completionRatio - a.completionRatio || b.tracksPlayed - a.tracksPlayed);
+  return reports[0] ?? report(active?.edition ?? "", []);
+}
 
-  const maxCatalogTrackNum = catalogTracks && catalogTracks.length > 0 && catalogTracks.every((t) => t.discNumber === 1)
-    ? Math.max(...catalogTracks.map((t) => t.trackNumber))
-    : 0;
-  const totalTracks = Math.max(knownTotal ?? 0, catalogTracks?.length ?? 0, maxCatalogTrackNum, tracked.length);
-  const tracksPlayed = tracked.filter((track) => track.completed).length;
-
-  const slots = new Array<number>(totalTracks).fill(0);
-  const occupied = new Array<boolean>(totalTracks).fill(false);
-
-  if (catalogTracks && catalogTracks.length > 0) {
-    const singleDisc = catalogTracks.every((t) => t.discNumber === 1);
-    const reserved = new Array<boolean>(totalTracks).fill(false);
-    const slotBySpotifyId = new Map<string, number>();
-    catalogTracks.forEach((t, idx) => {
-      const slot = singleDisc && t.trackNumber >= 1 && t.trackNumber <= totalTracks ? t.trackNumber - 1 : idx;
-      if (slot >= 0 && slot < totalTracks) {
-        reserved[slot] = true;
-        if (t.spotifyId) slotBySpotifyId.set(t.spotifyId, slot);
-      }
-    });
-
-    const unmatched: number[] = [];
-    for (const t of tracked) {
-      const fraction = fractionOf(t);
-      const slot = t.trackSpotifyId ? slotBySpotifyId.get(t.trackSpotifyId) : undefined;
-      if (slot !== undefined && !occupied[slot]) {
-        slots[slot] = fraction;
-        occupied[slot] = true;
-      } else {
-        unmatched.push(fraction);
-      }
-    }
-    for (const fraction of unmatched) {
-      let empty = occupied.findIndex((used, i) => !used && !reserved[i]);
-      if (empty === -1) empty = occupied.indexOf(false);
-      if (empty !== -1) {
-        slots[empty] = fraction;
-        occupied[empty] = true;
-      }
-    }
-  } else {
-    tracked.forEach((t, idx) => {
-      if (idx < totalTracks) slots[idx] = fractionOf(t);
-    });
+function progressForEdition(
+  edition: { track: TrackedTrack; spotifyId?: string }[],
+  catalogTotal: number,
+  catalogTracks?: CatalogTrackSlot[],
+  preserveCompleted = false,
+) {
+  function fractionOf(track: TrackedTrack | undefined) {
+    if (!track) return 0;
+    if (track.completed) return 1;
+    return track.durationMs > 0 ? Math.max(0, Math.min(track.playedMs / track.durationMs, 1)) : 0;
   }
 
-  const completionRatio = totalTracks
-    ? slots.reduce((sum, fraction) => sum + fraction, 0) / totalTracks
-    : 0;
+  const compareProgress = (a: TrackedTrack, b: TrackedTrack) => Number(b.completed) - Number(a.completed) || fractionOf(b) - fractionOf(a);
+  const unique = new Map<string | number, { track: TrackedTrack; spotifyId?: string }>();
+  for (const [index, entry] of edition.entries()) {
+    const key = entry.spotifyId || index;
+    const previous = unique.get(key);
+    if (!previous || compareProgress(entry.track, previous.track) < 0) unique.set(key, entry);
+  }
 
-  return { totalTracks, tracksPlayed, trackProgress: slots, completionRatio };
+  const totalTracks = preserveCompleted ? Math.max(catalogTotal, unique.size) : (catalogTotal || unique.size);
+  const slots = new Array<TrackedTrack | undefined>(totalTracks).fill(undefined);
+  const reserved = new Set<number>();
+  const slotBySpotifyId = new Map<string, number>();
+  const singleDisc = catalogTracks?.every(({ discNumber }) => discNumber === 1);
+  catalogTracks?.forEach(({ spotifyId, trackNumber }, index) => {
+    const slot = singleDisc && trackNumber >= 1 && trackNumber <= totalTracks ? trackNumber - 1 : index;
+    if (slot >= totalTracks) return;
+    reserved.add(slot);
+    if (spotifyId) slotBySpotifyId.set(spotifyId, slot);
+  });
+
+  const unmatched: TrackedTrack[] = [];
+  for (const { track, spotifyId } of unique.values()) {
+    const slot = spotifyId ? slotBySpotifyId.get(spotifyId) : undefined;
+    if (slot === undefined) {
+      unmatched.push(track);
+    } else {
+      const previous = slots[slot];
+      if (!previous || compareProgress(track, previous) < 0) {
+        slots[slot] = track;
+        if (preserveCompleted && previous?.completed) unmatched.push(previous);
+      } else if (preserveCompleted && track.completed) {
+        unmatched.push(track);
+      }
+    }
+  }
+  const open = slots.flatMap((track, slot) => track ? [] : [slot]);
+  open.sort((a, b) => Number(reserved.has(a)) - Number(reserved.has(b)));
+  if (unmatched.length > open.length) unmatched.sort(compareProgress);
+  open.forEach((slot, index) => { slots[slot] = unmatched[index]; });
+
+  const trackProgress = slots.map(fractionOf);
+  return {
+    totalTracks, tracksPlayed: slots.filter((track) => track?.completed).length, trackProgress,
+    completionRatio: totalTracks ? trackProgress.reduce((sum, fraction) => sum + fraction, 0) / totalTracks : 0,
+  };
 }
 
 export const getPlaybackOverview = cache(async function getPlaybackOverview() {
@@ -97,11 +123,15 @@ export const getPlaybackOverview = cache(async function getPlaybackOverview() {
     db.select({
       albumId: playbackState.albumId,
       albumTitle: albums.title,
-      trackTitle: sql<string | null>`(
-        select ${tracks.title} from ${tracks}
-        where ${tracks.albumId} = ${playbackState.albumId}
-          and ${tracks.spotifyId} = ${playbackState.trackSpotifyId}
-        order by ${tracks.discNumber}, ${tracks.trackNumber} limit 1
+      trackTitle: sql<string | null>`coalesce(
+        (select ${tracks.title} from ${tracks}
+          where ${tracks.albumId} = ${playbackState.albumId}
+            and ${tracks.spotifyId} = ${playbackState.trackSpotifyId}
+          order by ${tracks.discNumber}, ${tracks.trackNumber} limit 1),
+        (select live.value->>'trackTitle' from ${appSettings} live
+          where live.key = ${livePlaybackKey}
+            and live.value->>'trackSpotifyId' = ${playbackState.trackSpotifyId}
+            and (live.value->>'albumId') is not distinct from ${playbackState.albumId}::text)
       )`,
       isPlaying: playbackState.isPlaying,
       lastPolledAt: playbackState.lastPolledAt,
@@ -129,7 +159,7 @@ export async function getDashboardData() {
   const { db } = getDatabase();
   const statusFilter = inArray(albums.status, ["in_progress", "pending_review"]);
   const [
-    albumRows, tracked, inProgressAlbumTracks, pendingArtistArtwork, jobGroups, audioJobRows, statusCounts, [catalogCounts], poller,
+    albumRows, tracked, inProgressAlbumTracks, pendingArtistArtwork, jobGroups, audioJobRows, statusCounts, [catalogCounts], poller, [livePlayback],
   ] = await Promise.all([
     db.select({
       ...adminAlbumFields,
@@ -161,6 +191,8 @@ export async function getDashboardData() {
       durationMs: inProgressTracks.durationMs,
       playedMs: inProgressTracks.playedMs,
       trackSpotifyId: inProgressTracks.trackSpotifyId,
+      editionTotalTracks: inProgressTracks.editionTotalTracks,
+      updatedAt: inProgressTracks.updatedAt,
     }).from(inProgressTracks).innerJoin(albums, eq(inProgressTracks.albumId, albums.id))
       .where(eq(albums.status, "in_progress")),
     db.select({
@@ -216,6 +248,7 @@ export async function getDashboardData() {
       posts: sql<number>`(select count(*)::int from ${posts})`,
     }).from(sql`(values (1)) as totals(n)`),
     getPlaybackOverview(),
+    db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, livePlaybackKey)),
   ]);
 
   const trackedByAlbum = new Map<string, TrackedTrack[]>();
@@ -254,6 +287,7 @@ export async function getDashboardData() {
         trackedByAlbum.get(row.id) ?? [],
         withTrackCount(row).totalTracks,
         catalogSlotsByAlbum.get(row.id),
+        activeProgressEdition(livePlayback?.value, row.id),
       ),
     })),
     pendingReview: albumRows.filter((row) => row.status === "pending_review").map(withTrackCount),

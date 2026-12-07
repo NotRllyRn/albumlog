@@ -2,6 +2,7 @@ import { asc, eq } from "drizzle-orm";
 
 import type { getDatabase } from "@/db";
 import { albumArtists, artists } from "@/db/schema";
+import type { ArtistIdentity } from "@/lib/album-identity";
 import type { SpotifyTrack } from "@/lib/spotify";
 
 import { httpsUrl } from "./provider-utils";
@@ -23,6 +24,20 @@ export function albumCredits(db: Database | Transaction, albumId: string) {
 
 export function primaryArtist(credits: Awaited<ReturnType<typeof albumCredits>>) {
   return credits.find(({ role }) => role === "primary") ?? credits[0];
+}
+
+export function primaryCredits(credits: (ArtistIdentity & { role: string })[]): ArtistIdentity[] {
+  const primary = credits.filter(({ role }) => role === "primary");
+  return (primary.length ? primary : credits.slice(0, 1)).map(({ artistName, artistSpotifyId }) => ({ artistName, artistSpotifyId }));
+}
+
+export async function readCatalogCredits(db: Database | Transaction, albumId?: string) {
+  const rows = await db.select({
+    albumId: albumArtists.albumId, artistName: artists.name, artistSpotifyId: artists.spotifyId, role: albumArtists.role,
+  }).from(albumArtists).innerJoin(artists, eq(albumArtists.artistId, artists.id))
+    .where(albumId ? eq(albumArtists.albumId, albumId) : undefined)
+    .orderBy(asc(albumArtists.position), asc(artists.id));
+  return Map.groupBy(rows, ({ albumId }) => albumId);
 }
 
 export function spotifyTrackFields(track: SpotifyTrack) {

@@ -6,9 +6,12 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { GET as albumDetail } from "@/app/api/albums/[slug]/route";
 import { GET as queue } from "@/app/api/listen-to/route";
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, appSettings, artists, genres, jobs, likes, listItems, lists, listenEvents } from "@/db/schema";
+import { albumArtists, albumGenres, albums, appSettings, artists, genres, inProgressTracks, jobs, likes, listItems, lists, listenEvents, tracks } from "@/db/schema";
 import type { DuplicateReview } from "@/lib/admin-duplicates";
 import { ignoredDuplicateGroupsKey } from "@/lib/duplicate-editions";
+import { likedAlbumsCacheKey } from "@/lib/liked-tracks";
+import { ignoredLibrarySpotifyIdsKey } from "@/lib/spotify-catalog";
+import { aliasedTrackPrefix } from "@/lib/spotify-progress";
 
 import { GET, POST } from "./route";
 
@@ -133,7 +136,7 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
 
     const response = await post({ action: "merge", targetId: standard.id, sourceIds: [deluxe.id, remaster.id] });
     expect(response.status, await response.clone().text()).toBe(200);
-    expect(await response.json()).toEqual({ groups: [], ignoredGroups: [] });
+    expect(await response.json()).toEqual({ groups: [], ignoredGroups: [], likedMatches: [] });
     expect(await db.select().from(albums)).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: standard.id, rating: 86, reviewBody: "Keep this review", listenCount: 6, firstListenedAt: firstEvent, lastListenedAt: later }),
       expect.objectContaining({ id: unrelated.id }),
@@ -163,6 +166,42 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
     expect(await db.$count(jobs)).toBe(0);
   });
 
+  it.each(["reviewed", "pending_review", "in_progress"] as const)("protects a %s source when a queued edition is marked Keep", async (status) => {
+    const { standard, deluxe, earlier } = await seed();
+    await db.update(albums).set({ status, spotifyId: "S".repeat(22) }).where(eq(albums.id, standard.id));
+    const [event] = await db.insert(listenEvents).values({ albumId: standard.id, source: "manual", listenedAt: earlier }).returning();
+    const [track] = await db.insert(tracks).values({ albumId: standard.id, trackNumber: 1, title: "Keep this track" }).returning();
+
+    const response = await post({ action: "merge", targetId: deluxe.id, sourceIds: [standard.id] });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "Keep a logged edition when merging it with a Listen-to entry." });
+    expect(await db.select().from(albums).where(eq(albums.id, standard.id))).toMatchObject([{ status, rating: 86, reviewBody: "Keep this review" }]);
+    expect(await db.select().from(listenEvents)).toEqual([event]);
+    expect(await db.select().from(tracks)).toEqual([track]);
+    expect(await db.$count(appSettings, eq(appSettings.key, ignoredLibrarySpotifyIdsKey))).toBe(0);
+  });
+
+  it("refreshes liked matches after a catalog change and remembers a removed Spotify ID", async () => {
+    const { standard } = await seed();
+    const spotifyId = "S".repeat(22);
+    await db.update(albums).set({ spotifyId }).where(eq(albums.id, standard.id));
+    const exact = "A".repeat(22);
+    const special = "B".repeat(22);
+    await db.insert(appSettings).values({ key: likedAlbumsCacheKey, value: Object.fromEntries([
+      [exact, "The Record"], [special, "The Record (Special Edition)"],
+    ].map(([spotifyId, title]) => [spotifyId, {
+      spotifyId, title, artistNames: ["The Artist"], artistSpotifyIds: [], albumType: "album",
+      likedTracks: [{ spotifyId: "track", title: "Song", addedAt: "2026-12-01T12:00:00Z" }],
+    }])) });
+
+    expect(await (await read()).json()).toMatchObject({ likedMatches: [{ spotifyId: special, potentialDuplicates: [{ id: standard.id }] }] });
+    const response = await post({ action: "delete", albumIds: [standard.id] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ likedMatches: [] });
+    expect(await db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, ignoredLibrarySpotifyIdsKey)))
+      .toEqual([{ value: [spotifyId] }]);
+  });
+
   it("deletes a selected edition and validates that the selection belongs to a current group", async () => {
     const { standard, deluxe, remaster, unrelated } = await seed();
     expect((await post({ action: "delete", albumIds: [deluxe.id, unrelated.id] })).status).toBe(409);
@@ -171,6 +210,84 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ groups: [{ albumIds: [standard.id, remaster.id].sort(), matchReason: "mbid" }] });
     expect(await db.$count(albums)).toBe(3);
+  });
+
+  it("rejects a merge whose source only matches through another group member", async () => {
+    const { deluxe, remaster } = await seed();
+    const response = await post({ action: "merge", targetId: remaster.id, sourceIds: [deluxe.id] });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "Each source must match the kept edition by artist and title or MusicBrainz." });
+    expect(await db.$count(albums)).toBe(4);
+  });
+
+  it("rejects merging a solo release and a collaboration into an uncredited keeper", async () => {
+    const { standard, deluxe, remaster } = await seed();
+    const [collaborator] = await db.insert(artists).values({ slug: "collaborator", name: "Collaborator" }).returning();
+    await db.insert(albumArtists).values({ albumId: deluxe.id, artistId: collaborator.id, position: 2 });
+    await db.update(albums).set({ mbid: standard.mbid }).where(eq(albums.id, deluxe.id));
+    const [event] = await db.insert(listenEvents).values({
+      albumId: standard.id, source: "manual", listenedAt: new Date("2026-01-01"),
+    }).returning();
+
+    const { groups } = await (await read()).json() as DuplicateReview;
+    expect(groups).toHaveLength(1);
+    expect(groups[0].albumIds).toHaveLength(2);
+    expect(groups[0].albumIds).toContain(remaster.id);
+    expect((await post({ action: "merge", targetId: remaster.id, sourceIds: [standard.id, deluxe.id] })).status).toBe(409);
+    expect(await db.$count(albums)).toBe(4);
+    expect(await db.select().from(listenEvents)).toEqual([event]);
+  });
+
+  it("rejects a merge of same-named artists with distinct Spotify artist IDs", async () => {
+    const { standard, deluxe } = await seed();
+    const [homonym] = await db.insert(artists).values({ slug: "homonym", name: "The Artist", spotifyId: "other-id" }).returning();
+    await db.update(artists).set({ spotifyId: "first-id" }).where(eq(artists.slug, "artist"));
+    await db.delete(albumArtists).where(eq(albumArtists.albumId, deluxe.id));
+    await db.insert(albumArtists).values({ albumId: deluxe.id, artistId: homonym.id, position: 0 });
+    await db.update(albums).set({ mbid: standard.mbid }).where(eq(albums.id, deluxe.id));
+    const response = await post({ action: "merge", targetId: standard.id, sourceIds: [deluxe.id] });
+    expect(response.status).toBe(409);
+    expect(await db.$count(albums)).toBe(4);
+  });
+
+  it.each(["MusicBrainz", "edition title"])("requires stronger evidence to merge conflicting same-title releases using %s", async (evidence) => {
+    const { standard, deluxe } = await seed();
+    await db.update(albums).set({ releaseYear: 2000 }).where(eq(albums.id, standard.id));
+    await db.update(albums).set({ title: "The Record", releaseYear: 2010, totalTracks: 12 }).where(eq(albums.id, deluxe.id));
+    const action = { action: "merge", targetId: standard.id, sourceIds: [deluxe.id] };
+    const rejected = await post(action);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({ error: expect.stringContaining("different track counts or release years") });
+    expect(await db.$count(albums)).toBe(4);
+    expect((await getQueue()).albums).toEqual(expect.arrayContaining([expect.objectContaining({ id: deluxe.id, loggedEdition: null })]));
+
+    const proof = evidence === "MusicBrainz" ? { mbid: standard.mbid } : { title: "The Record (Deluxe Edition)" };
+    await db.update(albums).set(proof).where(eq(albums.id, deluxe.id));
+    expect((await post(action)).status).toBe(200);
+    expect(await db.$count(albums)).toBe(3);
+  });
+
+  it("requires a shared MusicBrainz ID when apparent edition differences are just dash spacing", async () => {
+    const { standard, deluxe } = await seed();
+    await db.update(albums).set({ title: "The Record - Deluxe", releaseYear: 2000 }).where(eq(albums.id, standard.id));
+    await db.update(albums).set({ title: "The Record—Deluxe", releaseYear: 2010 }).where(eq(albums.id, deluxe.id));
+    const action = { action: "merge", targetId: standard.id, sourceIds: [deluxe.id] };
+    expect((await post(action)).status).toBe(409);
+    await db.update(albums).set({ mbid: standard.mbid }).where(eq(albums.id, deluxe.id));
+    expect((await post(action)).status).toBe(200);
+  });
+
+  it("preserves the keeper's own partial spin and clears other editions on merge", async () => {
+    const { standard, deluxe } = await seed();
+    await db.update(albums).set({ status: "in_progress" }).where(eq(albums.id, standard.id));
+    const completed = { durationMs: 100, playedMs: 100, completed: true };
+    const [own] = await db.insert(inProgressTracks).values([
+      { albumId: standard.id, trackSpotifyId: "keeper-track", ...completed },
+      { albumId: standard.id, trackSpotifyId: aliasedTrackPrefix("old-edition") + "alternate-track", ...completed },
+      { albumId: deluxe.id, trackSpotifyId: "source-track", ...completed },
+    ]).returning();
+    expect((await post({ action: "merge", targetId: standard.id, sourceIds: [deluxe.id] })).status).toBe(200);
+    expect(await db.select().from(inProgressTracks)).toEqual([own]);
   });
 
   it("ignores and restores a whole group and matches ignored album IDs after a key change", async () => {
@@ -220,11 +337,85 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
       .toEqual([{ value: [] }]);
   });
 
+  it.each([null, "stable-artist-id"])("keeps an ignored group after an artist rename and edition addition with Spotify ID %s", async (spotifyId) => {
+    const { standard, deluxe } = await seed();
+    await db.update(albums).set({ mbid: null }).where(eq(albums.id, standard.id));
+    const [artist] = await db.update(artists).set({ spotifyId }).where(eq(artists.slug, "artist")).returning();
+    const { groups: [group] } = await (await read()).json() as DuplicateReview;
+    expect(group.albumIds).toEqual([standard.id, deluxe.id].sort());
+    const response = await post({ action: "ignore", groupKey: group.groupKey, albumIds: group.albumIds });
+    expect(response.status).toBe(200);
+
+    await db.update(artists).set({ name: "Renamed Artist" }).where(eq(artists.id, artist.id));
+    const [newEdition] = await db.insert(albums).values({ slug: "expanded", title: "The Record (Expanded)" }).returning();
+    await db.insert(albumArtists).values({ albumId: newEdition.id, artistId: artist.id, position: 0 });
+    const current = await (await read()).json() as DuplicateReview;
+    expect(current.groups).toEqual([]);
+    expect(current.ignoredGroups).toMatchObject([{ artistName: "Renamed Artist", editions: expect.arrayContaining([
+      expect.objectContaining({ id: newEdition.id }),
+    ]) }]);
+    const { ignoreId } = current.ignoredGroups[0];
+    const restored = await post({ action: "unignore", groupKey: group.groupKey, ignoreId });
+    const { groups: [restoredGroup] } = await restored.json() as DuplicateReview;
+    expect(restoredGroup.albumIds).toEqual([standard.id, deluxe.id, newEdition.id].sort());
+    expect(restoredGroup.groupKey === group.groupKey).toBe(Boolean(spotifyId));
+  });
+
+  it("restores only the selected ignored entry when legacy group keys collide", async () => {
+    await seed();
+    const [artist] = await db.select().from(artists).where(eq(artists.slug, "artist"));
+    const another = await db.insert(albums).values([
+      { slug: "another-standard", title: "Another Record" }, { slug: "another-deluxe", title: "Another Record (Deluxe)" },
+    ]).returning();
+    await db.insert(albumArtists).values(another.map(({ id }) => ({ albumId: id, artistId: artist.id, position: 0 })));
+    const { groups } = await (await read()).json() as DuplicateReview;
+    expect(groups).toHaveLength(2);
+    const groupKey = groups[0].groupKey;
+    const archived = groups.map(({ albumIds }) => ({ groupKey, albumIds, ignoredAt: new Date().toISOString() }));
+    await db.insert(appSettings).values({ key: ignoredDuplicateGroupsKey, value: [...archived, archived[0]] });
+
+    const before = await (await read()).json() as DuplicateReview;
+    expect(before.groups).toEqual([]);
+    expect(before.ignoredGroups).toHaveLength(2);
+    expect(new Set(before.ignoredGroups.map(({ ignoreId }) => ignoreId)).size).toBe(2);
+    expect((await post({ action: "unignore", groupKey })).status).toBe(409);
+
+    const [first, second] = before.ignoredGroups;
+    const response = await post({ action: "unignore", groupKey, ignoreId: first.ignoreId });
+    expect(await response.json()).toMatchObject({
+      groups: [{ albumIds: first.albumIds }], ignoredGroups: [{ ignoreId: second.ignoreId, albumIds: second.albumIds }],
+    });
+  });
+
+  it("does not transfer an ignored key to a disjoint homonym group", async () => {
+    await seed();
+    const [oldArtist] = await db.update(artists).set({ spotifyId: "old-artist" }).where(eq(artists.slug, "artist")).returning();
+    const { groups: [archived] } = await (await read()).json() as DuplicateReview;
+    await post({ action: "ignore", groupKey: archived.groupKey, albumIds: archived.albumIds });
+    await db.delete(albums);
+
+    const [newArtist] = await db.insert(artists).values({ slug: "homonym", name: oldArtist.name, spotifyId: "new-artist" }).returning();
+    const mbid = archived.editions.find((edition) => edition.mbid)?.mbid;
+    const [standard, deluxe] = await db.insert(albums).values([
+      { slug: "new-standard", title: "The Record", mbid },
+      { slug: "new-deluxe", title: "The Record (Deluxe Edition)", mbid },
+    ]).returning();
+    await db.insert(albumArtists).values([standard, deluxe].map(({ id }) => ({ albumId: id, artistId: newArtist.id, position: 0 })));
+    const { groups: [current] } = await (await read()).json() as DuplicateReview;
+    expect(current.groupKey).not.toBe(archived.groupKey);
+
+    // Historical keys could collide when two groups were never present at the same time.
+    await db.update(appSettings).set({ value: [{ groupKey: current.groupKey, albumIds: archived.albumIds, ignoredAt: new Date().toISOString() }] })
+      .where(eq(appSettings.key, ignoredDuplicateGroupsKey));
+    expect(await (await read()).json()).toMatchObject({ groups: [{ groupKey: current.groupKey }], ignoredGroups: [{ editions: [] }] });
+  });
+
   it("links to a visible in-progress edition and keeps its draft private", async () => {
     const { standard, deluxe, remaster, unrelated } = await seed();
     await db.update(albums).set({ hidden: true }).where(eq(albums.id, standard.id));
     await db.update(albums).set({ status: "in_progress", reviewBody: "Draft", notes: "Private", rating: 99 })
       .where(eq(albums.id, remaster.id));
+    await db.update(albums).set({ mbid: standard.mbid }).where(eq(albums.id, deluxe.id));
     const { albums: rows } = await getQueue();
     expect(rows).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: deluxe.id, loggedEdition: expect.objectContaining({ slug: remaster.slug, title: remaster.title, status: "in_progress" }) }),
@@ -233,5 +424,14 @@ describe.skipIf(!dbUrl)("duplicate review with PostgreSQL", () => {
     const detail = (slug: string) => albumDetail(new Request(origin + "/api/albums/" + slug), { params: Promise.resolve({ slug }) });
     expect((await detail(standard.slug)).status).toBe(404);
     expect(await (await detail(remaster.slug)).json()).toMatchObject({ status: "in_progress", reviewBody: null, notes: null, rating: null });
+  });
+
+  it("does not link an in-progress edition reachable only through a hidden bridge", async () => {
+    const { standard, deluxe, remaster } = await seed();
+    await db.update(albums).set({ hidden: true }).where(eq(albums.id, standard.id));
+    await db.update(albums).set({ status: "in_progress" }).where(eq(albums.id, remaster.id));
+    expect((await getQueue()).albums).toEqual(expect.arrayContaining([expect.objectContaining({ id: deluxe.id, loggedEdition: null })]));
+    const detail = await albumDetail(new Request(origin + "/api/albums/" + remaster.slug), { params: Promise.resolve({ slug: remaster.slug }) });
+    expect(detail.status).toBe(404);
   });
 });

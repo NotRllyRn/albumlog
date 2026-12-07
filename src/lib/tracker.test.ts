@@ -8,9 +8,13 @@ import { POST as publishAlbum } from "@/app/api/admin/albums/[id]/publish/route"
 import { GET as authorizeSpotify } from "@/app/api/admin/spotify/authorize/route";
 import { GET as spotifyCallback } from "@/app/api/admin/spotify/callback/route";
 import { POST as syncLikedTracksRoute } from "@/app/api/admin/spotify/sync-liked-tracks/route";
+import { applyDuplicateAction } from "@/lib/admin-duplicates";
+import { getDashboardData } from "@/lib/admin-dashboard";
 import { queueMissingMetadataVectors, runCatalogJobs } from "@/lib/catalog-jobs";
 import { notifyAlbumPendingReview } from "@/lib/discord";
 import { getSpotifyClient, spotifyScopes, type SpotifyAlbum, type SpotifyPlayback } from "@/lib/spotify";
+import { ignoredLibrarySpotifyIdsKey, mergedSpotifyAlbumAliasesKey } from "@/lib/spotify-catalog";
+import { aliasedTrackPrefix } from "@/lib/spotify-progress";
 import { getNowPlaying } from "@/lib/stats";
 import { isTrackComplete, pollSpotifyPlayback, qualifiesForAlbumTracking, runDailySpotifyLibrarySync, runManualSpotifyLibrarySync, syncSavedLibrary } from "@/lib/tracker";
 
@@ -179,6 +183,17 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
   async function albumRow(id: string) {
     const [row] = await db.select().from(albums).where(eq(albums.spotifyId, id));
     return row;
+  }
+
+  async function mergePlaybackEdition(source: SpotifyAlbum, keeperTitle: string, keeperTotal: number, mbid?: string) {
+    const [original, keeper] = await db.insert(albums).values([
+      { slug: "alternate-edition", title: source.name, spotifyId: source.id, totalTracks: source.total_tracks, mbid },
+      { slug: "kept-edition", title: keeperTitle, spotifyId: "keeper-id", totalTracks: keeperTotal, mbid },
+    ]).returning();
+    const [credit] = await db.insert(artists).values({ slug: "merged-artist", name: artist.name, spotifyId: artist.id }).returning();
+    await db.insert(albumArtists).values([original, keeper].map(({ id }) => ({ albumId: id, artistId: credit.id, position: 0 })));
+    await applyDuplicateAction({ action: "merge", targetId: keeper.id, sourceIds: [original.id] });
+    return keeper;
   }
 
   const webhookCalls = () => request.mock.calls.filter(([url]) => url === webhook);
@@ -502,6 +517,138 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     expect(webhookCalls()).toHaveLength(1);
   });
 
+  it("records only one edition's partial progress when publishing manually", async () => {
+    const album = makeAlbum("partially-played", 10);
+    const [row] = await db.insert(albums).values({ slug: "partially-played", title: album.name, status: "in_progress", totalTracks: 10 }).returning();
+    const partial = (prefix: string) => Array.from({ length: 6 }, (_, i) => ({
+      albumId: row.id, trackSpotifyId: `${prefix}track-${i}`, durationMs: 100, playedMs: 100, completed: true,
+    }));
+    await db.insert(inProgressTracks).values([...partial(""), ...partial(aliasedTrackPrefix("alternate"))]);
+    servePlayback(album);
+
+    const response = await publishAlbum(new Request(`${origin}/api/admin/albums/${row.id}/publish`, {
+      method: "POST", headers: { Origin: origin },
+    }), { params: Promise.resolve({ id: row.id }) });
+    expect(response.status).toBe(200);
+    expect(await db.select().from(listenEvents)).toMatchObject([{ albumId: row.id, tracksPlayed: 6, totalTracks: 10 }]);
+    const [event] = await db.select().from(listenEvents);
+    expect(event.completionRatio).toBeCloseTo(0.6);
+    expect(await db.$count(inProgressTracks)).toBe(0);
+  });
+
+  it("uses the active edition’s track total in the dashboard and when publishing manually", async () => {
+    const source = { ...makeAlbum("shorter-deluxe", 5), name: "The Record (Deluxe)" };
+    const keeper = await mergePlaybackEdition(source, "The Record", 10);
+    await db.insert(inProgressTracks).values(Array.from({ length: 8 }, (_, index) => ({
+      albumId: keeper.id, trackSpotifyId: `keeper-track-${index}`, durationMs: 100, playedMs: 100, completed: true,
+    })));
+    servePlayback(source);
+    for (const trackNumber of [1, 2, 3]) await observe(current(source, trackNumber, 200_000));
+
+    const progressRows = await db.select().from(inProgressTracks).where(eq(inProgressTracks.albumId, keeper.id));
+    expect(progressRows.filter(({ trackSpotifyId }) => trackSpotifyId.startsWith(aliasedTrackPrefix(source.id))))
+      .toMatchObject([{ editionTotalTracks: 5 }, { editionTotalTracks: 5 }, { editionTotalTracks: 5 }]);
+    expect((await getDashboardData()).inProgress).toMatchObject([{ id: keeper.id, tracksPlayed: 3, totalTracks: 5, completionRatio: 0.6 }]);
+
+    const response = await publishAlbum(new Request(`${origin}/api/admin/albums/${keeper.id}/publish`, {
+      method: "POST", headers: { Origin: origin },
+    }), { params: Promise.resolve({ id: keeper.id }) });
+    expect(response.status).toBe(200);
+    const [event] = await db.select().from(listenEvents);
+    expect(event).toMatchObject({ albumId: keeper.id, tracksPlayed: 3, totalTracks: 5 });
+    expect(event.completionRatio).toBeCloseTo(0.6);
+  });
+
+  it("retains the larger direct Spotify total in dashboard and manual publish progress", async () => {
+    const source = makeAlbum("direct-known-track-total", 10);
+    const [row] = await db.insert(albums).values({ slug: "short-tracklist", title: source.name, spotifyId: source.id, totalTracks: 2 }).returning();
+    await db.insert(tracks).values(source.tracks.slice(0, 2).map((track) => ({
+      albumId: row.id, title: track.name, trackNumber: track.track_number, spotifyId: track.id,
+    })));
+    servePlayback(source);
+    await observe(current(source, 1, 200_000));
+    await observe(current(source, 2, 200_000));
+    const progress = { id: row.id, tracksPlayed: 2, totalTracks: 10, completionRatio: 0.2 };
+    expect((await getDashboardData()).inProgress).toMatchObject([progress]);
+    await observe(null);
+    expect((await getDashboardData()).inProgress).toMatchObject([progress]);
+
+    const response = await publishAlbum(new Request(`${origin}/api/admin/albums/${row.id}/publish`, {
+      method: "POST", headers: { Origin: origin },
+    }), { params: Promise.resolve({ id: row.id }) });
+    expect(response.status).toBe(200);
+    const [event] = await db.select().from(listenEvents);
+    expect(event).toMatchObject({ albumId: row.id, tracksPlayed: 2, totalTracks: 10 });
+    expect(event.completionRatio).toBeCloseTo(0.2);
+  });
+
+  it("preserves legacy completed tracks in dashboard progress and manual listen history", async () => {
+    const [row] = await db.insert(albums).values({
+      slug: "legacy-progress", title: "Legacy progress", status: "in_progress", totalTracks: 2,
+    }).returning();
+    await db.insert(inProgressTracks).values(["one", "two", "three"].map((trackSpotifyId) => ({
+      albumId: row.id, trackSpotifyId, durationMs: 100, playedMs: 100, completed: true,
+    })));
+    const progress = { tracksPlayed: 3, totalTracks: 3, completionRatio: 1 };
+    expect((await getDashboardData()).inProgress).toMatchObject([{ id: row.id, ...progress, trackProgress: [1, 1, 1] }]);
+
+    const response = await publishAlbum(new Request(`${origin}/api/admin/albums/${row.id}/publish`, {
+      method: "POST", headers: { Origin: origin },
+    }), { params: Promise.resolve({ id: row.id }) });
+    expect(response.status).toBe(200);
+    expect(await db.select().from(listenEvents)).toMatchObject([{ albumId: row.id, source: "manual", ...progress }]);
+    expect(await db.$count(inProgressTracks)).toBe(0);
+  });
+
+  it("displays the Spotify track title when an alternate edition is absent from the keeper's tracklist", async () => {
+    const source = { ...makeAlbum("alternate-track-title", 2), name: "The Record (Deluxe)" };
+    source.tracks[0].name = "Alternate track title";
+    const keeper = await mergePlaybackEdition(source, "The Record", 2);
+    await db.insert(tracks).values({ albumId: keeper.id, trackNumber: 1, title: "Keeper track", spotifyId: "different-track-id" });
+    servePlayback(source);
+    await observe(current(source, 1, 10_000));
+
+    expect((await getDashboardData()).jobsSummary.playback).toMatchObject({
+      albumId: keeper.id, trackTitle: "Alternate track title", isPlaying: true,
+    });
+  });
+
+  it.each([200, 404])("infers skipped tracks only from the alternate edition when its tracklist returns %s", async (albumStatus) => {
+    const source = { ...makeAlbum("alternate-gap", 3), name: "The Record (Deluxe)" };
+    source.tracks[0].duration_ms = 60_000;
+    source.tracks[1].duration_ms = 10_000;
+    const keeper = await mergePlaybackEdition(source, "The Record", 2);
+    await db.insert(tracks).values([
+      { albumId: keeper.id, trackNumber: 1, title: "Different track", spotifyId: "keeper-track-1", durationMs: 60_000 },
+      { albumId: keeper.id, trackNumber: 2, title: "Different short track", spotifyId: "keeper-track-2", durationMs: 10_000 },
+    ]);
+    servePlayback(source, { albumStatus });
+    await observe(current(source, 1, 25_000));
+    await observe(current(source, 3, 500), 45_500);
+
+    const completed = await db.select().from(inProgressTracks).where(eq(inProgressTracks.completed, true)).orderBy(inProgressTracks.trackSpotifyId);
+    const alias = aliasedTrackPrefix(source.id);
+    expect(completed).toMatchObject(albumStatus === 200 ? [
+      { albumId: keeper.id, trackSpotifyId: alias + source.tracks[0].id, playedMs: 60_000 },
+      { albumId: keeper.id, trackSpotifyId: alias + source.tracks[1].id, playedMs: 10_000 },
+    ] : []);
+    expect(request.mock.calls.filter(([url]) => String(url).endsWith(`/albums/${source.id}`))).toHaveLength(1);
+    await expect(observe(current(source, 3, 200_000))).resolves.toMatchObject({ completedListens: albumStatus === 200 ? 1 : 0 });
+    expect(await db.select().from(listenEvents)).toMatchObject(albumStatus === 200 ? [
+      { albumId: keeper.id, tracksPlayed: 3, totalTracks: 3 },
+    ] : []);
+  });
+
+  it("uses the alternate edition's last short tracks when playback moves to another album", async () => {
+    const source = { ...makeAlbum("alternate-tail", 3), name: "The Record (Remastered)" };
+    [source.tracks[0].duration_ms, source.tracks[1].duration_ms, source.tracks[2].duration_ms] = [60_000, 10_000, 20_000];
+    const keeper = await mergePlaybackEdition(source, "The Record", 10);
+    servePlayback(source);
+    await observe(current(source, 1, 25_000));
+    await expect(observe(current(makeAlbum("next"), 1, 500), 65_500)).resolves.toMatchObject({ completedListens: 1 });
+    expect(await db.select().from(listenEvents)).toMatchObject([{ albumId: keeper.id, tracksPlayed: 3, totalTracks: 3 }]);
+  });
+
   it("stores active non-catalog playback and goes idle on 204", async () => {
     const local = makeAlbum("local");
     const { item } = current(local, 1, 75_000);
@@ -549,6 +696,156 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     expect(await db.select().from(jobs).orderBy(asc(jobs.type))).toMatchObject([
       { type: "embed_audio", status: "pending" }, { type: "enrich_album", status: "running" },
     ]);
+  });
+
+  it("skips exact title variants and ignored IDs but imports distinct editions", async () => {
+    const [existing] = await db.insert(albums).values({ title: "Don’t Be Dumb\u200f", slug: "dumb", status: "reviewed" }).returning();
+    const [guest, rocky] = await db.insert(artists).values([
+      { slug: "guest", name: "Guest" }, { slug: "asap-rocky", name: "ASAP Rocky" },
+    ]).returning();
+    await db.insert(albumArtists).values([
+      { albumId: existing.id, artistId: guest.id, position: 0, role: "featured" },
+      { albumId: existing.id, artistId: rocky.id, position: 1 },
+    ]);
+    const spotifyArtists = [{ id: "rocky", name: "A$AP Rocky" }];
+    const exact = { ...makeAlbum("exact"), name: "Don't Be Dumb", artists: spotifyArtists };
+    const deluxe = { ...makeAlbum("deluxe"), name: "Don't Be Dumb (Deluxe)", artists: spotifyArtists };
+    const ignored = makeAlbum("ignored");
+    const samePageCopy = { ...deluxe, id: "same-page-copy", name: "Don’t Be Dumb (Deluxe)" };
+    const laterPageCopy = { ...deluxe, id: "later-page-copy" };
+    const saved = (album: SpotifyAlbum) => ({ album, added_at: "2026-12-01T00:00:00Z" });
+    const getSavedAlbums = vi.fn().mockImplementation(async (_limit: number, offset: number) => {
+      if (!offset) return { items: [exact, deluxe, samePageCopy].map(saved), offset, next: "next" };
+      // Simulate a duplicate deletion while Spotify is fetching the next page.
+      await db.insert(appSettings).values({ key: ignoredLibrarySpotifyIdsKey, value: [ignored.id] });
+      return { items: [ignored, laterPageCopy].map(saved), offset, next: null };
+    });
+
+    expect(await syncSavedLibrary(db, { getSavedAlbums })).toEqual({ imported: 1 });
+    const synced = await db.select({ title: albums.title, spotifyId: albums.spotifyId }).from(albums);
+    expect(synced).toHaveLength(2);
+    expect(synced).toEqual(expect.arrayContaining([{ title: existing.title, spotifyId: null }, { title: deluxe.name, spotifyId: deluxe.id }]));
+  });
+
+  it("dedupes reordered co-primary credits but imports and surfaces same-title releases with conflicting metadata", async () => {
+    const [existing] = await db.insert(albums).values({
+      title: "The Record", slug: "the-record", status: "reviewed", totalTracks: 10, releaseYear: 2025,
+    }).returning();
+    const [lead, coArtist] = await db.insert(artists).values([
+      { slug: "lead", name: "Lead", spotifyId: "lead-spotify" }, { slug: "coartist", name: "Coartist", spotifyId: "co-spotify" },
+    ]).returning();
+    await db.insert(albumArtists).values([
+      { albumId: existing.id, artistId: lead.id, position: 0 }, { albumId: existing.id, artistId: coArtist.id, position: 1 },
+    ]);
+    const reorder = [{ name: "Coartist", id: "co-spotify" }, { name: "Lead", id: "lead-spotify" }];
+    const common = { name: "The Record", artists: reorder };
+    const exact = { ...makeAlbum("exact"), ...common, release_date: "2026" };
+    const differentTracks = { ...makeAlbum("tracks", 12), ...common, release_date: "2025" };
+    const differentYear = { ...makeAlbum("year"), ...common, release_date: "2022" };
+    const getSavedAlbums = vi.fn().mockResolvedValue({
+      items: [exact, differentTracks, differentYear].map((album) => ({ album })), next: null, offset: 0,
+    });
+    expect(await syncSavedLibrary(db, { getSavedAlbums })).toEqual({ imported: 2 });
+    expect(await db.select().from(albums)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: existing.id, spotifyId: null }),
+      expect.objectContaining({ spotifyId: differentTracks.id, totalTracks: 12, status: "listen_to" }),
+      expect.objectContaining({ spotifyId: differentYear.id, releaseYear: 2022, status: "listen_to" }),
+    ]));
+    expect(await db.$count(albums)).toBe(3);
+  });
+
+  it("routes playback of merged Spotify IDs through successive keepers and falls back after deletion", async () => {
+    const source = { ...makeAlbum("merged-source", 1), name: "The Record (Deluxe)" };
+    const [removed, middle, keeper] = await db.insert(albums).values([
+      { slug: "merged-source", title: source.name, spotifyId: source.id },
+      { slug: "middle", title: "The Record (Expanded)", spotifyId: "middle-id", status: "reviewed" },
+      { slug: "keeper", title: "The Record", spotifyId: "keeper-id", status: "reviewed", totalTracks: 10 },
+    ]).returning();
+    const [credit] = await db.insert(artists).values({ slug: "artist", name: artist.name, spotifyId: artist.id }).returning();
+    await db.insert(albumArtists).values([removed, middle, keeper].map(({ id }) => ({ albumId: id, artistId: credit.id, position: 0 })));
+    await applyDuplicateAction({ action: "merge", targetId: middle.id, sourceIds: [removed.id] });
+    await applyDuplicateAction({ action: "merge", targetId: keeper.id, sourceIds: [middle.id] });
+    expect(await db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, mergedSpotifyAlbumAliasesKey)))
+      .toMatchObject([{ value: {
+        [source.id]: { albumId: keeper.id, edition: { title: source.name } },
+        [middle.spotifyId!]: { albumId: keeper.id, edition: { title: middle.title } },
+      } }]);
+
+    servePlayback(source);
+    await expect(observe(current(source, 1, 200_000))).resolves.toMatchObject({ completedListens: 1 });
+    expect(await db.select().from(listenEvents)).toMatchObject([{ albumId: keeper.id, totalTracks: 1 }]);
+    expect(await db.select().from(playbackState)).toMatchObject([{ albumId: keeper.id }]);
+    expect(await db.$count(albums)).toBe(1);
+
+    await db.delete(albums).where(eq(albums.id, keeper.id));
+    await observe(current(source, 1, 10_000));
+    expect(await db.select().from(albums)).toMatchObject([{ spotifyId: source.id, status: "in_progress" }]);
+  });
+
+  it.each([false, true])("stops routing an alias after the keeper title changes with MusicBrainz evidence %s", async (sharedMbid) => {
+    const source = { ...makeAlbum("renamed-keeper-source", 1), name: "The Record (Deluxe)" };
+    const keeper = await mergePlaybackEdition(source, sharedMbid ? "A Known Alternate Title" : "The Record", 1,
+      sharedMbid ? "shared-musicbrainz-id" : undefined);
+    const [stored] = await db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, mergedSpotifyAlbumAliasesKey));
+    expect(stored.value).toMatchObject({ [source.id]: { edition: { baseTitle: "the record" } } });
+    servePlayback(source);
+    await observe(current(source, 1, 120_000));
+    expect(await db.select().from(playbackState)).toMatchObject([{ albumId: keeper.id }]);
+
+    await db.update(albums).set({ title: "Unrelated Record" }).where(eq(albums.id, keeper.id));
+    await observe(current(source, 1, 1_000));
+    await expect(observe(current(source, 1, 200_000))).resolves.toMatchObject({ completedListens: 1 });
+    const restored = await albumRow(source.id);
+    expect(restored.id).not.toBe(keeper.id);
+    expect(await db.select().from(listenEvents)).toMatchObject([{ albumId: restored.id }]);
+  });
+
+  it("drops a homonym's alias when its intermediate keeper is merged again", async () => {
+    const source = {
+      ...makeAlbum("homonym-edition", 1), name: "Same Record (Deluxe)", artists: [{ id: "first-artist", name: "Same Artist" }],
+    };
+    const [firstArtist, unlinkedArtist, otherArtist] = await db.insert(artists).values([
+      { slug: "first", name: "Same Artist", spotifyId: "first-artist" },
+      { slug: "unlinked", name: "Same Artist" },
+      { slug: "other", name: "Same Artist", spotifyId: "other-artist" },
+    ]).returning();
+    const [original, middle] = await db.insert(albums).values([
+      { slug: "original", title: source.name, spotifyId: source.id },
+      { slug: "middle", title: "Same Record", spotifyId: "middle-id", status: "reviewed" },
+    ]).returning();
+    await db.insert(albumArtists).values([
+      { albumId: original.id, artistId: firstArtist.id, position: 0 }, { albumId: middle.id, artistId: unlinkedArtist.id, position: 0 },
+    ]);
+    await applyDuplicateAction({ action: "merge", targetId: middle.id, sourceIds: [original.id] });
+    await db.update(appSettings).set({ value: sql`${appSettings.value} || jsonb_build_object('legacy-id', ${middle.id}::text)` })
+      .where(eq(appSettings.key, mergedSpotifyAlbumAliasesKey));
+
+    const [keeper] = await db.insert(albums).values({ slug: "keeper", title: "Same Record", status: "reviewed" }).returning();
+    await db.insert(albumArtists).values({ albumId: keeper.id, artistId: otherArtist.id, position: 0 });
+    await applyDuplicateAction({ action: "merge", targetId: keeper.id, sourceIds: [middle.id] });
+    const [aliases] = await db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, mergedSpotifyAlbumAliasesKey));
+    expect(aliases.value).toEqual({ [middle.spotifyId!]: expect.objectContaining({ albumId: keeper.id }) });
+
+    // Previously stored UUID-only aliases are also checked against the live release credits.
+    await db.update(appSettings).set({ value: { [source.id]: keeper.id } }).where(eq(appSettings.key, mergedSpotifyAlbumAliasesKey));
+    servePlayback(source);
+    await expect(observe(current(source, 1, 200_000))).resolves.toMatchObject({ completedListens: 1 });
+    const restored = await albumRow(source.id);
+    expect(restored.id).not.toBe(keeper.id);
+    expect(await db.select().from(listenEvents)).toMatchObject([{ albumId: restored.id }]);
+  });
+
+  it("prefers an exact Spotify ID over a stale playback alias", async () => {
+    const source = makeAlbum("direct-edition", 1);
+    const [direct, keeper] = await db.insert(albums).values([
+      { slug: "direct", title: source.name, spotifyId: source.id, status: "reviewed" },
+      { slug: "older-keeper", title: source.name, status: "reviewed" },
+    ]).returning();
+    await db.insert(appSettings).values({ key: mergedSpotifyAlbumAliasesKey, value: { [source.id]: keeper.id } });
+    servePlayback(source);
+    await observe(current(source, 1, 200_000));
+    expect(await db.select().from(listenEvents)).toMatchObject([{ albumId: direct.id }]);
+    expect(await db.select().from(playbackState)).toMatchObject([{ albumId: direct.id }]);
   });
 
   it("runs one daily library scan and starts a fresh cooldown after a manual sync", async () => {

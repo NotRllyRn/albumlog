@@ -1,14 +1,18 @@
-import { asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, like, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
-import { albumGenres, albums, appSettings, likes, listItems, listenEvents } from "@/db/schema";
+import { albumGenres, albums, appSettings, inProgressTracks, likes, listItems, listenEvents } from "@/db/schema";
 import { deleteAlbumInTransaction } from "@/lib/admin-cms";
+import { editionCredits, mergeCompatibility, sameAlbumCredits } from "@/lib/album-identity";
 import { CmsError } from "@/lib/cms-api";
 import { getDuplicateSnapshot, getIgnoredDuplicateGroups, ignoredDuplicateGroupsKey } from "@/lib/duplicate-editions";
 import type { Transaction } from "@/lib/enrichment/catalog";
+import { getLikedUnloggedReport } from "@/lib/liked-unlogged";
 import { queueMetadataVectorJobs } from "@/lib/metadata-vec";
-import { ignoredLibrarySpotifyIdsKey } from "@/lib/tracker";
+import { getIgnoredLibrarySpotifyIds, ignoredLibrarySpotifyIdsKey, lockSpotifyCatalog, recordMergedSpotifyAlbumAliases } from "@/lib/spotify-catalog";
+import { aliasedTrackPattern } from "@/lib/spotify-progress";
 
 const albumId = z.guid().toLowerCase();
 const albumIds = z.array(albumId).min(1).max(1000)
@@ -20,18 +24,23 @@ export const duplicateActionInput = z.discriminatedUnion("action", [
   mergeInput,
   z.strictObject({ action: z.literal("delete"), albumIds }),
   z.strictObject({ action: z.literal("ignore"), groupKey, albumIds: albumIds.min(2) }),
-  z.strictObject({ action: z.literal("unignore"), groupKey }),
+  z.strictObject({ action: z.literal("unignore"), groupKey, ignoreId: groupKey.optional() }),
 ]);
 export type DuplicateAction = z.infer<typeof duplicateActionInput>;
 
 async function readReview(tx: Transaction) {
   const { editions, groups, ignored } = await getDuplicateSnapshot(tx);
+  const liked = await getLikedUnloggedReport(tx);
   const albumsById = new Map(editions.map((edition) => [edition.id, edition]));
-  const ignoredByKey = new Map(groups.flatMap(({ ignored, ...group }) => ignored ? [[ignored.groupKey, group] as const] : []));
+  const ignoredById = new Map(groups.flatMap(({ ignored, ...group }) => ignored ? [[ignored.ignoreId, group] as const] : []));
   return {
     groups: groups.flatMap(({ ignored, ...group }) => ignored ? [] : [group]),
+    likedMatches: liked.items.filter(({ potentialDuplicates }) => potentialDuplicates.length)
+      .map(({ spotifyId, title, artistNames, coverUrl, releaseDate, totalTracks, likedTracks, potentialDuplicates }) => ({
+        spotifyId, title, artistNames, coverUrl, releaseDate, totalTracks, likedTrackCount: likedTracks.length, potentialDuplicates,
+      })),
     ignoredGroups: ignored.map((entry) => {
-      const current = ignoredByKey.get(entry.groupKey);
+      const current = ignoredById.get(entry.ignoreId);
       const editions = current?.editions ?? entry.albumIds.flatMap((id) => {
         const edition = albumsById.get(id);
         return edition ? [{ ...edition, matchReason: null }] : [];
@@ -54,6 +63,8 @@ export function getDuplicateReview() {
 
 async function mergeEditionData(tx: Transaction, targetId: string, sourceIds: string[]) {
   await tx.update(listenEvents).set({ albumId: targetId }).where(inArray(listenEvents.albumId, sourceIds));
+  // Preserve the keeper's own spin. Removed editions lose their progress on deletion.
+  await tx.delete(inProgressTracks).where(and(eq(inProgressTracks.albumId, targetId), like(inProgressTracks.trackSpotifyId, aliasedTrackPattern)));
 
   // Keep an existing target entry in each list. Otherwise move the first source entry in list order.
   await tx.execute(sql`
@@ -119,14 +130,17 @@ export function applyDuplicateAction(action: DuplicateAction) {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${ignoredDuplicateGroupsKey}))`);
     if (action.action === "unignore") {
       const ignored = await getIgnoredDuplicateGroups(tx);
+      const matching = ignored.filter((entry) => entry.groupKey === action.groupKey && (!action.ignoreId || entry.ignoreId === action.ignoreId));
+      if (matching.length > 1) throw new CmsError("Several ignored groups share this key. Refresh and try again.", 409);
       await tx.update(appSettings).set({
-        value: ignored.filter((entry) => entry.groupKey !== action.groupKey), updatedAt: new Date(),
+        value: ignored.filter((entry) => entry.ignoreId !== matching[0]?.ignoreId), updatedAt: new Date(),
       }).where(eq(appSettings.key, ignoredDuplicateGroupsKey));
       return readReview(tx);
     }
 
+    if (action.action !== "ignore") await lockSpotifyCatalog(tx);
     const ids = action.action === "merge" ? [action.targetId, ...action.sourceIds] : action.albumIds;
-    const selected = await tx.select({ id: albums.id }).from(albums)
+    const selected = await tx.select({ id: albums.id, status: albums.status, spotifyId: albums.spotifyId }).from(albums)
       .where(inArray(albums.id, ids)).orderBy(asc(albums.id)).for("update");
     if (selected.length !== ids.length) throw new CmsError("The selected editions changed. Refresh and try again.", 409);
 
@@ -143,31 +157,43 @@ export function applyDuplicateAction(action: DuplicateAction) {
       if (group.groupKey !== action.groupKey || group.albumIds.length !== ids.length) {
         throw new CmsError("The duplicate group changed. Refresh and try again.", 409);
       }
-      const value = [...ignored, { groupKey: group.groupKey, albumIds: group.albumIds, ignoredAt: new Date().toISOString() }];
+      const value = [...ignored, { ignoreId: randomUUID(), groupKey: group.groupKey, albumIds: group.albumIds, ignoredAt: new Date().toISOString() }];
       await tx.insert(appSettings).values({ key: ignoredDuplicateGroupsKey, value }).onConflictDoUpdate({
         target: appSettings.key, set: { value, updatedAt: new Date() },
       });
     } else {
-      const removedIds = action.action === "merge" ? action.sourceIds : action.albumIds;
-      const removedSpotifyIds = (await tx.select({ spotifyId: albums.spotifyId }).from(albums)
-        .where(inArray(albums.id, removedIds)))
-        .map(({ spotifyId }) => spotifyId)
-        .filter((spotifyId): spotifyId is string => typeof spotifyId === "string" && spotifyId.length > 0);
-      if (action.action === "merge") await mergeEditionData(tx, action.targetId, action.sourceIds);
-      for (const id of removedIds) {
-        await deleteAlbumInTransaction(tx, id);
+      const target = action.action === "merge" ? selected.find(({ id }) => id === action.targetId) : undefined;
+      const removed = selected.filter(({ id }) => id !== target?.id);
+      if (action.action === "merge") {
+        if (target?.status === "listen_to" && removed.some(({ status }) => status !== "listen_to")) {
+          throw new CmsError("Keep a logged edition when merging it with a Listen-to entry.", 409);
+        }
+        const keeper = group.editions.find(({ id }) => id === action.targetId)!;
+        const sources = group.editions.filter(({ id }) => action.sourceIds.includes(id));
+        const rosters = [keeper, ...sources].map(editionCredits).filter((credits) => credits.length);
+        if (rosters.some((left, index) => rosters.slice(index + 1).some((right) => !sameAlbumCredits(left, right)))) {
+          throw new CmsError("All credited editions must have matching primary artists to merge.", 409);
+        }
+        for (const source of sources) {
+          const compatibility = mergeCompatibility(keeper, source);
+          if (compatibility === "unmatched") {
+            throw new CmsError("Each source must match the kept edition by artist and title or MusicBrainz.", 409);
+          }
+          if (compatibility === "metadata_conflict") {
+            throw new CmsError("Same-title releases with different track counts or release years need a shared MusicBrainz release group to merge.", 409);
+          }
+        }
+        await mergeEditionData(tx, action.targetId, action.sourceIds);
+        await recordMergedSpotifyAlbumAliases(tx, keeper, sources);
       }
+      for (const { id } of removed) await deleteAlbumInTransaction(tx, id);
+
+      const removedSpotifyIds = removed.flatMap(({ spotifyId }) => spotifyId ? [spotifyId] : []);
       if (removedSpotifyIds.length > 0) {
-        const [existingIgnored] = await tx.select({ value: appSettings.value }).from(appSettings)
-          .where(eq(appSettings.key, ignoredLibrarySpotifyIdsKey));
-        const merged = Array.from(new Set([
-          ...(Array.isArray(existingIgnored?.value)
-            ? existingIgnored.value.filter((item): item is string => typeof item === "string")
-            : []),
-          ...removedSpotifyIds,
-        ]));
-        await tx.insert(appSettings).values({ key: ignoredLibrarySpotifyIdsKey, value: merged }).onConflictDoUpdate({
-          target: appSettings.key, set: { value: merged, updatedAt: new Date() },
+        const ignored = await getIgnoredLibrarySpotifyIds(tx);
+        const value = [...new Set([...ignored, ...removedSpotifyIds])];
+        await tx.insert(appSettings).values({ key: ignoredLibrarySpotifyIdsKey, value }).onConflictDoUpdate({
+          target: appSettings.key, set: { value, updatedAt: new Date() },
         });
       }
     }

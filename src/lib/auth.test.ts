@@ -11,6 +11,7 @@ import {
   verifyAdminPassword,
 } from "./auth";
 import { albumProgress } from "./admin-dashboard";
+import { aliasedTrackPrefix } from "./spotify-progress";
 
 vi.mock("node:crypto", async (importOriginal) => {
   const crypto = await importOriginal<typeof import("node:crypto")>();
@@ -140,6 +141,61 @@ describe("album progress ordering", () => {
       ],
     );
     expect(progress.trackProgress).toEqual([0, 1, 0]);
+  });
+
+  it("reports the best single edition rather than combining partial spins", () => {
+    const partial = (prefix: string) => Array.from({ length: 6 }, (_, i) => ({
+      trackSpotifyId: `${prefix}track-${i}`, playedMs: 100, durationMs: 100, completed: true,
+    }));
+    const progress = albumProgress([...partial(""), ...partial(aliasedTrackPrefix("other-edition"))], 10);
+    expect(progress).toMatchObject({ totalTracks: 10, tracksPlayed: 6, completionRatio: 0.6 });
+  });
+
+  it("uses the stored alternate-edition total after playback moves away", () => {
+    const prefix = aliasedTrackPrefix("five-track-alternate");
+    const tracked = Array.from({ length: 4 }, (_, index) => ({
+      trackSpotifyId: prefix + index, editionTotalTracks: 5, playedMs: 100, durationMs: 100, completed: true,
+    }));
+    expect(albumProgress(tracked, 10)).toMatchObject({ tracksPlayed: 4, totalTracks: 5, completionRatio: 0.8 });
+  });
+
+  it("uses a larger live Spotify total even when direct catalog metadata is present", () => {
+    const tracked = ["one", "two"].map((trackSpotifyId) => ({ trackSpotifyId, playedMs: 100, durationMs: 100, completed: true }));
+    expect(albumProgress(tracked, 2, undefined, { edition: "", totalTracks: 10 }))
+      .toMatchObject({ tracksPlayed: 2, totalTracks: 10, completionRatio: 0.2 });
+  });
+
+  it("deduplicates track IDs and caps reported progress with a live edition total", () => {
+    const complete = { trackSpotifyId: "repeat", playedMs: 100, durationMs: 100, completed: true };
+    const tracked = Array.from({ length: 12 }, (_, index) => ({ ...complete, trackSpotifyId: `track-${index}` }));
+    expect(albumProgress([complete, complete], 10)).toMatchObject({ tracksPlayed: 1, totalTracks: 10, completionRatio: 0.1 });
+    expect(albumProgress(tracked, 10, undefined, { edition: "", totalTracks: 10 }))
+      .toMatchObject({ tracksPlayed: 10, totalTracks: 10, completionRatio: 1 });
+  });
+
+  it("reserves progress for distinct legacy tracks with the same catalog position", () => {
+    const ids = ["one", "two", "three"];
+    const tracked = ids.map((trackSpotifyId) => ({ trackSpotifyId, playedMs: 100, durationMs: 100, completed: true }));
+    const catalog = ids.slice(0, 2).map((spotifyId) => ({ spotifyId, discNumber: 1, trackNumber: 1 }));
+    expect(albumProgress(tracked, 2, catalog)).toMatchObject({
+      tracksPlayed: 3, totalTracks: 3, completionRatio: 1, trackProgress: [1, 1, 1],
+    });
+  });
+
+  it("preserves unmatched completed legacy tracks alongside partial catalog-matched tracks", () => {
+    const catalog = [
+      { spotifyId: "cat-1", discNumber: 1, trackNumber: 1 },
+      { spotifyId: "cat-2", discNumber: 1, trackNumber: 2 },
+    ];
+    const tracked = [
+      { trackSpotifyId: "cat-1", playedMs: 25, durationMs: 100, completed: false },
+      { trackSpotifyId: "cat-2", playedMs: 25, durationMs: 100, completed: false },
+      { trackSpotifyId: "extra-1", playedMs: 100, durationMs: 100, completed: true },
+      { trackSpotifyId: "extra-2", playedMs: 100, durationMs: 100, completed: true },
+    ];
+    expect(albumProgress(tracked, 2, catalog)).toMatchObject({
+      tracksPlayed: 2, totalTracks: 4, completionRatio: 0.625, trackProgress: [0.25, 0.25, 1, 1],
+    });
   });
 });
 

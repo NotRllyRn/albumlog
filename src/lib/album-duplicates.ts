@@ -1,37 +1,25 @@
 import { createHash } from "node:crypto";
 
-type Edition = { id: string; title: string; artistName: string | null; mbid: string | null };
+import {
+  baseAlbumTitle, duplicateMatch, editionCredits,
+  normalizeArtistName, normalizeBaseAlbumTitle, normalizeExactTitle, sameAlbumCredits, sameArtist, type DuplicateEditionIdentity,
+} from "@/lib/album-identity";
+
+type Edition = DuplicateEditionIdentity & { id: string };
 export type MatchReason = "mbid" | "title" | "both";
 
-const editionLabel = /^(?:(?:super |ultra )?deluxe(?: edition| version)?|expanded(?: edition| version)?|(?:\d{4} )?remaster(?:ed)?(?: (?:edition|version|\d{4}))?|(?:\d+(?:st|nd|rd|th) )?anniversary(?: edition| version| remaster)?|bonus tracks?(?: edition| version)?|(?:the )?complete(?: edition| version)?|special edition|standard edition)$/i;
-const wrappedSuffix = /\s*(?:\(([^()]*)\)|\[([^\]]*)\])$/;
-const normalize = (value: string) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+const reason = (byMbid: boolean, byTitle: boolean): MatchReason => byMbid && byTitle ? "both" : byMbid ? "mbid" : "title";
 
-function baseTitle(title: string): string {
-  let base = title.normalize("NFKC").trim().replace(/\s+/g, " ");
-  for (;;) {
-    const wrapped = wrappedSuffix.exec(base);
-    const separated = [...base.matchAll(/\s+-\s+|\s*[–—]\s*|:\s+/g)].at(-1);
-    const label = wrapped?.[1] ?? wrapped?.[2] ??
-      (separated && base.slice(separated.index + separated[0].length));
-    const plus = /(?<!\+)\+$/.test(base);
-    if (!plus && (!label || !editionLabel.test(label.trim()))) return base;
-    const end = plus ? base.length - 1 : wrapped?.index ?? separated?.index;
-    const next = base.slice(0, end).trim();
-    if (!next || next === base) return base;
-    base = next;
-  }
-}
-
-export function normalizeBaseAlbumTitle(title: string): string {
-  return normalize(baseTitle(title));
-}
-
-export function groupDuplicateEditions<T extends Edition>(editions: readonly T[]) {
+export function groupDuplicateEditions<T extends Edition>(input: readonly T[]) {
+  const editions = [...input].sort((a, b) => a.id.localeCompare(b.id));
   const parents = editions.map((_, index) => index);
-  const sizes = editions.map(() => 1);
-  const firstByIdentity = new Map<string, number>();
-  const matchedIdentities = new Set<string>();
+  const rosters = editions.map((edition) => {
+    const credits = editionCredits(edition);
+    return credits.length ? [credits] : [];
+  });
+  const matchedKeys = editions.map(() => new Set<string>());
+  const byBase = new Map<string, number[]>();
+  const byMbid = new Map<string, number[]>();
 
   function find(index: number): number {
     while (parents[index] !== index) {
@@ -41,54 +29,68 @@ export function groupDuplicateEditions<T extends Edition>(editions: readonly T[]
     return index;
   }
 
-  function match(identity: string, index: number) {
-    const first = firstByIdentity.get(identity);
-    if (first === undefined) {
-      firstByIdentity.set(identity, index);
-      return;
+  for (const [index, edition] of editions.entries()) {
+    const base = normalizeBaseAlbumTitle(edition.title);
+    const mbid = normalizeExactTitle(edition.mbid ?? "");
+    const sameBase = base ? byBase.get(base) ?? [] : [];
+    const sameMbid = mbid ? byMbid.get(mbid) ?? [] : [];
+    for (const other of new Set([...sameMbid, ...sameBase])) {
+      const { byMbid, byTitle } = duplicateMatch(edition, editions[other]);
+      if (!byMbid && !byTitle) continue;
+      const a = find(other);
+      const b = find(index);
+      if (a !== b) {
+        if (rosters[a].some((left) => rosters[b].some((right) => !sameAlbumCredits(left, right)))) continue;
+        parents[b] = a;
+        rosters[a].push(...rosters[b]);
+      }
+      if (byMbid) {
+        matchedKeys[index].add(`mbid:${mbid}`);
+        matchedKeys[other].add(`mbid:${mbid}`);
+      }
+      if (byTitle) {
+        for (const left of editionCredits(edition)) {
+          for (const right of editionCredits(editions[other])) {
+            if (!sameArtist(left, right)) continue;
+            const id = left.artistSpotifyId ?? right.artistSpotifyId;
+            const artist = id ? `spotify:${id}` : normalizeArtistName(left.artistName ?? "");
+            const key = `title:${JSON.stringify([artist, base])}`;
+            matchedKeys[index].add(key);
+            matchedKeys[other].add(key);
+          }
+        }
+      }
     }
-    matchedIdentities.add(identity);
-    const a = find(first);
-    const b = find(index);
-    if (a === b) return;
-    const [root, child] = sizes[a] >= sizes[b] ? [a, b] : [b, a];
-    parents[child] = root;
-    sizes[root] += sizes[child];
+    if (base) byBase.set(base, [...sameBase, index]);
+    if (mbid) byMbid.set(mbid, [...sameMbid, index]);
   }
 
-  const identities = editions.map(({ artistName, title, mbid }, index) => {
-    const artist = normalize(artistName ?? "");
-    const base = normalizeBaseAlbumTitle(title);
-    const mbidKey = mbid?.trim() ? `mbid:${normalize(mbid)}` : "";
-    const titleKey = artist && base ? `title:${JSON.stringify([artist, base])}` : "";
-    if (mbidKey) match(mbidKey, index);
-    if (titleKey) match(titleKey, index);
-    return { mbidKey, titleKey };
-  });
-
-  const reason = (byMbid: boolean, byTitle: boolean): MatchReason => byMbid && byTitle ? "both" : byMbid ? "mbid" : "title";
-  const identitiesByGroup = Map.groupBy(matchedIdentities, (key) => find(firstByIdentity.get(key)!));
-  const editionsByGroup = new Map<number, (T & { matchReason: MatchReason })[]>();
-  editions.forEach((edition, index) => {
-    const root = find(index);
-    if (sizes[root] < 2) return;
-    const members = editionsByGroup.get(root);
-    const { mbidKey, titleKey } = identities[index];
-    const matched = { ...edition, matchReason: reason(matchedIdentities.has(mbidKey), matchedIdentities.has(titleKey)) };
-    if (members) members.push(matched);
-    else editionsByGroup.set(root, [matched]);
-  });
-
-  return Array.from(editionsByGroup, ([root, members]) => {
-    const keys = identitiesByGroup.get(root)!.sort();
+  const members = Map.groupBy(editions.map((_, index) => index).filter((index) => matchedKeys[index].size), find);
+  const groups = Array.from(members.values(), (indices) => {
+    const keys = indices.flatMap((index) => [...matchedKeys[index]]).sort();
     const matchReason = reason(keys[0].startsWith("mbid:"), keys.at(-1)!.startsWith("title:"));
-    const editions = members.sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
-    const displayEdition = editions.find((edition) => edition.matchReason !== "mbid") ?? editions[0];
-    const groupKey = createHash("sha256").update(keys[0]).digest("hex");
+    const editionsInGroup = indices.map((index) => ({
+      ...editions[index],
+      matchReason: reason([...matchedKeys[index]].some((key) => key.startsWith("mbid:")),
+        [...matchedKeys[index]].some((key) => key.startsWith("title:"))),
+    })).sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+    const displayEdition = editionsInGroup.find((edition) => edition.matchReason !== "mbid") ?? editionsInGroup[0];
     return {
-      groupKey, matchReason, title: baseTitle(displayEdition.title), artistName: displayEdition.artistName,
-      albumIds: editions.map(({ id }) => id).sort(), editions,
+      key: keys[0], matchReason, title: baseAlbumTitle(displayEdition.title), artistName: displayEdition.artistName,
+      albumIds: editionsInGroup.map(({ id }) => id).sort(), editions: editionsInGroup,
     };
+  });
+
+  return groups.map(({ key, ...group }) => {
+    const credits = group.editions.flatMap(editionCredits);
+    const knownNames = new Set(credits.filter(({ artistSpotifyId }) => artistSpotifyId).map(({ artistName }) => normalizeArtistName(artistName ?? "")));
+    const roster = credits.flatMap(({ artistName, artistSpotifyId }) => {
+      if (artistSpotifyId) return [`spotify:${artistSpotifyId}`];
+      const name = normalizeArtistName(artistName ?? "");
+      return name && !knownNames.has(name) ? [`name:${name}`] : [];
+    });
+    const identity = JSON.stringify([key, [...new Set(roster)].sort()]);
+    return { ...group, groupKey: createHash("sha256").update(identity).digest("hex") };
   }).sort((a, b) => (a.artistName ?? "").localeCompare(b.artistName ?? "") ||
     a.title.localeCompare(b.title) || a.groupKey.localeCompare(b.groupKey));
 }

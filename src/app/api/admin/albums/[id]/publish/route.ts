@@ -1,11 +1,12 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 
 import { getDatabase } from "@/db";
-import { albums, inProgressTracks, listenEvents, tracks } from "@/db/schema";
+import { albums, appSettings, inProgressTracks, listenEvents, tracks } from "@/db/schema";
 import { albumProgress, isRecordId } from "@/lib/admin-dashboard";
 import { adminJson, requireAdminApi, requireSameOrigin } from "@/lib/auth";
 import { notifyAlbumPendingReview } from "@/lib/discord";
 import { albumCredits } from "@/lib/enrichment/catalog";
+import { activeProgressEdition, livePlaybackKey } from "@/lib/spotify-progress";
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const blocked = (await requireAdminApi()) ?? requireSameOrigin(request);
@@ -46,13 +47,16 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       completed: inProgressTracks.completed,
       durationMs: inProgressTracks.durationMs,
       playedMs: inProgressTracks.playedMs,
+      editionTotalTracks: inProgressTracks.editionTotalTracks,
+      updatedAt: inProgressTracks.updatedAt,
     }).from(inProgressTracks).where(eq(inProgressTracks.albumId, id));
     const catalogTracks = await tx.select({
       spotifyId: tracks.spotifyId,
       discNumber: tracks.discNumber,
       trackNumber: tracks.trackNumber,
-    }).from(tracks).where(eq(tracks.albumId, id));
-    const progress = albumProgress(tracked, album.totalTracks, catalogTracks);
+    }).from(tracks).where(eq(tracks.albumId, id)).orderBy(tracks.discNumber, tracks.trackNumber, tracks.id);
+    const [livePlayback] = await tx.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, livePlaybackKey));
+    const progress = albumProgress(tracked, album.totalTracks, catalogTracks, activeProgressEdition(livePlayback?.value, id));
 
     await tx.insert(listenEvents).values({
       albumId: album.id,

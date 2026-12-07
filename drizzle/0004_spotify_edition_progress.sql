@@ -1,0 +1,1 @@
+ALTER TABLE "in_progress_tracks" ADD COLUMN "edition_total_tracks" integer;

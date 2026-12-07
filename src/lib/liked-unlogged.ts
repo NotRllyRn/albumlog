@@ -1,38 +1,26 @@
-import { asc, eq, inArray, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import { albumArtists, albums, appSettings, artists, listenEvents, tracks } from "@/db/schema";
+import { albums, appSettings, listenEvents, tracks } from "@/db/schema";
 import { saveAlbumTracks } from "@/lib/admin-cms";
+import { compatibleReleaseGroupCredits, conflictingArtistIds, conflictingEditionMetadata, normalizeArtistName, normalizeBaseAlbumTitle, normalizeExactTitle, sameAlbumCredits,
+  spotifyAlbumCredits, spotifyReleaseYear, type ArtistIdentity, type EditionMetadata } from "@/lib/album-identity";
 import { CmsError } from "@/lib/cms-api";
-import { type Database, spotifyTrackFields, type Transaction } from "@/lib/enrichment/catalog";
+import { type Database, primaryCredits, readCatalogCredits, spotifyTrackFields, type Transaction } from "@/lib/enrichment/catalog";
 import { isProviderFieldLocked } from "@/lib/field-locks";
-import { likedAlbumsCacheKey, likedTracksSyncKey, type LikedAlbum, type LikedAlbumsCache } from "@/lib/liked-tracks";
-import { isSpotifyAlbumId, SpotifyError, type SpotifyClient } from "@/lib/spotify";
+import { likedAlbumCredits, likedAlbumsCacheKey, likedTracksSyncKey, type LikedAlbum, type LikedAlbumsCache } from "@/lib/liked-tracks";
+import { isSpotifyAlbumId, isSpotifyError, SpotifyError, type SpotifyAlbum, type SpotifyClient } from "@/lib/spotify";
+import { lockSpotifyCatalog, prepareSpotifyAlbumIdRestore } from "@/lib/spotify-catalog";
 import { importSpotifyAlbum, queueListeningJobs } from "@/lib/tracker";
 
 const dismissedKey = "ignored_liked_unlogged_ids";
-const editionLabel = /^(?:(?:super |ultra )?deluxe(?: edition| version)?|expanded(?: edition| version)?|(?:\d{4} )?remaster(?:ed)?(?: (?:edition|version|\d{4}))?|(?:\d+(?:st|nd|rd|th) )?anniversary(?: edition| version| remaster)?|(?:with )?bonus tracks?(?: edition| version)?|explicit(?: edition| version)?|(?:the )?complete(?: edition| version)?|special edition|standard edition)$/;
-const wrappedSuffix = /\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])$/u;
-const normalize = (value: string) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
-
-export function normalizeBaseAlbumTitle(title: string): string {
-  let base = normalize(title);
-  for (;;) {
-    const wrapped = wrappedSuffix.exec(base);
-    const separator = [...base.matchAll(/\s+-\s+|\s*[–—]\s*|:\s+/g)].at(-1);
-    const label = wrapped?.[1] ?? wrapped?.[2] ?? (separator && base.slice(separator.index + separator[0].length));
-    const trailingPlus = /(?<!\+)\+$/.test(base);
-    if (!trailingPlus && (!label || !editionLabel.test(label.trim()))) return base;
-    const next = base.slice(0, trailingPlus ? -1 : wrapped?.index ?? separator?.index).trim();
-    if (!next || next === base) return base;
-    base = next;
-  }
-}
 
 function getDateSuggestions(likedTracks: LikedAlbum["likedTracks"]) {
   const days = new Map<string, { date: string; isoTimestamp: string; trackTitles: string[] }>();
   for (const { addedAt, title } of likedTracks) {
-    const isoTimestamp = new Date(addedAt).toISOString();
+    const timestamp = new Date(addedAt);
+    if (!Number.isFinite(timestamp.getTime())) continue;
+    const isoTimestamp = timestamp.toISOString();
     const date = isoTimestamp.slice(0, 10);
     const day = days.get(date) ?? { date, isoTimestamp, trackTitles: [] };
     if (isoTimestamp < day.isoTimestamp) day.isoTimestamp = isoTimestamp;
@@ -45,26 +33,73 @@ function getDateSuggestions(likedTracks: LikedAlbum["likedTracks"]) {
 
 const albumFields = {
   id: albums.id, slug: albums.slug, title: albums.title, status: albums.status, rating: albums.rating,
-  releaseYear: albums.releaseYear, coverPath: albums.coverPath, coverUrl: albums.coverUrl,
+  releaseYear: albums.releaseYear, totalTracks: albums.totalTracks, coverPath: albums.coverPath, coverUrl: albums.coverUrl,
 };
 
-function readReportCatalog(db: Database | Transaction) {
-  return db.select({
-    album: albumFields, spotifyId: albums.spotifyId, mbid: albums.mbid,
-    artistName: artists.name, artistSpotifyId: artists.spotifyId,
-  }).from(albums)
-    .leftJoin(albumArtists, eq(albums.id, albumArtists.albumId))
-    .leftJoin(artists, eq(albumArtists.artistId, artists.id))
-    .orderBy(asc(albums.title), asc(albums.id));
+async function readReportCatalog(db: Database | Transaction) {
+  const rows = await db.select({
+    album: { ...albumFields, hidden: albums.hidden }, spotifyId: albums.spotifyId, mbid: albums.mbid,
+  }).from(albums);
+  const credits = await readCatalogCredits(db);
+  return rows.map((row) => {
+    const albumCredits = credits.get(row.album.id) ?? [];
+    return { ...row, credits: albumCredits, primaryCredits: primaryCredits(albumCredits),
+      exactTitle: normalizeExactTitle(row.album.title), baseTitle: normalizeBaseAlbumTitle(row.album.title),
+      mbid: normalizeExactTitle(row.mbid ?? "") };
+  });
 }
 
 type CatalogRow = Awaited<ReturnType<typeof readReportCatalog>>[number];
 export type LikedUnloggedItem = LikedAlbum & {
-  inCatalogAlbum: Pick<CatalogRow["album"], "id" | "slug" | "status" | "coverPath" | "coverUrl"> | null;
-  artistListenedAlbums: (CatalogRow["album"] & { isPotentialDuplicate: boolean })[];
+  inCatalogAlbum: Pick<CatalogRow["album"], "id" | "slug" | "status" | "coverPath" | "coverUrl" | "hidden"> | null;
+  catalogConflict: boolean;
+  conflictingQueuedAlbums: Pick<CatalogRow["album"], "id" | "slug">[];
+  artistListenedAlbums: (CatalogRow["album"] & { isPotentialDuplicate: boolean; editionConflict: boolean })[];
   potentialDuplicates: LikedUnloggedItem["artistListenedAlbums"];
   dateSuggestions: ReturnType<typeof getDateSuggestions>;
 };
+
+function indexCatalog(catalog: CatalogRow[]) {
+  return {
+    bySpotifyId: new Map(catalog.flatMap((row) => row.spotifyId ? [[row.spotifyId, row] as const] : [])),
+    byTitle: Map.groupBy(catalog, ({ exactTitle }) => exactTitle),
+  };
+}
+
+type SourceEdition = EditionMetadata & { title: string; credits: ArtistIdentity[] };
+
+function fromLikedAlbum(liked: LikedAlbum): SourceEdition {
+  return { title: liked.title, credits: likedAlbumCredits(liked), totalTracks: liked.totalTracks,
+    releaseYear: spotifyReleaseYear(liked.releaseDate) };
+}
+
+function fromSpotifyAlbum(source: SpotifyAlbum): SourceEdition {
+  return { title: source.name, credits: spotifyAlbumCredits(source.artists), totalTracks: source.total_tracks,
+    releaseYear: spotifyReleaseYear(source.release_date) };
+}
+
+function exactEditionMatch(a: SourceEdition, b: SourceEdition) {
+  const title = normalizeExactTitle(a.title);
+  return Boolean(title && title === normalizeExactTitle(b.title) && sameAlbumCredits(a.credits, b.credits) &&
+    !conflictingEditionMetadata(a, b));
+}
+
+function findCatalogMatch(
+  { bySpotifyId, byTitle }: ReturnType<typeof indexCatalog>,
+  spotifyId: string, source: SourceEdition,
+) {
+  const direct = bySpotifyId.get(spotifyId);
+  const exactTitle = normalizeExactTitle(source.title);
+  const matches = exactTitle ? byTitle.get(exactTitle) ?? [] : [];
+  const sameArtist = matches.filter((row) => row !== direct && sameAlbumCredits(source.credits, row.primaryCredits));
+  const compatible = sameArtist.filter(({ album }) => !conflictingEditionMetadata(source, album));
+  const logged = Boolean((direct && direct.album.status !== "listen_to") || compatible.some(({ album }) => album.status !== "listen_to"));
+  const queued = compatible.filter(({ album }) => album.status === "listen_to");
+  const differentEditions = sameArtist.filter(({ album }) => conflictingEditionMetadata(source, album));
+  const conflicts = !direct && queued.length > 1
+    ? queued.map(({ album }) => ({ id: album.id, slug: album.slug })).sort((a, b) => a.slug.localeCompare(b.slug)) : [];
+  return { logged, queued: direct ?? (queued.length === 1 ? queued[0] : undefined), conflicts, differentEditions };
+}
 
 export async function getLikedUnloggedReport(db: Database | Transaction) {
   const settings = await db.select().from(appSettings)
@@ -81,46 +116,54 @@ export async function getLikedUnloggedReport(db: Database | Transaction) {
 
   if (likedAlbums.length) {
     const catalog = await readReportCatalog(db);
-    const bySpotifyId = new Map(catalog.flatMap((row) => row.spotifyId ? [[row.spotifyId, row] as const] : []));
+    const index = indexCatalog(catalog);
     const listened = catalog.filter(({ album }) => album.status !== "listen_to");
-    const byArtistId = Map.groupBy(listened, ({ artistSpotifyId }) => artistSpotifyId);
-    const byArtistName = Map.groupBy(listened, ({ artistName }) => artistName ? normalize(artistName) : null);
-    const byMbid = Map.groupBy(listened, ({ mbid }) => mbid ? normalize(mbid) : null);
-
-    for (const liked of likedAlbums) {
-      const catalogRow = bySpotifyId.get(liked.spotifyId);
-      if (catalogRow && catalogRow.album.status !== "listen_to") continue;
-      const queued = catalogRow?.album;
-      const inCatalogAlbum = queued ? {
-        id: queued.id, slug: queued.slug, status: queued.status, coverPath: queued.coverPath, coverUrl: queued.coverUrl,
-      } : null;
-      const sameArtist = [
-        ...liked.artistSpotifyIds.flatMap((id) => byArtistId.get(id) ?? []),
-        ...liked.artistNames.map(normalize).filter(Boolean).flatMap((name) => byArtistName.get(name) ?? []),
-      ];
-      const byArtist = new Map(sameArtist.map((row) => [row.album.id, row]));
-      const exactTitle = normalize(liked.title);
-      if (exactTitle && [...byArtist.values()].some(({ album }) => normalize(album.title) === exactTitle)) continue;
-      const mbid = catalogRow?.mbid ? normalize(catalogRow.mbid) : null;
-      const title = normalizeBaseAlbumTitle(liked.title);
-      const byDuplicate = new Map<string, LikedUnloggedItem["potentialDuplicates"][number]>();
-      const artistListenedAlbums = [...byArtist.values()].map(({ album, mbid: listenedMbid }) => {
-        const isPotentialDuplicate = (title !== "" && title === normalizeBaseAlbumTitle(album.title)) ||
-          Boolean(mbid && listenedMbid && mbid === normalize(listenedMbid));
-        const release = { ...album, isPotentialDuplicate };
-        if (isPotentialDuplicate) byDuplicate.set(album.id, release);
-        return release;
-      }).sort((a, b) => a.title.localeCompare(b.title));
-      if (mbid) {
-        for (const { album } of byMbid.get(mbid) ?? []) {
-          byDuplicate.set(album.id, { ...album, isPotentialDuplicate: true });
+    const byBase = Map.groupBy(listened, ({ baseTitle }) => baseTitle);
+    const byMbid = Map.groupBy(listened, ({ mbid }) => mbid);
+    const byCredit = new Map<string, Set<CatalogRow>>();
+    for (const row of listened) {
+      for (const { artistSpotifyId, artistName } of row.credits) {
+        const name = normalizeArtistName(artistName ?? "");
+        const keys = [...(artistSpotifyId ? [`id:${artistSpotifyId}`] : []), ...(name ? [`name:${name}`] : [])];
+        for (const key of keys) {
+          const credited = byCredit.get(key) ?? new Set();
+          credited.add(row);
+          byCredit.set(key, credited);
         }
       }
+    }
+    const byTitle = (a: CatalogRow["album"], b: CatalogRow["album"]) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
+
+    for (const liked of likedAlbums) {
+      const source = fromLikedAlbum(liked);
+      const match = findCatalogMatch(index, liked.spotifyId, source);
+      if (match.logged) continue;
+      const queued = match.queued?.album;
+      const inCatalogAlbum = queued ? {
+        id: queued.id, slug: queued.slug, status: queued.status, coverPath: queued.coverPath, coverUrl: queued.coverUrl,
+        hidden: queued.hidden,
+      } : null;
+      const exactTitle = normalizeExactTitle(liked.title);
+      const baseTitle = normalizeBaseAlbumTitle(liked.title);
+      const artistRows = new Set([
+        ...liked.artistSpotifyIds.flatMap((id) => [...(byCredit.get(`id:${id}`) ?? [])]),
+        ...liked.artistNames.map(normalizeArtistName).flatMap((name) => [...(byCredit.get(`name:${name}`) ?? [])]),
+      ].filter((row) => sameAlbumCredits(source.credits, row.credits) || !conflictingArtistIds(source.credits, row.credits)));
+      const mbid = match.queued?.mbid;
+      const differentEditions = new Set(match.differentEditions);
+      const duplicates = new Set([
+        ...(baseTitle ? (byBase.get(baseTitle) ?? []).filter((row) => sameAlbumCredits(source.credits, row.primaryCredits)) : []),
+        ...(mbid ? (byMbid.get(mbid) ?? []).filter((row) => compatibleReleaseGroupCredits(source.credits, row.primaryCredits)) : []),
+      ].filter((row) => row.exactTitle !== exactTitle));
+      for (const row of differentEditions) duplicates.add(row);
+      const reviewFields = (row: CatalogRow) => ({ ...row.album, isPotentialDuplicate: duplicates.has(row), editionConflict: differentEditions.has(row) });
       const item = {
         ...liked,
         inCatalogAlbum,
-        artistListenedAlbums,
-        potentialDuplicates: [...byDuplicate.values()].sort((a, b) => a.title.localeCompare(b.title)),
+        catalogConflict: match.conflicts.length > 0,
+        conflictingQueuedAlbums: match.conflicts,
+        artistListenedAlbums: Array.from(artistRows, reviewFields).sort(byTitle),
+        potentialDuplicates: Array.from(duplicates, reviewFields).sort(byTitle),
         dateSuggestions: getDateSuggestions(liked.likedTracks),
       };
       (ignoredIds.has(liked.spotifyId) ? dismissed : items).push(item);
@@ -135,7 +178,7 @@ export async function getLikedUnloggedReport(db: Database | Transaction) {
     items, dismissed, lastSyncAt,
     summary: {
       total: items.length,
-      queued: items.filter(({ inCatalogAlbum }) => inCatalogAlbum).length,
+      queued: items.filter(({ inCatalogAlbum, catalogConflict }) => inCatalogAlbum || catalogConflict).length,
       potentialDuplicates: items.filter(({ potentialDuplicates }) => potentialDuplicates.length).length,
       dismissed: dismissed.length,
     },
@@ -150,6 +193,7 @@ const listenedAt = z.union([z.iso.date(), z.iso.datetime({ offset: true })])
 
 export const likedUnloggedPublishInput = z.strictObject({
   spotifyId: spotifyAlbumId,
+  expectedCatalogId: z.guid().toLowerCase().nullable(),
   listenedAt,
   status: z.enum(["pending_review", "reviewed"]).default("pending_review"),
   rating: z.int().min(0).max(100).optional(),
@@ -179,53 +223,115 @@ export async function publishLikedUnloggedAlbum(
 ) {
   const parsed = likedUnloggedPublishInput.safeParse(input);
   if (!parsed.success) throw new CmsError(parsed.error.issues[0].message);
-  const { spotifyId, status, rating } = parsed.data;
+  const { spotifyId, expectedCatalogId, status, rating } = parsed.data;
   const date = new Date(parsed.data.listenedAt);
 
   return db.transaction(async (tx) => {
-    async function findQueuedAlbum() {
+    await lockSpotifyCatalog(tx);
+    const [cached] = await tx.select({ value: appSettings.value }).from(appSettings)
+      .where(eq(appSettings.key, likedAlbumsCacheKey));
+    const liked = (cached?.value as LikedAlbumsCache | undefined)?.[spotifyId];
+    const index = indexCatalog(await readReportCatalog(tx));
+
+    async function fetchAlbum(id: string) {
+      const source = await spotify.getAlbum(id);
+      if (source.id !== id) throw new SpotifyError("Spotify returned a different album.", 502);
+      return source;
+    }
+
+    async function lockQueuedAlbum(id: string, expectedId?: string | null) {
       const [album] = await tx.select({
-        ...albumFields, hidden: albums.hidden, lockedFields: albums.lockedFields, totalTracks: albums.totalTracks,
-      }).from(albums).where(eq(albums.spotifyId, spotifyId)).for("update");
-      if (album && album.status !== "listen_to") throw new CmsError("This album is already logged.", 409);
-      if (album?.hidden) throw new CmsError("Unhide this album in the album editor before publishing.", 409);
+        ...albumFields, hidden: albums.hidden, lockedFields: albums.lockedFields,
+        spotifyId: albums.spotifyId, mbid: albums.mbid,
+      }).from(albums).where(eq(albums.id, id)).for("update");
+      if (!album || (expectedId !== undefined && album.id !== expectedId)) throw catalogChanged();
+      if (album.status !== "listen_to") throw new CmsError("This album is already logged.", 409);
+      if (album.hidden) throw new CmsError("Unhide this album in the album editor before publishing.", 409);
       return album;
     }
 
-    let album = await findQueuedAlbum();
-    const hasTracks = album && await tx.$count(tracks, eq(tracks.albumId, album.id));
-    const needsTracks = !hasTracks && !isProviderFieldLocked(album?.lockedFields ?? {}, "tracks");
-    if (needsTracks) {
-      const source = await spotify.getAlbum(spotifyId);
-      if (source.id !== spotifyId) throw new SpotifyError("Spotify returned a different album.", 502);
-      if (!album) {
-        await importSpotifyAlbum(tx, source);
-        album = (await findQueuedAlbum())!;
-      }
-      if (!isProviderFieldLocked(album.lockedFields, "tracks") &&
-          !(await tx.$count(tracks, eq(tracks.albumId, album.id)))) {
-        await saveAlbumTracks(tx, album.id, source.tracks.map(spotifyTrackFields));
-      }
+    function catalogChanged() {
+      return new CmsError("The catalog entry changed. Refresh Liked unlogged and reopen Publish.", 409);
     }
-    if (!album) throw new CmsError("Album not found.", 404);
 
-    const [cached] = await tx.select({ value: appSettings.value }).from(appSettings)
-      .where(eq(appSettings.key, likedAlbumsCacheKey));
-    const liked = (cached?.value as LikedAlbumsCache | undefined)?.[spotifyId]?.likedTracks ?? [];
-    if (liked.length) {
-      const ids = new Set(liked.flatMap(({ spotifyId }) => spotifyId ? [spotifyId] : []));
-      const titles = new Set(liked.map(({ title }) => normalize(title)));
-      const titlesWithoutId = new Set(liked.filter(({ spotifyId }) => !spotifyId).map(({ title }) => normalize(title)));
+    let source: SpotifyAlbum | undefined;
+    const direct = index.bySpotifyId.get(spotifyId);
+    let identity = liked ? fromLikedAlbum(liked) : direct
+      ? { ...direct.album, credits: direct.primaryCredits } : { title: "", credits: [] };
+    let match = findCatalogMatch(index, spotifyId, identity);
+    if (!match.logged && !match.queued && !match.conflicts.length) {
+      if (expectedCatalogId) throw catalogChanged();
+      source = await fetchAlbum(spotifyId);
+      identity = fromSpotifyAlbum(source);
+      // The album editor can add or change a catalog row while Spotify is being queried.
+      match = findCatalogMatch(indexCatalog(await readReportCatalog(tx)), spotifyId, identity);
+    }
+    if (match.logged) throw new CmsError("This album is already logged.", 409);
+    if (match.conflicts.length) throw new CmsError("Several queued entries match this album. Review the linked catalog entries before publishing.", 409);
+
+    let album;
+    let lockedIdentity: SourceEdition | undefined;
+    if (match.queued) {
+      album = await lockQueuedAlbum(match.queued.album.id, expectedCatalogId);
+      if (album.spotifyId !== spotifyId) {
+        const credits = await readCatalogCredits(tx, album.id);
+        lockedIdentity = { ...album, credits: primaryCredits(credits.get(album.id) ?? []) };
+        if (!exactEditionMatch(identity, lockedIdentity)) throw catalogChanged();
+      }
+    } else {
+      const imported = await importSpotifyAlbum(tx, source ?? await fetchAlbum(spotifyId));
+      if (!imported.inserted) throw catalogChanged();
+      album = await lockQueuedAlbum(imported.album.id);
+    }
+    const tracksLocked = isProviderFieldLocked(album.lockedFields, "tracks");
+    const hasTracks = !tracksLocked && Boolean(await tx.$count(tracks, eq(tracks.albumId, album.id)));
+    const restore = await prepareSpotifyAlbumIdRestore(tx, spotifyId, lockedIdentity ? {
+      keeper: { ...album, artistName: lockedIdentity.credits[0]?.artistName ?? null, primaryCredits: lockedIdentity.credits },
+      source: { ...identity, artistName: identity.credits[0]?.artistName ?? null, primaryCredits: identity.credits, mbid: null },
+      preserveTracklist: tracksLocked || hasTracks,
+    } : undefined);
+    let reassign = false;
+    if (!tracksLocked && !hasTracks) {
+      const tracklistId = restore.preferLikedEdition ? spotifyId : album.spotifyId ?? spotifyId;
+      let trackSource;
+      try {
+        trackSource = source?.id === tracklistId ? source : await fetchAlbum(tracklistId);
+      } catch (error) {
+        if (tracklistId === spotifyId || !lockedIdentity || !isSpotifyError(error) || error.status !== 404) throw error;
+        trackSource = source ?? await fetchAlbum(spotifyId);
+      }
+      if (lockedIdentity) {
+        const trackEdition = fromSpotifyAlbum(trackSource);
+        if (!exactEditionMatch(trackEdition, lockedIdentity) || !exactEditionMatch(trackEdition, identity)) {
+          throw new CmsError("Spotify returned a different edition. Refresh Liked unlogged and check the catalog entry.", 409);
+        }
+      }
+      reassign = Boolean(lockedIdentity && trackSource.id === spotifyId);
+      await saveAlbumTracks(tx, album.id, trackSource.tracks.map(spotifyTrackFields));
+    }
+
+    if (liked?.likedTracks.length) {
+      const ids = new Set(liked.likedTracks.flatMap(({ spotifyId }) => spotifyId ? [spotifyId] : []));
+      const titles = new Set(liked.likedTracks.map(({ title }) => normalizeExactTitle(title)));
+      const titlesWithoutId = new Set(liked.likedTracks.filter(({ spotifyId }) => !spotifyId).map(({ title }) => normalizeExactTitle(title)));
       const catalogTracks = await tx.select({ id: tracks.id, title: tracks.title, spotifyId: tracks.spotifyId })
         .from(tracks).where(eq(tracks.albumId, album.id));
-      const likedIds = catalogTracks.filter(({ spotifyId, title }) => spotifyId
-        ? ids.has(spotifyId) || titlesWithoutId.has(normalize(title))
-        : titles.has(normalize(title))).map(({ id }) => id);
-      if (likedIds.length) await tx.update(tracks).set({ spotifyLiked: true }).where(inArray(tracks.id, likedIds));
+      const alternateSpotifyId = !reassign && album.spotifyId !== spotifyId;
+      const likedIds = catalogTracks.filter((track) => {
+        if (track.spotifyId && ids.has(track.spotifyId)) return true;
+        const title = normalizeExactTitle(track.title);
+        return alternateSpotifyId || !track.spotifyId ? titles.has(title) : titlesWithoutId.has(title);
+      }).map(({ id }) => id);
+      if (likedIds.length) {
+        await tx.update(tracks).set({ spotifyLiked: true }).where(inArray(tracks.id, likedIds));
+      }
     }
 
+    await restore.apply(reassign);
     const [published] = await tx.update(albums).set({
       status, rating,
+      spotifyId: reassign ? spotifyId : undefined,
+      spotifyUrl: reassign && !isProviderFieldLocked(album.lockedFields, "spotifyUrl") ? `https://open.spotify.com/album/${spotifyId}` : undefined,
       firstListenedAt: sql`least(${albums.firstListenedAt}, ${date.toISOString()}::timestamptz)`,
       lastListenedAt: sql`greatest(${albums.lastListenedAt}, ${date.toISOString()}::timestamptz)`,
       listenCount: sql`greatest(${albums.listenCount}, 1)`,

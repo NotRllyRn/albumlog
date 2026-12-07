@@ -1,12 +1,15 @@
-import { asc, eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
-import { albumArtists, albums, appSettings, artists } from "@/db/schema";
+import { albums, appSettings } from "@/db/schema";
 import { groupDuplicateEditions } from "@/lib/album-duplicates";
-import type { Transaction } from "@/lib/enrichment/catalog";
+import { mergeCompatibility } from "@/lib/album-identity";
+import { primaryCredits, readCatalogCredits, type Transaction } from "@/lib/enrichment/catalog";
 
 export const ignoredDuplicateGroupsKey = "ignored_duplicate_groups";
 const ignoredGroup = z.object({
+  ignoreId: z.string().min(1).max(128).optional(),
   groupKey: z.string(),
   albumIds: z.array(z.string()),
   ignoredAt: z.iso.datetime(),
@@ -16,35 +19,50 @@ export async function getIgnoredDuplicateGroups(db: Transaction) {
   const [row] = await db.select({ value: appSettings.value }).from(appSettings)
     .where(eq(appSettings.key, ignoredDuplicateGroupsKey));
   if (!Array.isArray(row?.value)) return [];
-  return row.value.flatMap((entry) => {
+  const entries = row.value.flatMap((entry) => {
     const result = ignoredGroup.safeParse(entry);
-    return result.success ? [result.data] : [];
+    if (!result.success) return [];
+    const { groupKey, albumIds, ignoredAt, ignoreId } = result.data;
+    const identity = JSON.stringify([groupKey, [...new Set(albumIds)].sort()]);
+    return [{ groupKey, albumIds, ignoredAt, ignoreId: ignoreId ?? createHash("sha256").update(identity).digest("hex") }];
   });
+  return [...new Map(entries.map((entry) => [entry.ignoreId, entry])).values()];
 }
 
-function getDuplicateEditions(db: Transaction) {
-  const primary = db.select({ name: artists.name }).from(albumArtists)
-    .innerJoin(artists, eq(albumArtists.artistId, artists.id))
-    .where(eq(albumArtists.albumId, albums.id))
-    .orderBy(sql`(${albumArtists.role} = 'primary') desc`, asc(albumArtists.position), asc(artists.id))
-    .limit(1).as("primary_artist");
-
-  return db.select({
-    id: albums.id, slug: albums.slug, title: albums.title, artistName: primary.name,
+async function getDuplicateEditions(db: Transaction) {
+  const credits = await readCatalogCredits(db);
+  const rows = await db.select({
+    id: albums.id, slug: albums.slug, title: albums.title,
     status: albums.status, hidden: albums.hidden, rating: albums.rating, totalTracks: albums.totalTracks,
     listenCount: albums.listenCount, releaseYear: albums.releaseYear, coverPath: albums.coverPath,
     coverUrl: albums.coverUrl, mbid: albums.mbid, spotifyId: albums.spotifyId,
-  }).from(albums).leftJoinLateral(primary, sql`true`);
+  }).from(albums);
+  return rows.map((row) => {
+    const primary = primaryCredits(credits.get(row.id) ?? []);
+    return { ...row, artistName: primary[0]?.artistName ?? null, primaryCredits: primary };
+  });
 }
 
 export async function getDuplicateSnapshot(db: Transaction) {
   const editions = await getDuplicateEditions(db);
   const ignored = await getIgnoredDuplicateGroups(db);
-  const byGroupKey = new Map(ignored.map((entry) => [entry.groupKey, entry]));
-  const byAlbumIds = new Map(ignored.map((entry) => [JSON.stringify([...entry.albumIds].sort()), entry]));
-  const groups = groupDuplicateEditions(editions).map((group) => ({
-    ...group, ignored: byGroupKey.get(group.groupKey) ?? byAlbumIds.get(JSON.stringify(group.albumIds)),
-  }));
+  const current = groupDuplicateEditions(editions);
+  const candidates = current.flatMap(({ groupKey, albumIds }) => {
+    const members = new Set(albumIds);
+    return ignored.flatMap((entry) => {
+      const overlap = new Set(entry.albumIds.filter((id) => members.has(id))).size;
+      const sameKey = groupKey === entry.groupKey;
+      return overlap >= 2 || (sameKey && overlap === 1) ? [{ groupKey, entry, overlap, sameKey }] : [];
+    });
+  }).sort((a, b) => Number(b.sameKey) - Number(a.sameKey) || b.overlap - a.overlap);
+  const byGroupKey = new Map<string, (typeof ignored)[number]>();
+  const assigned = new Set<string>();
+  for (const { groupKey, entry } of candidates) {
+    if (byGroupKey.has(groupKey) || assigned.has(entry.ignoreId)) continue;
+    byGroupKey.set(groupKey, entry);
+    assigned.add(entry.ignoreId);
+  }
+  const groups = current.map((group) => ({ ...group, ignored: byGroupKey.get(group.groupKey) }));
   return { editions, ignored, groups };
 }
 
@@ -63,10 +81,13 @@ export async function getLinkedEditions(db: Transaction) {
     if (!queued.length) continue;
     const logged = visible.filter((edition): edition is typeof edition & LoggedEdition => edition.status !== "listen_to")
       .sort((a, b) => loggedStatusOrder[a.status] - loggedStatusOrder[b.status] || b.listenCount - a.listenCount);
-    if (!logged.length) continue;
-    for (const { id } of logged) linkedLoggedIds.add(id);
-    const { slug, title, status, releaseYear } = logged[0];
-    for (const { id } of queued) byQueuedId.set(id, { slug, title, status, releaseYear, count: logged.length });
+    for (const edition of queued) {
+      const matches = logged.filter((candidate) => mergeCompatibility(edition, candidate) === "match");
+      if (!matches.length) continue;
+      for (const { id } of matches) linkedLoggedIds.add(id);
+      const { slug, title, status, releaseYear } = matches[0];
+      byQueuedId.set(edition.id, { slug, title, status, releaseYear, count: matches.length });
+    }
   }
   return { byQueuedId, linkedLoggedIds };
 }

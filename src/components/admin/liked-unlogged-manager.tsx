@@ -2,10 +2,11 @@
 
 import { ArrowRight, ChevronRight, RefreshCw, X } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 
 import { AdminArtwork } from "@/components/admin/admin-artwork";
 import { cmsRequest, Field } from "@/components/admin/cms-controls";
+import { filters, likedAnchorView, matchesFilter, type Filter, type LikedView } from "@/components/admin/liked-unlogged-view";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { LikedUnloggedItem, LikedUnloggedReport } from "@/lib/liked-unlogged";
@@ -19,25 +20,15 @@ const syncDateFormat = new Intl.DateTimeFormat("en", {
 });
 const selectClass = "w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm min-h-11";
 const linkClass = "text-primary underline-offset-2 hover:underline focus-visible:underline";
-const filters = [
-  { value: "albums", label: "All albums" },
-  { value: "queued", label: "Queued only" },
-  { value: "three", label: "3+ liked tracks" },
-  { value: "duplicates", label: "Has potential duplicate" },
-  { value: "all", label: "All incl. singles" },
-] as const;
-type Filter = (typeof filters)[number]["value"];
 type Published = { album: { title: string; slug: string }; report: LikedUnloggedReport };
 
-function matchesFilter(item: LikedUnloggedItem, filter: Filter) {
-  switch (filter) {
-    case "albums": return item.albumType === "album" || item.inCatalogAlbum !== null;
-    case "queued": return item.inCatalogAlbum !== null;
-    case "three": return item.likedTracks.length >= 3;
-    case "duplicates": return item.potentialDuplicates.length > 0;
-    case "all": return true;
-  }
+function subscribeToHash(callback: () => void) {
+  window.addEventListener("hashchange", callback);
+  return () => window.removeEventListener("hashchange", callback);
 }
+
+const getHash = () => window.location.hash;
+const getServerHash = () => "";
 
 function getCover(item: LikedUnloggedItem) {
   return mediaUrl(item.inCatalogAlbum?.coverPath) ?? item.inCatalogAlbum?.coverUrl ?? item.coverUrl;
@@ -46,12 +37,22 @@ function getCover(item: LikedUnloggedItem) {
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 function CatalogState({ item }: { item: LikedUnloggedItem }) {
+  if (item.catalogConflict) {
+    return (
+      <span className="flex flex-wrap items-center gap-2">
+        <span className="admin-cms-chip bg-[var(--admin-amber-bg)] text-[var(--admin-amber)]">Review queued matches</span>
+        {item.conflictingQueuedAlbums.map(({ id, slug }) => (
+          <Link key={id} href={`/admin/albums/${id}`} className="underline underline-offset-2">{slug}</Link>
+        ))}
+      </span>
+    );
+  }
   return item.inCatalogAlbum ? (
     <Link href={`/admin/albums/${item.inCatalogAlbum.id}`}
       className="admin-cms-chip bg-[var(--admin-amber-bg)] text-[var(--admin-amber)] underline-offset-2 hover:underline">
-      Queued in Listen-to
+      {item.inCatalogAlbum.hidden ? "Queued and hidden · Unhide to publish" : "Queued in Listen-to"}
     </Link>
-  ) : <span className="admin-cms-chip bg-muted text-muted-foreground">Not in catalog</span>;
+  ) : <span className="admin-cms-chip bg-muted text-muted-foreground">New to catalog</span>;
 }
 
 function LikedTracks({ item }: { item: LikedUnloggedItem }) {
@@ -100,33 +101,36 @@ function ArtistReleases({ items }: { items: LikedUnloggedItem["artistListenedAlb
   );
 }
 
-function DuplicateNotice({ item }: { item: LikedUnloggedItem }) {
+function DuplicateNotice({ item, canReview = true }: { item: LikedUnloggedItem; canReview?: boolean }) {
   if (!item.potentialDuplicates.length) return null;
+  const editionConflict = item.potentialDuplicates.every((release) => release.editionConflict);
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-lg bg-[var(--admin-amber-bg)] px-3 py-2 text-sm">
       <p className="min-w-0 wrap-anywhere">
-        <span className="font-medium text-[var(--admin-amber)]">Possible duplicate of</span>{" "}
+        <span className="font-medium text-[var(--admin-amber)]">{editionConflict ? "Track count or year differs from" : "Possible duplicate of"}</span>{" "}
         {item.potentialDuplicates.map((release, index) => (
           <span key={release.id}>
             {index > 0 && ", "}
             <Link href={`/admin/albums/${release.id}`} className="underline underline-offset-2">{release.title}</Link>
+            {release.editionConflict && ` (${[release.releaseYear, release.totalTracks ? plural(release.totalTracks, "track") : null].filter(Boolean).join(" · ")})`}
           </span>
         ))}
       </p>
-      <Link href="/admin/duplicates"
+      {canReview && <Link href={`/admin/duplicates#liked-match-${item.spotifyId}`}
         className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md px-2 font-medium text-[var(--admin-amber)] transition-colors hover:bg-black/5">
-        Handle in Duplicates <ArrowRight className="size-4" aria-hidden />
-      </Link>
+        Compare editions <ArrowRight className="size-4" aria-hidden />
+      </Link>}
     </div>
   );
 }
 
 function LikedAlbumRow({
-  item, dismissed, busy, onPublish, onDismiss,
+  item, dismissed, busy, highlighted, onPublish, onDismiss,
 }: {
   item: LikedUnloggedItem;
   dismissed: boolean;
   busy: boolean;
+  highlighted: boolean;
   onPublish: () => void;
   onDismiss: () => void;
 }) {
@@ -136,8 +140,8 @@ function LikedAlbumRow({
   const meta = [item.artistNames.join(", "), item.releaseDate?.slice(0, 4)].filter(Boolean).join(" · ");
 
   return (
-    <article id={`liked-${item.spotifyId}`} aria-labelledby={headingId}
-      className="grid scroll-mt-24 grid-cols-[4.5rem_minmax(0,1fr)] items-start gap-x-4 gap-y-3 border-b border-border py-5 target:bg-accent/40 sm:grid-cols-[7rem_minmax(0,1fr)_auto] sm:gap-x-5">
+    <article id={`liked-${item.spotifyId}`} aria-labelledby={headingId} tabIndex={-1} data-highlighted={highlighted || undefined}
+      className="grid scroll-mt-24 grid-cols-[4.5rem_minmax(0,1fr)] items-start gap-x-4 gap-y-3 border-b border-border py-5 data-highlighted:bg-accent/40 sm:grid-cols-[7rem_minmax(0,1fr)_auto] sm:gap-x-5">
       <AdminArtwork url={getCover(item)} className="w-full shadow-sm sm:row-span-2" />
       <div className="min-w-0">
         <h2 id={headingId} className="wrap-anywhere text-lg leading-snug font-medium">{item.title}</h2>
@@ -151,13 +155,14 @@ function LikedAlbumRow({
         </div>
       </div>
       <div className="col-span-2 flex flex-wrap items-start gap-2 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:justify-end">
-        {!dismissed && <Button type="button" className="h-10" disabled={busy} onClick={onPublish}>Publish to site</Button>}
+        {!dismissed && <Button type="button" className="h-10"
+          disabled={busy || item.catalogConflict || item.inCatalogAlbum?.hidden} onClick={onPublish}>Publish to site</Button>}
         <Button type="button" variant="ghost" className="h-10 text-muted-foreground" disabled={busy} onClick={onDismiss}>
           {dismissed ? "Restore" : "Dismiss"}
         </Button>
       </div>
       <div className="col-span-2 min-w-0 space-y-2 sm:col-start-2 sm:col-end-4">
-        <DuplicateNotice item={item} />
+        <DuplicateNotice item={item} canReview={!dismissed} />
         <div className="flex flex-wrap gap-x-6">
           <LikedTracks item={item} />
           <details className="group min-w-0 basis-full">
@@ -208,6 +213,7 @@ function PublishDialog({
     try {
       const result = await cmsRequest<Published>(`${endpoint}/publish`, "POST", {
         spotifyId: item.spotifyId,
+        expectedCatalogId: item.inCatalogAlbum?.id ?? null,
         listenedAt: date === "today" ? new Date().toISOString() : date === "custom" ? customDate : selectedDate?.isoTimestamp,
         status,
         rating: status === "reviewed" && rating !== "" ? Number(rating) : undefined,
@@ -322,8 +328,10 @@ function PublishDialog({
 
 export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUnloggedReport }) {
   const [report, setReport] = useState(initialReport);
-  const [tab, setTab] = useState<"items" | "dismissed">("items");
-  const [filter, setFilter] = useState<Filter>("albums");
+  const hash = useSyncExternalStore(subscribeToHash, getHash, getServerHash);
+  const [override, setOverride] = useState<(LikedView & { hash: string }) | null>(null);
+  const anchorView = likedAnchorView(report, hash);
+  const { tab, filter } = override?.hash === hash ? override : anchorView;
   const [selected, setSelected] = useState<LikedUnloggedItem | null>(null);
   const [operation, setOperation] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -331,11 +339,19 @@ export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUn
   const [published, setPublished] = useState<Published["album"] | null>(null);
   const filterId = useId();
   const visible = report[tab].filter((item) => matchesFilter(item, filter));
+  const anchorId = visible.some(({ spotifyId }) => anchorView.anchorId === `liked-${spotifyId}`) ? anchorView.anchorId : null;
   const metrics = [
     { label: "Unlogged", value: report.summary.total },
     { label: "Queued with likes", value: report.summary.queued },
     { label: "Possible duplicates", value: report.summary.potentialDuplicates },
   ];
+
+  useEffect(() => {
+    if (!anchorId) return;
+    const row = document.getElementById(anchorId);
+    row?.scrollIntoView({ block: "start" });
+    row?.focus({ preventScroll: true });
+  }, [anchorId]);
 
   async function run(action: string, update: () => Promise<LikedUnloggedReport>) {
     if (operation) return;
@@ -391,7 +407,7 @@ export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUn
       <div className="mt-4 flex flex-wrap items-end justify-between gap-3 border-b border-border">
         <div className="flex gap-2" role="group" aria-label="Review queue">
           {([["items", "To review", report.summary.total], ["dismissed", "Dismissed", report.summary.dismissed]] as const).map(([value, label, count]) => (
-            <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}
+            <button key={value} type="button" aria-pressed={tab === value} onClick={() => setOverride({ hash, tab: value, filter })}
               className="-mb-px min-h-11 border-b-2 border-transparent px-3 font-medium text-muted-foreground transition-colors hover:text-foreground aria-pressed:border-primary aria-pressed:text-foreground">
               {label} <span className="font-normal tabular-nums text-muted-foreground">({count})</span>
             </button>
@@ -399,13 +415,17 @@ export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUn
         </div>
         <div className="mb-2 w-full sm:w-56">
           <label htmlFor={filterId} className="sr-only">Filter liked releases</label>
-          <select id={filterId} className={selectClass} value={filter} onChange={(event) => setFilter(event.target.value as Filter)}>
+          <select id={filterId} className={selectClass} value={filter}
+            onChange={(event) => setOverride({ hash, tab, filter: event.target.value as Filter })}>
             {filters.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
           </select>
         </div>
       </div>
       {error && <p role="alert" className="mt-2 text-destructive">{error}</p>}
       {note && <p role="status" className="mt-2 text-muted-foreground">{note}</p>}
+      {anchorView.missingAnchor && !published && (
+        <p role="status" className="mt-2 text-muted-foreground">That release is already logged or no longer in this list.</p>
+      )}
       {published && (
         <p role="status" className="mt-2">
           Published <Link className={linkClass} href={`/albums/${published.slug}`}>{published.title}</Link>.
@@ -413,8 +433,12 @@ export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUn
       )}
       {visible.length ? (
         <div>
+          {visible.length < report[tab].length && (
+            <p className="mt-2 text-sm text-muted-foreground">Showing {visible.length} of {report[tab].length} releases</p>
+          )}
           {visible.map((item) => (
             <LikedAlbumRow key={item.spotifyId} item={item} dismissed={tab === "dismissed"} busy={operation !== null}
+              highlighted={anchorId === `liked-${item.spotifyId}`}
               onPublish={() => setSelected(item)}
               onDismiss={() => void run(item.spotifyId, () => cmsRequest<LikedUnloggedReport>(`${endpoint}/dismiss`, "POST", {
                 spotifyId: item.spotifyId, dismissed: tab !== "dismissed",
@@ -423,7 +447,9 @@ export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUn
         </div>
       ) : (
         <p className="border-b border-border py-6 text-muted-foreground">
-          {report.lastSyncAt ? "No releases in this view." : "Scan Liked Songs to find releases to review."}
+          {report[tab].length ? "No releases match this filter. Choose All releases to see them."
+            : tab === "dismissed" ? "No dismissed releases."
+              : report.lastSyncAt ? "No liked releases to review." : "Scan Liked Songs to find releases to review."}
         </p>
       )}
       {selected && (

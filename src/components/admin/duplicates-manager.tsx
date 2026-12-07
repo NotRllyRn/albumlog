@@ -8,18 +8,19 @@ import { AdminArtwork } from "@/components/admin/admin-artwork";
 import { cmsRequest } from "@/components/admin/cms-controls";
 import { Button } from "@/components/ui/button";
 import type { DuplicateAction, DuplicateReview } from "@/lib/admin-duplicates";
+import { mergeCompatibility } from "@/lib/album-identity";
 import { statusLabels } from "@/lib/cms-labels";
-import type { LikedUnloggedItem } from "@/lib/liked-unlogged";
 import { mediaUrl } from "@/lib/media-path";
 
 type Group = DuplicateReview["groups"][number] | DuplicateReview["ignoredGroups"][number];
 type RunAction = (action: DuplicateAction, groupKey: string, message: string) => Promise<void>;
-type LikedMatch = Pick<LikedUnloggedItem, "spotifyId" | "title" | "artistNames" | "coverUrl" | "releaseDate" | "likedTracks" | "potentialDuplicates">;
+type LikedMatch = DuplicateReview["likedMatches"][number];
 
 const matches = { mbid: "MusicBrainz", title: "title and artist", both: "MusicBrainz and title" };
 const ignoredDate = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const quoted = (title: string) => `“${title}”`;
+const groupIdentity = (group: Group) => "ignoreId" in group ? group.ignoreId : group.groupKey;
 
 function EditionGroup({ group, ignored, busy, onAction }: {
   group: Group; ignored: boolean; busy: boolean; onAction: RunAction;
@@ -35,11 +36,16 @@ function EditionGroup({ group, ignored, busy, onAction }: {
   const keeper = group.editions.find((edition) => edition.id === target && selected.includes(target));
   // The kept edition is never deleted or merged away. Clear Keep first to delete it.
   const others = group.editions.filter(({ id }) => selected.includes(id) && id !== keeper?.id);
+  const unsafeMerge = keeper?.status === "listen_to" && others.some(({ status }) => status !== "listen_to");
+  const compatibility = keeper ? others.map((source) => mergeCompatibility(keeper, source)) : [];
+  const unmatchedMerge = compatibility.includes("unmatched");
+  const conflictingMerge = compatibility.includes("metadata_conflict");
+  const blockedMerge = unsafeMerge || unmatchedMerge || conflictingMerge;
 
   async function run(action: DuplicateAction, message: string) {
     setError("");
     try {
-      await onAction(action, group.groupKey, message);
+      await onAction(action, groupIdentity(group), message);
       dialog.current?.close();
       setSelection([]);
       setTarget("");
@@ -59,7 +65,10 @@ function EditionGroup({ group, ignored, busy, onAction }: {
     dialog.current?.showModal();
   }
 
-  const hint = !selected.length ? "Select editions, then mark the one to keep"
+  const hint = unsafeMerge ? "Keep a logged edition to merge it with a Listen-to entry"
+    : unmatchedMerge ? "Choose a keeper that matches each selected source by artist and title or MusicBrainz"
+    : conflictingMerge ? "Same-title releases with conflicting track counts or years need a shared MusicBrainz release group"
+    : !selected.length ? "Select editions, then mark the one to keep"
     : !keeper ? `${selected.length} selected. Mark one Keep to merge`
       : `${selected.length} selected. Keeping ${quoted(keeper.title)}`;
 
@@ -82,7 +91,7 @@ function EditionGroup({ group, ignored, busy, onAction }: {
               <p className="text-xs text-muted-foreground">Ignored {ignoredDate.format(new Date(group.ignoredAt))}</p>
             )}
             <Button type="button" variant="outline" className="h-10" disabled={busy}
-              onClick={() => void run({ action: "unignore", groupKey: group.groupKey }, `${quoted(group.title)} restored to review`)}>
+              onClick={() => void run({ action: "unignore", groupKey: group.groupKey, ignoreId: "ignoreId" in group ? group.ignoreId : undefined }, `${quoted(group.title)} restored to review`)}>
               Restore to review
             </Button>
           </div>
@@ -153,7 +162,7 @@ function EditionGroup({ group, ignored, busy, onAction }: {
               disabled={busy || !others.length} onClick={() => confirm("delete")}>
               {others.length ? `Delete ${plural(others.length, "edition")}` : "Delete"}
             </Button>
-            <Button type="button" className="h-10 max-w-full" disabled={busy || !keeper || !others.length} onClick={() => confirm("merge")}>
+            <Button type="button" className="h-10 max-w-full" disabled={busy || !keeper || !others.length || blockedMerge} onClick={() => confirm("merge")}>
               <span className="truncate">{keeper && others.length ? `Merge ${others.length} into ${quoted(keeper.title)}` : "Merge into kept"}</span>
             </Button>
           </div>
@@ -172,13 +181,13 @@ function EditionGroup({ group, ignored, busy, onAction }: {
         </h3>
         <p id={`${id}-details`} className="mt-2 text-muted-foreground">
           {confirmation === "merge"
-            ? "Listens, list entries, genres and likes move into the kept edition. These editions and their reviews are then deleted:"
-            : "These editions, their reviews and their listen history are removed from albumlog:"}
+            ? "Listens, list entries, genres and likes move into the kept edition. Partial plays from alternate editions are cleared. The selected editions below are deleted along with their tracklists, ratings and reviews."
+            : "The selected editions below and their tracklists, ratings, reviews and listen history are removed from albumlog."}
         </p>
         <ul className="mt-3 list-disc space-y-1 ps-5">
           {others.map((edition) => <li className="wrap-anywhere" key={edition.id}>{edition.title}</li>)}
         </ul>
-        {keeper && <p className="mt-3 text-sm text-muted-foreground">Kept: <span className="text-foreground">{keeper.title}</span></p>}
+        {keeper && <p className="mt-3 text-sm text-muted-foreground">Keeping <span className="text-foreground">{keeper.title}</span></p>}
         {error && <p className="mt-3 text-destructive" role="alert">{error}</p>}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <Button type="button" variant="outline" className="h-10" disabled={busy} onClick={() => {
@@ -186,7 +195,7 @@ function EditionGroup({ group, ignored, busy, onAction }: {
             dialog.current?.close();
           }}>Cancel</Button>
           <Button type="button" variant={confirmation === "delete" ? "destructive" : "default"} className="h-10"
-            disabled={busy || !others.length || (confirmation === "merge" && !keeper)} onClick={() => void (confirmation === "merge" && keeper
+            disabled={busy || !others.length || (confirmation === "merge" && (!keeper || blockedMerge))} onClick={() => void (confirmation === "merge" && keeper
               ? run({ action: "merge", targetId: keeper.id, sourceIds: others.map(({ id }) => id) },
                 `Merged ${plural(others.length, "edition")} into ${quoted(keeper.title)}`)
               : run({ action: "delete", albumIds: others.map(({ id }) => id) },
@@ -206,17 +215,18 @@ function LikedMatches({ items, busy, onDismiss }: {
   if (!items.length) return null;
   return (
     <section aria-labelledby="liked-matches" className="mt-10 border-t border-border pt-6">
-      <h2 id="liked-matches" className="admin-display text-2xl">Liked on Spotify, already logged</h2>
-      <p className="mt-1 text-muted-foreground">Uncataloged Liked Songs releases that look like an edition you’ve logged</p>
+      <h2 id="liked-matches" className="admin-display text-2xl">Possible Spotify edition matches</h2>
+      <p className="mt-1 text-muted-foreground">Compare these Liked Songs releases with editions you’ve logged. Open a release to log it separately, or move it to Dismissed in Liked unlogged.</p>
       <ul className="mt-4 divide-y divide-border border-y border-border">
         {items.map((item) => (
-          <li key={item.spotifyId} className="grid gap-3 py-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-center md:gap-6">
+          <li key={item.spotifyId} id={`liked-match-${item.spotifyId}`} className="grid scroll-mt-24 gap-3 py-4 target:bg-accent/40 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-center md:gap-6">
             <div className="flex min-w-0 items-center gap-3">
               <AdminArtwork url={item.coverUrl} className="size-12" />
               <div className="min-w-0">
                 <p className="wrap-anywhere font-medium">{item.title}</p>
                 <p className="wrap-anywhere text-xs text-muted-foreground">
-                  {[item.artistNames.join(", "), item.releaseDate?.slice(0, 4), `${plural(item.likedTracks.length, "liked track")}`].filter(Boolean).join(" · ")}
+                  {[item.artistNames.join(", "), item.releaseDate?.slice(0, 4), item.totalTracks ? plural(item.totalTracks, "track") : null,
+                    plural(item.likedTrackCount, "liked track")].filter(Boolean).join(" · ")}
                 </p>
               </div>
             </div>
@@ -230,7 +240,7 @@ function LikedMatches({ items, busy, onDismiss }: {
                       {release.title}
                     </Link>
                     <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                      {[statusLabels[release.status], release.releaseYear].filter(Boolean).join(" · ")}
+                      {[statusLabels[release.status], release.releaseYear, release.totalTracks ? plural(release.totalTracks, "track") : null].filter(Boolean).join(" · ")}
                     </span>
                   </li>
                 ))}
@@ -249,11 +259,8 @@ function LikedMatches({ items, busy, onDismiss }: {
   );
 }
 
-export function DuplicatesManager({ initialReview, initialLikedMatches }: {
-  initialReview: DuplicateReview; initialLikedMatches: LikedMatch[];
-}) {
+export function DuplicatesManager({ initialReview }: { initialReview: DuplicateReview }) {
   const [review, setReview] = useState(initialReview);
-  const [likedMatches, setLikedMatches] = useState(initialLikedMatches);
   const [ignored, setIgnored] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
@@ -266,7 +273,7 @@ export function DuplicatesManager({ initialReview, initialLikedMatches }: {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  async function run(action: DuplicateAction, groupKey: string, message: string) {
+  async function run(action: DuplicateAction, groupId: string, message: string) {
     setBusy(true);
     setNotice(null);
     try {
@@ -274,7 +281,7 @@ export function DuplicatesManager({ initialReview, initialLikedMatches }: {
       setReview(next);
       setNotice({ text: message, tone: "ok" });
       const visible = ignored ? next.ignoredGroups : next.groups;
-      if (!visible.some((group) => group.groupKey === groupKey)) {
+      if (!visible.some((group) => groupIdentity(group) === groupId)) {
         requestAnimationFrame(() => activeView.current?.focus());
       }
     } finally {
@@ -287,7 +294,7 @@ export function DuplicatesManager({ initialReview, initialLikedMatches }: {
     setNotice(null);
     try {
       await cmsRequest("/api/admin/liked-unlogged/dismiss", "POST", { spotifyId: item.spotifyId, dismissed: true });
-      setLikedMatches((current) => current.filter(({ spotifyId }) => spotifyId !== item.spotifyId));
+      setReview((current) => ({ ...current, likedMatches: current.likedMatches.filter(({ spotifyId }) => spotifyId !== item.spotifyId) }));
       setNotice({ text: `${quoted(item.title)} dismissed from Liked unlogged`, tone: "ok" });
     } catch (error) {
       setNotice({ text: error instanceof Error ? error.message : "Couldn’t dismiss this release.", tone: "error" });
@@ -332,7 +339,7 @@ export function DuplicatesManager({ initialReview, initialLikedMatches }: {
 
       {groups.length ? (
         <div className="space-y-4">
-          {groups.map((group) => <EditionGroup key={`${ignored}-${group.groupKey}`} group={group} ignored={ignored} busy={busy} onAction={run} />)}
+          {groups.map((group) => <EditionGroup key={`${ignored}-${groupIdentity(group)}`} group={group} ignored={ignored} busy={busy} onAction={run} />)}
         </div>
       ) : (
         <p className="rounded-xl border border-border bg-card px-5 py-6 text-muted-foreground">
@@ -340,7 +347,7 @@ export function DuplicatesManager({ initialReview, initialLikedMatches }: {
         </p>
       )}
 
-      {!ignored && <LikedMatches items={likedMatches} busy={busy} onDismiss={(item) => void dismissLiked(item)} />}
+      {!ignored && <LikedMatches items={review.likedMatches} busy={busy} onDismiss={(item) => void dismissLiked(item)} />}
     </div>
   );
 }

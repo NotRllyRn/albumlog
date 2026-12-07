@@ -266,6 +266,7 @@ export const inProgressTracks = pgTable(
     trackSpotifyId: text("track_spotify_id").notNull(),
     playedMs: integer("played_ms").notNull().default(0),
     durationMs: integer("duration_ms").notNull(),
+    editionTotalTracks: integer("edition_total_tracks"),
     completed: boolean().notNull().default(false),
     updatedAt: updatedAt(),
   },
