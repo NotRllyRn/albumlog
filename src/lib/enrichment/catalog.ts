@@ -2,6 +2,9 @@ import { asc, eq } from "drizzle-orm";
 
 import type { getDatabase } from "@/db";
 import { albumArtists, artists } from "@/db/schema";
+import type { SpotifyTrack } from "@/lib/spotify";
+
+import { httpsUrl } from "./provider-utils";
 
 export type Database = ReturnType<typeof getDatabase>["db"];
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -20,4 +23,16 @@ export function albumCredits(db: Database | Transaction, albumId: string) {
 
 export function primaryArtist(credits: Awaited<ReturnType<typeof albumCredits>>) {
   return credits.find(({ role }) => role === "primary") ?? credits[0];
+}
+
+export function spotifyTrackFields(track: SpotifyTrack) {
+  return {
+    title: track.name,
+    discNumber: track.disc_number,
+    trackNumber: track.track_number,
+    durationMs: track.duration_ms,
+    explicit: track.explicit,
+    spotifyId: track.linked_from?.id ?? track.id,
+    previewUrl: httpsUrl(track.preview_url) ?? null,
+  };
 }

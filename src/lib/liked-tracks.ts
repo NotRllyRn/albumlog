@@ -8,9 +8,35 @@ import { isSpotifyError, SpotifyError, type SpotifyClient } from "@/lib/spotify"
 type Database = ReturnType<typeof getDatabase>["db"];
 type SyncState = { lastAddedAt: string | null; lastFullSyncAt: string; total: number };
 
-const stateKey = "spotify_liked_tracks_sync";
+export const likedTracksSyncKey = "spotify_liked_tracks_sync";
+export const likedAlbumsCacheKey = "spotify_liked_albums_cache";
 const fullSyncIntervalMs = 24 * 60 * 60_000;
 const pageSize = 50;
+
+type LikedTrack = { spotifyId: string | null; title: string; addedAt: string };
+export type LikedAlbum = {
+  spotifyId: string;
+  title: string;
+  artistNames: string[];
+  artistSpotifyIds: string[];
+  albumType: "album" | "single" | "compilation" | null;
+  totalTracks: number | null;
+  releaseDate: string | null;
+  coverUrl: string | null;
+  spotifyUrl: string | null;
+  likedTracks: LikedTrack[];
+};
+export type LikedAlbumsCache = Record<string, LikedAlbum>;
+
+function dedupeLikedTracks(tracks: LikedTrack[]) {
+  const byKey = new Map<string, LikedTrack>();
+  for (const track of tracks) {
+    const key = track.spotifyId ?? JSON.stringify([track.title, track.addedAt]);
+    const existing = byKey.get(key);
+    if (!existing || Date.parse(track.addedAt) >= Date.parse(existing.addedAt)) byKey.set(key, track);
+  }
+  return [...byKey.values()];
+}
 
 function trackKey(artist: string, title: string) {
   const normalize = (value: string) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
@@ -26,8 +52,10 @@ export function syncLikedTracks(
     const lock = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(781935501, 3) as acquired`);
     if (!lock.rows[0]?.acquired) return { skipped: true };
 
-    const [stored] = await tx.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, stateKey));
-    const previous = stored?.value as SyncState | undefined;
+    const stored = await tx.select({ key: appSettings.key, value: appSettings.value }).from(appSettings)
+      .where(inArray(appSettings.key, [likedTracksSyncKey, likedAlbumsCacheKey]));
+    const previous = stored.find(({ key }) => key === likedTracksSyncKey)?.value as SyncState | undefined;
+    const cached = stored.find(({ key }) => key === likedAlbumsCacheKey)?.value as LikedAlbumsCache | undefined;
     let nextRequestAt = 0;
     async function getPage(offset: number) {
       for (let attempt = 0; ; attempt++) {
@@ -49,11 +77,12 @@ export function syncLikedTracks(
     const firstPage = await getPage(0);
     let page = firstPage;
     const total = firstPage.total;
-    const full = forceFull || !previous || !(Date.now() - Date.parse(previous.lastFullSyncAt) < fullSyncIntervalMs)
+    const full = forceFull || !cached || !previous || !(Date.now() - Date.parse(previous.lastFullSyncAt) < fullSyncIntervalMs)
       || total < previous.total;
     const cutoff = !full && previous.lastAddedAt ? Date.parse(previous.lastAddedAt) : -Infinity;
     let lastAddedAt = full ? null : previous.lastAddedAt;
     const spotifyIds = new Set<string>();
+    const scannedAlbums = new Map<string, LikedAlbum>();
     const artistIdsByNameAndTitle = new Map<string, Set<string | null>>();
     let offset = 0;
 
@@ -75,6 +104,24 @@ export function syncLikedTracks(
         if (!track) continue;
         if (track.id) spotifyIds.add(track.id);
         if (track.linked_from?.id) spotifyIds.add(track.linked_from.id);
+        const album = track.album;
+        if (album?.id) {
+          const credits = album.artists?.length ? album.artists : track.artists;
+          const entry = scannedAlbums.get(album.id) ?? {
+            spotifyId: album.id,
+            title: album.name,
+            artistNames: credits.map(({ name }) => name),
+            artistSpotifyIds: credits.flatMap(({ id }) => id ? [id] : []),
+            albumType: album.album_type ?? null,
+            totalTracks: album.total_tracks ?? null,
+            releaseDate: album.release_date ?? null,
+            coverUrl: album.images?.[0]?.url ?? null,
+            spotifyUrl: album.external_urls?.spotify ?? null,
+            likedTracks: [],
+          };
+          entry.likedTracks.push({ spotifyId: track.linked_from?.id || track.id, title: track.name, addedAt: added_at });
+          scannedAlbums.set(album.id, entry);
+        }
         for (const artist of track.artists) {
           const key = trackKey(artist.name, track.name);
           const ids = artistIdsByNameAndTitle.get(key) ?? new Set<string | null>();
@@ -93,7 +140,7 @@ export function syncLikedTracks(
           head.items.some(({ added_at, track }, index) => {
             const original = firstPage.items[index];
             return added_at !== original.added_at || track?.id !== original.track?.id ||
-              track?.linked_from?.id !== original.track?.linked_from?.id;
+              track?.linked_from?.id !== original.track?.linked_from?.id || track?.album?.id !== original.track?.album?.id;
           })) {
         throw new SpotifyError("Spotify saved tracks changed during pagination. Retry the sync.", 502);
       }
@@ -133,8 +180,17 @@ export function syncLikedTracks(
 
     const now = new Date();
     const value: SyncState = { lastAddedAt, lastFullSyncAt: full ? now.toISOString() : previous.lastFullSyncAt, total };
-    await tx.insert(appSettings).values({ key: stateKey, value, updatedAt: now }).onConflictDoUpdate({
-      target: appSettings.key, set: { value, updatedAt: now },
+    const settings: (typeof appSettings.$inferInsert)[] = [{ key: likedTracksSyncKey, value, updatedAt: now }];
+    if (full || scannedAlbums.size) {
+      const cache = new Map(Object.entries(full ? {} : cached ?? {}));
+      for (const [id, entry] of scannedAlbums) {
+        entry.likedTracks = dedupeLikedTracks([...(cache.get(id)?.likedTracks ?? []), ...entry.likedTracks]);
+        cache.set(id, entry);
+      }
+      settings.push({ key: likedAlbumsCacheKey, value: Object.fromEntries(cache), updatedAt: now });
+    }
+    await tx.insert(appSettings).values(settings).onConflictDoUpdate({
+      target: appSettings.key, set: { value: sql`excluded.value`, updatedAt: now },
     });
     return { skipped: false, full, updated, total };
   });

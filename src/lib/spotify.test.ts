@@ -151,6 +151,27 @@ describe("Spotify requests", () => {
     expect(request.mock.calls[0][0]).toBe("https://api.spotify.com/v1/me/tracks?limit=50&offset=0");
   });
 
+  it("keeps saved album metadata and tolerates malformed optional album details", async () => {
+    const { request, spotify } = setup();
+    const album = {
+      id: "album", name: "Album", album_type: "album", total_tracks: 3, release_date: "2024-01",
+      images: [{ url: "https://i.scdn.co/image/album" }], artists: [{ id: "artist", name: "Artist" }],
+      external_urls: { spotify: "https://open.spotify.com/album/album" },
+    };
+    const track = { id: "track", name: "Track", artists: album.artists };
+    const page = {
+      items: [
+        { added_at: "2026-12-01T00:00:00Z", track: { ...track, album } },
+        { added_at: "2026-12-01T00:00:00Z", track: { ...track, album: { name: "Local", album_type: "" } } },
+      ],
+      next: null, offset: 0, total: 2,
+    };
+    request.mockResolvedValueOnce(Response.json(page));
+    await expect(spotify.getSavedTracks()).resolves.toEqual({
+      ...page, items: [page.items[0], { ...page.items[1], track: { ...track, album: null } }],
+    });
+  });
+
   it("retries a short rate limit response and accepts 204 playback", async () => {
     const { request, spotify } = setup();
     request.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "0" } }));

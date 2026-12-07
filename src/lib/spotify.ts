@@ -65,6 +65,7 @@ type SpotifyPage<T> = { items: T[]; next: string | null; offset: number };
 type AlbumResponse = SpotifyAlbumSummary & { tracks?: SpotifyPage<SpotifyTrack> };
 export type SpotifyAlbum = SpotifyAlbumSummary & { tracks: SpotifyTrack[] };
 export type SpotifySavedAlbum = { album: SpotifyAlbumSummary | null; added_at: string };
+const savedTrackArtists = z.array(z.object({ id: z.string().nullable(), name: z.string() }));
 const savedTracksPage = z.object({
   items: z.array(z.object({
     added_at: z.iso.datetime({ offset: true }),
@@ -72,7 +73,17 @@ const savedTracksPage = z.object({
       id: z.string().nullable(),
       name: z.string(),
       linked_from: z.object({ id: z.string() }).optional(),
-      artists: z.array(z.object({ id: z.string().nullable(), name: z.string() })),
+      artists: savedTrackArtists,
+      album: z.object({
+        id: z.string().nullish(),
+        name: z.string(),
+        album_type: z.enum(["album", "single", "compilation"]).nullish(),
+        total_tracks: z.int().nonnegative().nullish(),
+        release_date: z.string().nullish(),
+        images: z.array(z.object({ url: z.string() })).nullish(),
+        artists: savedTrackArtists.nullish(),
+        external_urls: z.object({ spotify: z.string().optional() }).nullish(),
+      }).nullish().catch(null),
     }).nullable(),
   })),
   next: z.string().nullable(),

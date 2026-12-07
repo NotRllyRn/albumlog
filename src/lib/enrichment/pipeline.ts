@@ -9,7 +9,7 @@ import { getSpotifyClient, isSpotifyAlbumId, spotifyCatalogConfigured } from "@/
 
 import * as apple from "./apple-music";
 import { canonicalizeGenre, getCanonicalGenreAllowlist, normalizeGenreKey } from "./canonical-genres";
-import { AlbumNotFound, albumCredits, type Database, primaryArtist, type Transaction } from "./catalog";
+import { AlbumNotFound, albumCredits, type Database, primaryArtist, spotifyTrackFields, type Transaction } from "./catalog";
 import * as discogs from "./discogs";
 import * as lastfm from "./lastfm";
 import { fetchRemoteImage } from "./media-download";
@@ -242,15 +242,7 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
     }
 
     const tracklist = await tx.select().from(tracks).where(eq(tracks.albumId, album.id));
-    const spotifyTracks = spotifyAlbum?.tracks.length ? spotifyAlbum.tracks.map((track) => ({
-      title: track.name,
-      discNumber: track.disc_number,
-      trackNumber: track.track_number,
-      durationMs: track.duration_ms,
-      explicit: track.explicit,
-      spotifyId: track.linked_from?.id ?? track.id,
-      previewUrl: httpsUrl(track.preview_url) ?? null,
-    })) : undefined;
+    const spotifyTracks = spotifyAlbum?.tracks.length ? spotifyAlbum.tracks.map(spotifyTrackFields) : undefined;
     const releaseDate = musicBrainzInfo?.releaseDate ?? spotifyDate ?? (current.releaseDate ? undefined : fallbackDate);
     const releaseYear = musicBrainzInfo?.releaseYear ?? (releaseDate ? Number(releaseDate.slice(0, 4)) : undefined);
     const unchangedCover = current.coverPath === album.coverPath && current.coverUrl === album.coverUrl;

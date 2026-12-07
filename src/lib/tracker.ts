@@ -56,7 +56,7 @@ async function findAlbum(tx: Transaction, spotifyId: string) {
   return album;
 }
 
-async function importAlbum(tx: Transaction, source: SpotifyAlbumSummary) {
+export async function importSpotifyAlbum(tx: Transaction, source: SpotifyAlbumSummary) {
   const spotifyId = stripNul(source.id);
   const title = stripNul(source.name);
   const releaseDate = stripNul(source.release_date);
@@ -97,7 +97,7 @@ async function importAlbum(tx: Transaction, source: SpotifyAlbumSummary) {
   return { album, inserted };
 }
 
-async function queueListeningJobs(tx: Transaction, albumId: string, startListening: boolean) {
+export async function queueListeningJobs(tx: Transaction, albumId: string, startListening: boolean) {
   // The caller has inserted or locked the album row, serializing with Admin refresh.
   const types = startListening ? (["embed_audio", "enrich_album"] as const) : (["enrich_album"] as const);
   const active = await tx.select({ type: jobs.type }).from(jobs).where(and(
@@ -372,7 +372,7 @@ export async function pollSpotifyPlayback(
       const continuingAlbumId = sameAlbum && !restarted && (sameTrack || previous.isPlaying)
         ? previous.albumId : null;
       // A deleted album stays out of the catalog while this playback continues.
-      if (live.isPlaying && !album && !continuingAlbumId) album = (await importAlbum(tx, track.album)).album;
+      if (live.isPlaying && !album && !continuingAlbumId) album = (await importSpotifyAlbum(tx, track.album)).album;
 
       if (album && live.isPlaying) {
         if (album.status === "listen_to") {
@@ -465,7 +465,7 @@ export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient
       imported += await db.transaction(async (tx) => {
         const existing = await findAlbum(tx, stripNul(album.id));
         if (existing) return 0;
-        const result = await importAlbum(tx, album);
+        const result = await importSpotifyAlbum(tx, album);
         if (!result.inserted) return 0;
         await updateAlbumMetadataVector(tx, result.album.id);
         await queueListeningJobs(tx, result.album.id, false);
