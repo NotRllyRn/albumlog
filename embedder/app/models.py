@@ -27,8 +27,8 @@ if TYPE_CHECKING:
 EFFNET_FILE = "discogs-effnet-bsdynamic-1.onnx"
 EFFNET_URL = f"https://essentia.upf.edu/models/feature-extractors/discogs-effnet/{EFFNET_FILE}"
 EFFNET_SHA256 = "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c"
-CLAP_ID = "laion/larger_clap_music"
-CLAP_REVISION = "a0b4534a14f58e20944452dff00a22a06ce629d1"
+CLAP_ID = "laion/clap-htsat-unfused"
+CLAP_REVISION = "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a"
 SPAWN = get_context("spawn")
 ALBUM_TIMEOUT_SECONDS = 600
 TEXT_TIMEOUT_SECONDS = 60
@@ -176,7 +176,7 @@ class EffNetEmbedder:
 
 
 class ClapEmbedder:
-    name = "larger_clap_music"
+    name = "clap-htsat-unfused"
     dimensions = 512
 
     def __init__(self, settings: Settings, *, text_only: bool = False):

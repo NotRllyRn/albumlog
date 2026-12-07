@@ -7,7 +7,8 @@ export const emptyAlbum: AlbumDetail = {
   releaseDate: null, releaseYear: null, explicit: false, totalTracks: null, lengthMs: null,
   coverUrl: null, coverPath: null, spotifyId: null, spotifyUrl: null, lastfmUrl: null, lastfmPlaycount: null, mbid: null,
   discogsId: null, appleMusicId: null, rating: null, favorite: false, notes: null, reviewBody: null,
-  unreleased: false, hidden: false, lockedFields: {}, listenCount: 0, artists: [], genres: [], tracks: [],
+  unreleased: false, hidden: false, lockedFields: {}, listenCount: 0, audioSourceUrl: null,
+  artists: [], genres: [], tracks: [],
 };
 
 export const providerLabels = {

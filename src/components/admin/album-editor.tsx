@@ -11,6 +11,7 @@ import {
 } from "@/components/admin/album-draft";
 import { AlbumLinksField, LastfmListenersField, RatingField, ReviewField, TracklistField } from "@/components/admin/album-editor-fields";
 import { ArtworkField, cmsRequest, Field, LockButton } from "@/components/admin/cms-controls";
+import { YouTubeAudioPicker } from "@/components/admin/youtube-audio-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -370,6 +371,15 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
           </Button>
         )}
       </header>
+      {!creating && (
+        <YouTubeAudioPicker
+          endpoint={endpoint}
+          initialQuery={[saved.artists.find(({ role }) => role === "primary")?.name ?? saved.artists[0]?.name, saved.title]
+            .filter(Boolean).join(" ")}
+          initialAudioSourceUrl={saved.audioSourceUrl}
+          disabled={busy}
+        />
+      )}
       <form ref={form} noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
         <fieldset disabled={busy} className="min-w-0">
           {creating ? (

@@ -5,6 +5,7 @@ import { getDatabase } from "@/db";
 import { jobs } from "@/db/schema";
 import { adminJson, requireAdminApi, requireSameOrigin } from "@/lib/auth";
 import { readCmsInput } from "@/lib/cms-api";
+import { wakeEmbedder } from "@/lib/embedder";
 
 const input = z.union([
   z.strictObject({ jobId: z.guid() }),
@@ -50,12 +51,7 @@ export async function POST(request: Request) {
     updatedAt: now,
   }).where(condition).returning({ id: jobs.id });
 
-  if (retried.length > 0 && process.env.EMBEDDER_URL) {
-    fetch(`${process.env.EMBEDDER_URL.replace(/\/$/, "")}/jobs/wake`, {
-      method: "POST",
-      signal: AbortSignal.timeout(2_000),
-    }).catch(() => {});
-  }
+  if (retried.length > 0) wakeEmbedder();
 
   return adminJson({ retried: retried.length });
 }

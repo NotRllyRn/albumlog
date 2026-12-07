@@ -375,6 +375,32 @@ def test_matching_helpers_handle_apostrophes_commas_diacritics_and_cobilled():
     assert not previews._artist_matches("Tyler, The Creator", "Tyler")
 
 
+def test_artist_parts_split_latin_and_cjk_without_losing_full_credit():
+    artist = "攬佬SKAI ISYOURGOD"
+    assert previews._artist_parts(artist) == {"攬佬skai isyourgod", "攬佬", "skai isyourgod"}
+    assert previews._artist_matches("SKAI ISYOURGOD", artist)
+    assert previews._artist_matches("攬佬", artist)
+    assert previews._artist_parts("Röyksopp宇多田ヒカル") == {"royksopp宇多田ヒカル", "royksopp", "宇多田ヒカル"}
+
+
+@pytest.mark.parametrize("title,halves", [
+    ("八方來財(Stacks from All Sides)", ["八方來財", "Stacks from All Sides"]),
+    ("Stacks from All Sides（八方來財）", ["Stacks from All Sides", "八方來財"]),
+])
+def test_bilingual_title_matching_and_search(title, halves):
+    assert previews._title_match_rank(title, title) == 2
+    for name in halves:
+        assert previews._title_match_rank(name, title) == 1
+        assert previews._title_match_rank(title, f"{name} (Deluxe Edition)") == 1
+    assert previews._search_queries(title, "Artist") == [
+        f"Artist {previews._clean_query(title)}", *(f"Artist {name}" for name in halves),
+    ]
+    assert previews._title_match_rank(halves[0], f"{halves[0]} (Live)") == 0
+    assert previews._title_match_rank("八方來財 (Incorrect Translation)", title) == 0
+    video = youtube_entry(title=f"攬佬 - {halves[0]}", artist="SKAI ISYOURGOD")
+    assert previews._youtube_video({"entries": [video]}, title, "攬佬SKAI ISYOURGOD", None) == YOUTUBE_URL
+
+
 
 @pytest.mark.parametrize("suffix", ["- Single", "- EP", "(Single)", "(EP)"])
 def test_format_characters_and_single_editions(suffix):
@@ -534,6 +560,40 @@ def test_disabled_ytdlp_returns_no_clip(monkeypatch):
     spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     assert fetch(empty_catalog, [], settings=Settings("unused", enable_ytdlp_fallback=False)) == []
+    spawn.assert_not_awaited()
+
+
+def test_direct_youtube_audio_normalizes_url_and_cleans_up(monkeypatch):
+    async def spawn(*args, **kwargs):
+        assert args[-2:] == ("--", YOUTUBE_URL)
+        assert args[args.index("--max-filesize") + 1] == "25M"
+        assert "bestaudio[filesize<=25M][protocol^=http][protocol!=http_dash_segments]" in args[
+            args.index("--format") + 1
+        ]
+        assert "--match-filter" not in args and "--no-playlist" in args
+        assert kwargs["start_new_session"]
+        directory = Path(args[args.index("--output") + 1]).parent
+        (directory / "yt-a.webm").write_bytes(b"audio")
+        return AsyncMock(returncode=0, communicate=AsyncMock(return_value=(None, None)))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    decode = AsyncMock(return_value=b"clip")
+    monkeypatch.setattr(previews, "_decode", decode)
+    settings = Settings("unused", enable_ytdlp_fallback=False, ytdlp_max_seconds=150)
+    assert asyncio.run(previews.fetch_youtube_url(f"https://youtu.be/{YOUTUBE_ID}", settings)) == b"clip"
+    path, seconds = decode.call_args.args
+    assert seconds == 150 and not path.parent.exists()
+
+
+@pytest.mark.parametrize("url", [
+    "-flag", "https://youtu.be/short", f"{YOUTUBE_URL}&list=playlist",
+    f"https://www.youtube.com.evil.test/watch?v={YOUTUBE_ID}", f"https://youtu.be/{YOUTUBE_ID}/",
+])
+def test_direct_youtube_audio_rejects_invalid_urls_before_spawning(monkeypatch, url):
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(ValueError, match="Invalid saved YouTube audio source"):
+        asyncio.run(previews.fetch_youtube_url(url, Settings("unused")))
     spawn.assert_not_awaited()
 
 

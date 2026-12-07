@@ -22,7 +22,8 @@ def queue(monkeypatch):
     job = {"id": uuid4(), "payload": {"albumId": str(album_id)}, "attempts": 1}
     results = {
         worker.CLAIM_JOB: job,
-        worker.FETCH_ALBUM: {"title": "Album", "artist": "Artist"},
+        worker.FETCH_ALBUM: {"title": "Album", "artist": "Artist", "audio_source_url": None},
+        worker.LOCK_AUDIO_SOURCE: {"audio_source_url": None},
     }
 
     def execute(sql, args=()):
@@ -89,6 +90,40 @@ def test_no_previews_retries(queue):
     assert consumer.process_next()
     assert "No usable audio was available from the configured providers" in dict(statements)[worker.FAIL_JOB][1]
     consumer.models.embed_album_with_genres.assert_not_called()
+
+
+def test_manual_youtube_source_is_used_without_catalog_lookup(queue, monkeypatch):
+    consumer, _, statements, results, _, _ = queue
+    url = "https://www.youtube.com/watch?v=abc123DEF_9"
+    results[worker.FETCH_ALBUM]["audio_source_url"] = url
+    results[worker.LOCK_AUDIO_SOURCE]["audio_source_url"] = url
+    download = AsyncMock(return_value=b"manual clip")
+    monkeypatch.setattr(previews, "fetch_youtube_url", download)
+
+    assert consumer.process_next()
+    download.assert_awaited_once_with(url, consumer.settings)
+    previews.fetch_previews.assert_not_awaited()
+    consumer.models.embed_album_with_genres.assert_called_once_with([b"manual clip"])
+    assert worker.SAVE_VECTORS in dict(statements)
+
+
+def test_manual_youtube_error_does_not_fall_back(queue, monkeypatch):
+    consumer, _, statements, results, _, _ = queue
+    results[worker.FETCH_ALBUM]["audio_source_url"] = "https://www.youtube.com/watch?v=abc123DEF_9"
+    monkeypatch.setattr(previews, "fetch_youtube_url", AsyncMock(side_effect=ValueError("Pick another video.")))
+
+    assert consumer.process_next()
+    previews.fetch_previews.assert_not_awaited()
+    assert "Pick another video." in dict(statements)[worker.FAIL_JOB][1]
+    consumer.models.embed_album_with_genres.assert_not_called()
+
+
+def test_worker_discards_vectors_when_the_audio_source_changes(queue):
+    consumer, _, statements, results, _, _ = queue
+    results[worker.LOCK_AUDIO_SOURCE]["audio_source_url"] = "https://www.youtube.com/watch?v=abc123DEF_9"
+    assert consumer.process_next()
+    assert worker.COMPLETE_JOB in dict(statements)
+    assert worker.SAVE_VECTORS not in dict(statements)
 
 
 @pytest.mark.parametrize("attempt,retry_after,expected", [(1, 120, 120), (2, 10, 60), (3, 120, 0)])

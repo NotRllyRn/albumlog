@@ -8,6 +8,7 @@ import type { AlbumInput, ArtistInput, GenreInput } from "@/lib/cms-input";
 import { albumProviderFields, isProviderFieldLocked, mergeManualLocks } from "@/lib/field-locks";
 import { queueMetadataVectorJobs, updateAlbumMetadataVector } from "@/lib/metadata-vec";
 import { claimSlug } from "@/lib/slug";
+import { normalizeYouTubeUrl } from "@/lib/youtube";
 
 type Database = ReturnType<typeof getDatabase>["db"];
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -41,6 +42,7 @@ const albumFields = {
   status: albums.status,
   lockedFields: albums.lockedFields,
   listenCount: albums.listenCount,
+  audioSourceUrl: sql<string | null>`${albums.providerMeta}->>'audioSourceUrl'`,
 };
 
 const trackFields = {
@@ -96,6 +98,7 @@ async function readAlbum(db: Transaction, id: string) {
   const count = album.lastfmPlaycount === null ? null : Number(album.lastfmPlaycount);
   return {
     ...album,
+    audioSourceUrl: album.audioSourceUrl ? normalizeYouTubeUrl(album.audioSourceUrl) : null,
     lastfmPlaycount: Number.isSafeInteger(count) ? count : album.lastfmPlaycount?.toString() ?? null,
     artists: artistLinks, genres: genreLinks, tracks: tracklist,
   };
@@ -107,6 +110,37 @@ export type AlbumTrack = AlbumDetail["tracks"][number];
 export function getAlbum(id: string) {
   return getDatabase().db.transaction((tx) => readAlbum(tx, id), {
     isolationLevel: "repeatable read", accessMode: "read only",
+  });
+}
+
+export async function saveAlbumAudioSource(id: string, audioSourceUrl: string | null, reembed: boolean) {
+  const { db } = getDatabase();
+  return db.transaction(async (tx) => {
+    const now = new Date();
+    // Updating the album locks its row and serializes concurrent requests for this album.
+    const [album] = await tx.update(albums).set({
+      providerMeta: audioSourceUrl
+        ? sql`jsonb_set(${albums.providerMeta}, '{audioSourceUrl}', to_jsonb(${audioSourceUrl}::text))`
+        : sql`${albums.providerMeta} - 'audioSourceUrl'`,
+      updatedAt: now,
+    }).where(eq(albums.id, id)).returning({ id: albums.id });
+    if (!album) throw new CmsError("Album not found.", 404);
+    if (!reembed || !audioSourceUrl) return { audioSourceUrl, queued: false };
+
+    // A running job may have read the old source. Reuse a job that has yet to run again.
+    const [job] = await tx.select({ id: jobs.id }).from(jobs).where(and(
+      eq(jobs.type, "embed_audio"),
+      sql`${jobs.payload}->>'albumId' = ${album.id}`,
+      inArray(jobs.status, ["pending", "failed"]),
+    )).orderBy(sql`(${jobs.status} = 'pending') desc`, desc(jobs.updatedAt), asc(jobs.id)).limit(1).for("update");
+    if (job) {
+      await tx.update(jobs).set({
+        status: "pending", attempts: 0, lastError: null, runAfter: now, updatedAt: now,
+      }).where(eq(jobs.id, job.id));
+    } else {
+      await tx.insert(jobs).values({ type: "embed_audio", payload: { albumId: album.id } });
+    }
+    return { audioSourceUrl, queued: true };
   });
 }
 

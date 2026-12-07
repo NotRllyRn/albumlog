@@ -1,12 +1,72 @@
 import asyncio
+import json
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from embedder.app.config import Settings
+from embedder.app import server
 from embedder.app.server import create_app
+
+
+def test_youtube_search_limits_and_sanitizes_metadata(monkeypatch):
+    video_id = "abc123DEF_9"
+    metadata = {"entries": [
+        {"id": "invalid", "title": "Ignore me"},
+        {"id": video_id, "title": "Album", "uploader": "Artist", "duration": 123.5, "url": "https://example.com"},
+        {"id": video_id, "title": "Duplicate"},
+        {"id": "abcdefghijk", "title": "Second result"},
+    ]}
+    process = AsyncMock(returncode=0, communicate=AsyncMock(return_value=(json.dumps(metadata).encode(), None)))
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    async def run():
+        transport = httpx.ASGITransport(app=create_app(Settings("unused"), Mock(), Mock()))
+        async with httpx.AsyncClient(transport=transport, base_url="http://embedder") as client:
+            for limit, expected in ((None, 6), (-2, 1), (99, 8)):
+                body = {"query": "  --option 八方來財  "}
+                if limit is not None:
+                    body["limit"] = limit
+                response = await client.post("/search-youtube", json=body)
+                assert response.status_code == 200
+                args = spawn.call_args.args
+                assert args[0] == "yt-dlp"
+                assert args[-2:] == ("--", f"ytsearch{expected}:--option 八方來財")
+                assert "--no-config" in args and "--skip-download" in args and "--flat-playlist" in args
+                assert spawn.call_args.kwargs["start_new_session"]
+                results = response.json()["results"]
+                assert results[0] == {
+                    "videoId": video_id, "title": "Album", "channel": "Artist", "durationSeconds": 123.5,
+                    "url": f"https://www.youtube.com/watch?v={video_id}",
+                    "thumbnailUrl": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                }
+                assert [video["videoId"] for video in results] == (
+                    [video_id] if expected == 1 else [video_id, "abcdefghijk"]
+                )
+
+            for query in (" ", "a" * 201, "a\x00b"):
+                response = await client.post("/search-youtube", json={"query": query})
+                assert response.status_code == 422
+            assert spawn.await_count == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error,status", [(TimeoutError(), 504), (FileNotFoundError(), 502)])
+def test_youtube_search_returns_clear_upstream_errors(monkeypatch, error, status):
+    monkeypatch.setattr(server, "search_youtube", AsyncMock(side_effect=error))
+
+    async def run():
+        transport = httpx.ASGITransport(app=create_app(Settings("unused"), Mock(), Mock()))
+        async with httpx.AsyncClient(transport=transport, base_url="http://embedder") as client:
+            response = await client.post("/search-youtube", json={"query": "Album"})
+            assert response.status_code == status
+            assert response.json()["detail"].startswith("YouTube search ")
+
+    asyncio.run(run())
 
 
 def test_health_text_and_wake():

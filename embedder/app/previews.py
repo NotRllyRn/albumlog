@@ -88,7 +88,11 @@ _YOUTUBE_LABEL_RE = re.compile(
     r"\s*[\])]?\s*$", re.IGNORECASE,
 )
 _YOUTUBE_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+_YOUTUBE_URL_RE = re.compile(r"https://(?:www\.youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11})")
 _YOUTUBE_TITLE_SEPARATOR_RE = re.compile(r"\s+[-|]\s+|:\s+")
+_BILINGUAL_TITLE_RE = re.compile(r"(.+?)\s*\(([^()]+)\)")
+_CJK_PREFIXES = ("CJK ", "HIRAGANA ", "KATAKANA ", "HANGUL ", "BOPOMOFO ", "IDEOGRAPHIC ")
+_YOUTUBE_COMMAND = ("yt-dlp", "--no-config", "--no-warnings", "--quiet", "--socket-timeout", "15")
 
 
 def select_tracks(tracks: list[str], limit: int) -> list[str]:
@@ -141,20 +145,54 @@ def _base_title(title: str) -> str:
     return text
 
 
+def _track_title(name: str) -> str:
+    return _base_title(_FEAT_RE.sub("", _clean_query(name)))
+
+
 def _track_key(name: str) -> str:
-    return _key(_base_title(_FEAT_RE.sub("", _clean_query(name))))
+    return _key(_track_title(name))
+
+
+def _letter_script(ch: str) -> str | None:
+    if not unicodedata.category(ch).startswith("L"):
+        return None
+    name = unicodedata.name(ch, "")
+    if name.startswith("LATIN "):
+        return "latin"
+    if name.startswith(_CJK_PREFIXES):
+        return "cjk"
+    return "other"
+
+
+def _bilingual_parts(base_title: str) -> tuple[str, ...]:
+    match = _BILINGUAL_TITLE_RE.fullmatch(base_title)
+    if not match:
+        return ()
+    main, alternate = (part.strip() for part in match.groups())
+    alternate_key = _key(alternate)
+    if (_LIVE_RECORDING_RE.search(f"({alternate})") or _YOUTUBE_LABEL_RE.search(f" ({alternate})")
+            or _YOUTUBE_VARIANT_RE.fullmatch(alternate_key) or _YOUTUBE_COVER_RE.fullmatch(alternate_key)):
+        return ()
+    main_scripts = set(filter(None, map(_letter_script, main)))
+    alternate_scripts = set(filter(None, map(_letter_script, alternate)))
+    if (main_scripts == {"latin"} and alternate_scripts and "latin" not in alternate_scripts
+            or alternate_scripts == {"latin"} and main_scripts and "latin" not in main_scripts):
+        return main, alternate
+    return ()
 
 
 def _title_match_rank(candidate: str, expected: str) -> int:
-    """Return 2 for exact normalized match, 1 for base-title match, 0 for no match."""
+    """Return 2 for exact normalized match, 1 for an edition or bilingual match, 0 otherwise."""
     candidate_key = _key(candidate)
     if candidate_key and candidate_key == _key(expected):
         return 2
-    cand_base = _key(_base_title(candidate))
-    exp_base = _key(_base_title(expected))
-    if cand_base and exp_base and cand_base == exp_base:
-        return 1
-    return 0
+    cand_base, exp_base = _base_title(candidate), _base_title(expected)
+    cand_key, exp_key = _key(cand_base), _key(exp_base)
+    return int(bool(cand_key and exp_key and (
+        cand_key == exp_key
+        or any(cand_key == _key(part) for part in _bilingual_parts(exp_base))
+        or any(exp_key == _key(part) for part in _bilingual_parts(cand_base))
+    )))
 
 
 def _strip_leading_the(key: str) -> str:
@@ -165,9 +203,17 @@ def _artist_parts(name: str) -> set[str]:
     cleaned = _clean_query(name)
     parts = {_key(cleaned)}
     for chunk in _ARTIST_SPLIT_RE.split(cleaned):
-        key = _key(chunk)
-        if key:
-            parts.add(key)
+        parts.add(_key(chunk))
+        start = 0
+        previous_script = None
+        for index, ch in enumerate(chunk):
+            script = _letter_script(ch)
+            if {script, previous_script} == {"cjk", "latin"}:
+                parts.add(_key(chunk[start:index]))
+                start = index
+            if script:
+                previous_script = script
+        parts.add(_key(chunk[start:]))
     expanded = set(parts)
     for part in parts:
         expanded.add(_strip_leading_the(part))
@@ -270,6 +316,7 @@ def _search_queries(title: str, artist: str) -> list[str]:
     queries = [f"{clean_artist} {clean_title}".strip()]
     if base and _key(base) != _key(clean_title):
         queries.append(f"{clean_artist} {base}".strip())
+    queries.extend(f"{clean_artist} {part}".strip() for part in _bilingual_parts(base))
     return list(dict.fromkeys(q for q in queries if q))
 
 
@@ -374,8 +421,8 @@ async def _deezer_songs(client: httpx.AsyncClient, query: str) -> list[Song]:
                  (song.get("album") or {}).get("title"), song.get("preview")) for song in tracks]
 
 
-def _song_matches(song: Song, title: str, artist: str | None, track_key: str) -> bool:
-    if not isinstance(song.title, str) or _track_key(song.title) != track_key:
+def _song_matches(song: Song, title: str, artist: str | None, track: str) -> bool:
+    if not isinstance(song.title, str) or not _title_match_rank(_track_title(song.title), _track_title(track)):
         return False
     various_artists = isinstance(song.artist, str) and _key(song.artist) == "various artists"
     if artist and not various_artists:
@@ -393,10 +440,14 @@ async def _song_urls(
     client: httpx.AsyncClient, itunes: _ITunesRequests, provider: str, title: str, artist: str, track: str,
 ) -> AsyncIterator[str]:
     album = _base_title(title)
-    queries = dict.fromkeys(f"{prefix} {track}".strip() for prefix in (artist or album, album))
-    track_key = _track_key(track)
-    if not track_key:
+    base_track = _track_title(track)
+    if not _key(base_track):
         return
+    queries = dict.fromkeys(
+        f"{prefix} {name}".strip()
+        for name in (track, *_bilingual_parts(base_track))
+        for prefix in (artist or album, album)
+    )
     countries = ("US", "JP") if provider == ITUNES else (None,)
     for query in queries:
         for country in countries:
@@ -405,7 +456,7 @@ async def _song_urls(
                 else _catalog(_deezer_songs, client, query)
             )
             for song in songs:
-                if _song_matches(song, title, artist, track_key) and _usable_preview_url(song.url):
+                if _song_matches(song, title, artist, track) and _usable_preview_url(song.url):
                     yield song.url
 
 
@@ -503,7 +554,8 @@ def _youtube_video(metadata: object, album: str, artist: str, track: str | None)
     if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), list):
         return None
     query_title = track or album
-    album_key, query_key = _track_key(album), _track_key(query_title)
+    query_base = _track_title(query_title)
+    album_key, query_key = _track_key(album), _key(query_base)
     expected_variants = set(_YOUTUBE_VARIANT_RE.findall(_key(f"{query_title} {album}")))
     expected_covers = set(_YOUTUBE_COVER_RE.findall(_key(query_title)))
     expected_covers.update(phrase for phrase in _YOUTUBE_COVER_RE.findall(_key(album)) if phrase != "cover")
@@ -530,15 +582,16 @@ def _youtube_video(metadata: object, album: str, artist: str, track: str | None)
 
         clean_title = _clean_query(title)
         title_without_label = _YOUTUBE_LABEL_RE.sub("", clean_title)
-        title_keys = {_track_key(clean_title), _track_key(title_without_label)}
+        candidate_titles = [clean_title, title_without_label]
         parts = _YOUTUBE_TITLE_SEPARATOR_RE.split(title_without_label)
         if artist and len(parts) > 1:
             if _artist_matches(parts[0], artist):
-                title_keys.add(_track_key(" - ".join(parts[1:])))
+                candidate_titles.append(" - ".join(parts[1:]))
             if _artist_matches(parts[-1], artist):
-                title_keys.add(_track_key(" - ".join(parts[:-1])))
-        metadata_track = entry.get("track")
-        if query_key not in title_keys and not (isinstance(metadata_track, str) and _track_key(metadata_track) == query_key):
+                candidate_titles.append(" - ".join(parts[:-1]))
+        if isinstance(entry.get("track"), str):
+            candidate_titles.append(entry["track"])
+        if not any(_title_match_rank(_track_title(name), query_base) for name in candidate_titles):
             continue
 
         primary = entry.get("artist")
@@ -574,8 +627,78 @@ def _youtube_video(metadata: object, album: str, artist: str, track: str | None)
         score = 1 + int(credited)
         if score > best_score:
             best_score = score
-            best_url = f"https://www.youtube.com/watch?v={video_id}"
+            best_url = _youtube_watch_url(video_id)
     return best_url
+
+
+def _youtube_watch_url(video_id: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+async def search_youtube(query: str, limit: int) -> list[dict]:
+    async with asyncio.timeout(20):
+        output = await _run_process(
+            *_YOUTUBE_COMMAND, "--dump-single-json", "--flat-playlist", "--skip-download",
+            "--", f"ytsearch{limit}:{query}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+    metadata = json.loads(output or b"null")
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), list):
+        raise ValueError("Invalid YouTube search response")
+
+    results = []
+    seen = set()
+    for entry in metadata["entries"]:
+        if not isinstance(entry, dict):
+            continue
+        video_id = entry.get("id")
+        if not isinstance(video_id, str) or not _YOUTUBE_ID_RE.fullmatch(video_id) or video_id in seen:
+            continue
+        seen.add(video_id)
+        title = entry.get("title")
+        channel = entry.get("channel") or entry.get("uploader")
+        duration = entry.get("duration")
+        results.append({
+            "videoId": video_id,
+            "title": title if isinstance(title, str) and title else video_id,
+            "channel": channel if isinstance(channel, str) and channel else None,
+            "durationSeconds": duration if type(duration) in (int, float) and 0 <= duration < float("inf") else None,
+            "url": _youtube_watch_url(video_id),
+            "thumbnailUrl": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        })
+        if len(results) == limit:
+            break
+    return results
+
+
+async def _download_youtube_audio(url: str, settings: Settings, *, preview: bool = False) -> bytes:
+    max_bytes = settings.ytdlp_max_filesize_bytes
+    max_filesize = "25M" if max_bytes == 25 * 1024 * 1024 else str(max_bytes)
+    direct = "[protocol^=http][protocol!=http_dash_segments]"
+    audio_format = f"bestaudio[filesize<={max_filesize}]{direct}/bestaudio[filesize_approx<={max_filesize}]{direct}"
+    duration_filter = ("--match-filter", "duration >= 30 & duration < 900") if preview else ()
+    with TemporaryDirectory(prefix="albumlog-youtube-") as directory:
+        await _run_process(
+            *_YOUTUBE_COMMAND, "--no-playlist", "--no-exec", "--format", audio_format,
+            "--max-filesize", max_filesize, *duration_filter, "--retries", "1",
+            "--output", str(Path(directory) / "yt-%(id)s.%(ext)s"), "--", url,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        files = [path for path in Path(directory).glob("yt-*") if path.is_file()]
+        if len(files) != 1 or files[0].name.endswith((".part", ".ytdl")) or files[0].stat().st_size > max_bytes:
+            raise ValueError("YouTube did not return a complete audio file within the size limit")
+        return await _decode(files[0], settings.ytdlp_max_seconds)
+
+
+async def fetch_youtube_url(video_url: str, settings: Settings) -> bytes:
+    match = _YOUTUBE_URL_RE.fullmatch(video_url)
+    if not match:
+        raise ValueError("Invalid saved YouTube audio source. Pick another video.")
+    try:
+        async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+            return await _download_youtube_audio(_youtube_watch_url(match[1]), settings)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ValueError("Could not download or decode the saved YouTube audio source. Pick another video.") from exc
 
 
 async def _youtube_clip(title: str, artist: str, tracks: list[str], settings: Settings) -> bytes | None:
@@ -586,38 +709,22 @@ async def _youtube_clip(title: str, artist: str, tracks: list[str], settings: Se
     query = f"{prefix} {query_title}".strip() if _key(prefix) != _key(query_title) else query_title
     if not query:
         return None
-    max_bytes = settings.ytdlp_max_filesize_bytes
-    max_filesize = "25M" if max_bytes == 25 * 1024 * 1024 else str(max_bytes)
-    direct = "[protocol^=http][protocol!=http_dash_segments]"
-    audio_format = f"bestaudio[filesize<={max_filesize}]{direct}/bestaudio[filesize_approx<={max_filesize}]{direct}"
-    command = ("yt-dlp", "--no-config", "--no-playlist", "--no-exec", "--no-warnings", "--quiet",
-               "--socket-timeout", "15")
     try:
-        with TemporaryDirectory(prefix="albumlog-youtube-") as directory:
-            async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+        async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+            queries = dict.fromkeys((query, *_search_queries(query_title, prefix)[1:]))
+            for query in queries:
                 metadata = await _run_process(
-                    *command, "--dump-single-json", "--skip-download", "--ignore-errors", "--extractor-retries", "1",
+                    *_YOUTUBE_COMMAND, "--no-playlist", "--no-exec", "--dump-single-json",
+                    "--skip-download", "--ignore-errors", "--extractor-retries", "1",
                     "--", f"ytsearch5:{query}",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                 )
                 url = _youtube_video(json.loads(metadata or b"null"), album, artist, track)
-                if not url:
-                    return None
-                await _run_process(
-                    *command, "--format", audio_format, "--max-filesize", max_filesize,
-                    "--match-filter", "duration >= 30 & duration < 900", "--retries", "1",
-                    "--output", str(Path(directory) / "yt-%(id)s.%(ext)s"), "--", url,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                )
-                files = [path for path in Path(directory).glob("yt-*") if path.is_file()]
-                if len(files) != 1 or files[0].name.endswith((".part", ".ytdl")):
-                    return None
-                if files[0].stat().st_size > max_bytes:
-                    return None
-                return await _decode(files[0], settings.ytdlp_max_seconds)
+                if url:
+                    return await _download_youtube_audio(url, settings, preview=True)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         log.warning("Could not read YouTube audio for %r (%s)", query, type(exc).__name__)
-        return None
+    return None
 
 
 async def fetch_previews(

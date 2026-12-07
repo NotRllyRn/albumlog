@@ -61,12 +61,17 @@ SELECT albums.title, coalesce(
      WHERE album_artists.album_id = albums.id
      ORDER BY (album_artists.role = 'primary') DESC, album_artists.position, artists.id LIMIT 1),
     ''
-) AS artist
+) AS artist, nullif(albums.provider_meta->>'audioSourceUrl', '') AS audio_source_url
 FROM albums WHERE albums.id = %s
 """
 
 FETCH_TRACKS = """
 SELECT title FROM tracks WHERE album_id = %s ORDER BY disc_number, track_number, id
+"""
+
+LOCK_AUDIO_SOURCE = """
+SELECT nullif(provider_meta->>'audioSourceUrl', '') AS audio_source_url
+FROM albums WHERE id = %s FOR UPDATE
 """
 
 COMPLETE_JOB = """
@@ -238,20 +243,30 @@ class Worker:
         album = conn.execute(FETCH_ALBUM, (album_id,)).fetchone()
         if album is None:
             raise ValueError(f"Album {album_id} no longer exists")
-        tracks = [row["title"] for row in conn.execute(FETCH_TRACKS, (album_id,))]
-        clips = asyncio.run(self._fetch_previews(album["title"], album["artist"], tracks))
-        if not clips:
-            raise ValueError("No usable audio was available from the configured providers")
+        audio_source_url = album["audio_source_url"]
+        if audio_source_url:
+            from .previews import fetch_youtube_url
+
+            clips = [asyncio.run(fetch_youtube_url(audio_source_url, self.settings))]
+        else:
+            tracks = [row["title"] for row in conn.execute(FETCH_TRACKS, (album_id,))]
+            clips = asyncio.run(self._fetch_previews(album["title"], album["artist"], tracks))
+            if not clips:
+                raise ValueError("No usable audio was available from the configured providers")
         embedding = self.models.embed_album_with_genres(clips)
         vectors = [str(vector) for vector in embedding.vectors]
 
         with conn.transaction():
+            current = conn.execute(LOCK_AUDIO_SOURCE, (album_id,)).fetchone()
+            if current is None:
+                raise ValueError(f"Album {album_id} was removed during embedding")
             # Check that this attempt still owns the job before saving the album.
             if conn.execute(COMPLETE_JOB, (job["id"], job["attempts"])).rowcount != 1:
                 return
-            if conn.execute(SAVE_VECTORS, (*vectors, album_id)).rowcount != 1:
-                raise ValueError(f"Album {album_id} was removed during embedding")
-            # SAVE_VECTORS holds the album row lock shared with CMS and enrichment.
+            # CMS may have queued a follow-up with a different source while this job ran.
+            if current["audio_source_url"] != audio_source_url:
+                return
+            conn.execute(SAVE_VECTORS, (*vectors, album_id))
             save_audio_genres(conn, album_id, embedding.genres)
 
 

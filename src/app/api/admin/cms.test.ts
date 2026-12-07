@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getDatabase } from "@/db";
@@ -12,9 +12,12 @@ import { albumPatch, toAlbumDraft } from "@/components/admin/album-draft";
 import type { AlbumDetail } from "@/lib/admin-cms";
 import { applyProviderUpdate } from "@/lib/field-locks";
 import { maxImageBytes } from "@/lib/media";
+import { normalizeYouTubeUrl } from "@/lib/youtube";
 
+import * as audioSource from "./albums/[id]/audio-source/route";
 import * as refresh from "./albums/[id]/refresh/route";
 import * as album from "./albums/[id]/route";
+import * as youtubeSearch from "./albums/[id]/youtube-search/route";
 import * as albumList from "./albums/route";
 import * as artist from "./artists/[id]/route";
 import * as artistList from "./artists/route";
@@ -34,6 +37,8 @@ vi.mock("@/lib/auth", async (importOriginal) => {
 
 const origin = "http://albumlog.test";
 const context = (id: string) => ({ params: Promise.resolve({ id }) });
+const videoId = "abc123DEF_9";
+const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
 function request(method: string, path: string, data?: unknown, headers?: HeadersInit) {
   const options = new Headers({ Origin: origin });
@@ -50,6 +55,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe("CMS route guards and input validation", () => {
@@ -63,7 +69,7 @@ describe("CMS route guards and input validation", () => {
       albumList.GET(get), albumList.POST(post), album.GET(get, id), album.PATCH(patch, id), album.DELETE(remove, id),
       artistList.GET(get), artistList.POST(post), artist.GET(get, id), artist.PATCH(patch, id), artist.DELETE(remove, id),
       genreList.GET(get), genreList.POST(post), genre.PATCH(patch, id), genre.DELETE(remove, id),
-      refresh.POST(post, id), upload.POST(post),
+      refresh.POST(post, id), upload.POST(post), audioSource.POST(post, id), youtubeSearch.POST(post, id),
     ]);
     for (const response of responses) {
       expect(response.status).toBe(401);
@@ -200,6 +206,92 @@ describe("CMS route guards and input validation", () => {
   });
 });
 
+describe("Admin YouTube audio routes", () => {
+  it("normalizes watch, share, and YouTube Music links", () => {
+    for (const url of [
+      videoUrl,
+      `https://youtube.com/watch?v=${videoId}#t=5`,
+      ` https://youtu.be/${videoId}?si=sharing `,
+      `https://music.youtube.com/watch?v=${videoId}&list=related`,
+    ]) {
+      expect(normalizeYouTubeUrl(url)).toBe(videoUrl);
+    }
+  });
+
+  it.each([
+    "http://youtu.be/abc123DEF_9",
+    "https://youtu.be/abc123DEF_9/other",
+    "https://youtube.com.evil.test/watch?v=abc123DEF_9",
+    "https://youtube.com@evil.test/watch?v=abc123DEF_9",
+    "https://evil.test@youtube.com/watch?v=abc123DEF_9",
+    "https://youtube.com:8080/watch?v=abc123DEF_9",
+    "https://youtube.com/watch?v=abc123DEF_9&v=abcdefghijk",
+    "https://youtube.com/watch?v=abc123DEF_9%0A",
+    "https://youtube.com/playlist?list=abcdefghijk",
+    "https://youtube.com/watch?v=short",
+    "javascript:alert(1)",
+  ])("rejects an unsupported YouTube URL %s", async (url) => {
+    session.signedIn = true;
+    expect(normalizeYouTubeUrl(url)).toBeNull();
+    const response = await audioSource.POST(request("POST", "/albums/audio-source", { url }), context(randomUUID()));
+    expect(response.status).toBe(400);
+  });
+
+  it("guards origin and validates search and override input before calling the sidecar", async () => {
+    session.signedIn = true;
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const id = context(randomUUID());
+    const crossOrigin = { Origin: "https://another-site.test" };
+    for (const route of [audioSource, youtubeSearch]) {
+      expect((await route.POST(request("POST", "/albums", {}, crossOrigin), id)).status).toBe(403);
+      expect((await route.POST(request("POST", "/albums", {}), context("invalid"))).status).toBe(400);
+    }
+    for (const query of [" ", "a".repeat(201), "a\0b", 42]) {
+      expect((await youtubeSearch.POST(request("POST", "/albums/youtube-search", { query }), id)).status).toBe(400);
+    }
+    const invalid = await audioSource.POST(request("POST", "/albums/audio-source", {
+      url: videoUrl, reembed: "false",
+    }), id);
+    expect(invalid.status).toBe(400);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("proxies a trimmed search and builds trusted video links from validated IDs", async () => {
+    session.signedIn = true;
+    vi.stubEnv("EMBEDDER_URL", "http://embedder:8100/");
+    const result = { videoId, title: "八方來財", channel: "攬佬", durationSeconds: 180 };
+    const fetch = vi.fn().mockResolvedValue(Response.json({ results: [{ ...result, url: "https://example.test" }] }));
+    vi.stubGlobal("fetch", fetch);
+    const response = await youtubeSearch.POST(
+      request("POST", "/albums/youtube-search", { query: "  攬佬 八方來財  " }), context(randomUUID()),
+    );
+    expect(fetch).toHaveBeenCalledWith("http://embedder:8100/search-youtube", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ query: "攬佬 八方來財" }), signal: expect.any(AbortSignal),
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      results: [{ ...result, url: videoUrl, thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` }],
+    });
+  });
+
+  it("reports an offline embedder and malformed upstream results", async () => {
+    session.signedIn = true;
+    const search = () => youtubeSearch.POST(request("POST", "/albums/youtube-search", { query: "Album" }), context(randomUUID()));
+    vi.stubEnv("EMBEDDER_URL", undefined);
+    const unconfigured = await search();
+    expect(unconfigured.status).toBe(503);
+    expect((await unconfigured.json()).error).toMatch(/embedder is offline/i);
+
+    vi.stubEnv("EMBEDDER_URL", "http://embedder:8100");
+    const fetch = vi.fn().mockRejectedValueOnce(new TypeError("Connection refused"))
+      .mockResolvedValueOnce(Response.json({ results: [{ videoId: "<bad>", title: "Unsafe" }] }));
+    vi.stubGlobal("fetch", fetch);
+    expect((await search()).status).toBe(503);
+    expect((await search()).status).toBe(502);
+  });
+});
+
 // Use a separate migrated database so the dashboard fixtures can run in parallel.
 const testDatabaseUrl = process.env.ALBUMLOG_TEST_CMS_DATABASE_URL;
 
@@ -228,6 +320,80 @@ describe.skipIf(!testDatabaseUrl)("CMS routes with PostgreSQL", () => {
       await pool.end();
       vi.unstubAllEnvs();
     }
+  });
+
+  it("saves and clears an override without losing metadata, and reuses a pending or failed audio job", async () => {
+    const { db } = getDatabase();
+    const providerMeta = { discogs: { id: "301" }, spotify: { id: "existing" } };
+    const [created] = await db.insert(albums).values({
+      title: "Manual audio", slug: `manual-audio-${key}`, providerMeta,
+    }).returning({ id: albums.id });
+    albumIds.push(created.id);
+    const id = context(created.id);
+    const post = (data: object, target = id) => audioSource.POST(request("POST", "/albums/audio-source", data), target);
+    const audioJobs = () => db.select().from(jobs).where(and(
+      eq(jobs.type, "embed_audio"), sql`${jobs.payload}->>'albumId' = ${created.id}`,
+    ));
+    const storedMetadata = async () => (await db.select({ providerMeta: albums.providerMeta })
+      .from(albums).where(eq(albums.id, created.id)))[0].providerMeta;
+
+    expect((await post({ url: videoUrl }, context(randomUUID()))).status).toBe(404);
+    const silent = await post({ url: `https://youtu.be/${videoId}?si=sharing`, reembed: false });
+    expect(silent.status).toBe(200);
+    expect(await silent.json()).toEqual({ audioSourceUrl: videoUrl, queued: false });
+    expect(await audioJobs()).toEqual([]);
+    expect(await storedMetadata()).toEqual({ ...providerMeta, audioSourceUrl: videoUrl });
+    const detail = await album.GET(request("GET", "/albums"), id);
+    expect((await detail.json()).album.audioSourceUrl).toBe(videoUrl);
+
+    const fetch = vi.fn().mockResolvedValue(Response.json({ status: "ok" }));
+    vi.stubGlobal("fetch", fetch);
+    vi.stubEnv("EMBEDDER_URL", "http://embedder:8100");
+    const queued = await Promise.all([post({ url: videoUrl }), post({ url: videoUrl })]);
+    for (const response of queued) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ audioSourceUrl: videoUrl, queued: true });
+    }
+    expect(fetch).toHaveBeenCalledWith("http://embedder:8100/jobs/wake", expect.objectContaining({ method: "POST" }));
+    const initialJobs = await audioJobs();
+    expect(initialJobs).toHaveLength(1);
+    const [pending] = initialJobs;
+    await db.update(jobs).set({ status: "failed", attempts: 3, runAfter: new Date("2050-01-01"), lastError: "Bad video" })
+      .where(eq(jobs.id, pending.id));
+
+    const replacementUrl = "https://www.youtube.com/watch?v=abcdefghijk";
+    expect((await post({ url: replacementUrl })).status).toBe(200);
+    expect(await audioJobs()).toMatchObject([{ id: pending.id, status: "pending", attempts: 0, lastError: null }]);
+    expect((await audioJobs())[0].runAfter.getTime()).toBeLessThanOrEqual(Date.now());
+
+    for (const url of [null, "  "]) {
+      const cleared = await post({ url });
+      expect(await cleared.json()).toEqual({ audioSourceUrl: null, queued: false });
+      expect(await storedMetadata()).toEqual(providerMeta);
+      expect(await audioJobs()).toHaveLength(1);
+    }
+  });
+
+  it("queues a follow-up when a worker already claimed the audio job", async () => {
+    const { db } = getDatabase();
+    const [created] = await db.insert(albums).values({ title: "Running audio", slug: `running-audio-${key}` })
+      .returning({ id: albums.id });
+    albumIds.push(created.id);
+    const [running] = await db.insert(jobs).values({
+      type: "embed_audio", status: "running", attempts: 1, payload: { albumId: created.id },
+    }).returning({ id: jobs.id });
+    vi.stubEnv("EMBEDDER_URL", undefined);
+    const response = await audioSource.POST(request("POST", "/albums/audio-source", { url: videoUrl }), context(created.id));
+    expect(response.status).toBe(200);
+
+    const audioJobs = await db.select().from(jobs).where(and(
+      eq(jobs.type, "embed_audio"), sql`${jobs.payload}->>'albumId' = ${created.id}`,
+    ));
+    expect(audioJobs).toHaveLength(2);
+    expect(audioJobs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: running.id, status: "running", attempts: 1 }),
+      expect.objectContaining({ status: "pending", attempts: 0 }),
+    ]));
   });
 
   it("creates manual albums and associations, assigns distinct slugs, filters and paginates", async () => {
