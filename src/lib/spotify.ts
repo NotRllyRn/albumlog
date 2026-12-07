@@ -395,8 +395,9 @@ export class SpotifyClient {
     const tracks: SpotifyTrack[] = [];
     let offset = 0;
     while (page) {
-      const nextOffset = page.offset + page.items.length;
-      if (page.offset !== offset || (page.next && nextOffset <= offset)) {
+      const pageOffset = page.offset ?? (page.next ? -1 : offset);
+      const nextOffset = pageOffset + page.items.length;
+      if (pageOffset !== offset || (page.next && nextOffset <= offset)) {
         throw new SpotifyError("Spotify returned an invalid album tracks offset. Retry the request.", 502);
       }
       tracks.push(...page.items);

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useCallback, useRef, useState, type CSSProperties } from "react";
 
 import { albumHue, CoverArt } from "@/components/public/cover-art";
+import { NowPlaying3D } from "@/components/public/now-playing-3d";
 import { clockTime, httpsUrl, timeAgo, useClock, useNowPlaying } from "@/components/public/now-playing-store";
 import type { NowPlayingData, StatsData } from "@/components/public/types";
 
@@ -204,28 +205,30 @@ export function NowPlayingHero({ lastSpun }: { lastSpun: LastSpun }) {
 
   return (
     <section className="np-stage" data-state={track ? "playing" : "idle"} data-loading={loading || undefined} aria-label="Now playing">
-      <div className="np-scene">
-        <div className="np-holder">
-          <div className="np-sleeve-slot">
-            {track ? (
-              <div className="np-sleeve" style={{ "--hue": hue } as CSSProperties}>
-                {cover
-                  // eslint-disable-next-line @next/next/no-img-element
-                  ? <img src={cover} alt={track.albumTitle ? `${track.albumTitle} cover` : ""} decoding="async" />
-                  : <span className="np-sleeve-fallback">{track.albumTitle ?? track.title}</span>}
-              </div>
-            ) : lastSpun ? (
-              <div className="np-sleeve np-sleeve-last">
-                <CoverArt album={lastSpun.album} artists={lastSpun.album.artists} eager />
-              </div>
-            ) : <div className="np-sleeve-empty" aria-hidden="true" />}
+      <NowPlaying3D checked={checked} trackKey={track ? JSON.stringify([track.spotifyTrackId, track.title, track.artistName, track.albumTitle]) : null} cover={cover}>
+        <div className="np-scene">
+          <div className="np-holder">
+            <div className="np-sleeve-slot">
+              {track ? (
+                <div className="np-sleeve" style={{ "--hue": hue } as CSSProperties}>
+                  {cover
+                    // eslint-disable-next-line @next/next/no-img-element
+                    ? <img src={cover} alt={track.albumTitle ? `${track.albumTitle} cover` : ""} decoding="async" />
+                    : <span className="np-sleeve-fallback">{track.albumTitle ?? track.title}</span>}
+                </div>
+              ) : lastSpun ? (
+                <div className="np-sleeve np-sleeve-last">
+                  <CoverArt album={lastSpun.album} artists={lastSpun.album.artists} eager />
+                </div>
+              ) : <div className="np-sleeve-empty" aria-hidden="true" />}
+            </div>
+            <div className="np-ledge" aria-hidden="true" />
+            <div className="np-legs" aria-hidden="true"><i /><i /></div>
+            <span className="np-holder-cap mono">{track ? "Now spinning" : lastSpun ? "Last spun" : "Shelf empty"}</span>
           </div>
-          <div className="np-ledge" aria-hidden="true" />
-          <div className="np-legs" aria-hidden="true"><i /><i /></div>
-          <span className="np-holder-cap mono">{track ? "Now spinning" : lastSpun ? "Last spun" : "Shelf empty"}</span>
+          <Turntable cover={cover} hue={hue} playing={Boolean(track)} />
         </div>
-        <Turntable cover={cover} hue={hue} playing={Boolean(track)} />
-      </div>
+      </NowPlaying3D>
 
       <div className="np-info">
         <p className="np-live mono">
