@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  Disc3, ExternalLink, FileText, Heart, LayoutDashboard, List, LogOut, PanelsTopLeft, Plus, Tags, UsersRound,
+  Disc3, ExternalLink, FileText, Heart, Layers2, LayoutDashboard, List, LogOut, PanelsTopLeft, Plus, Tags, UsersRound,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -15,6 +15,7 @@ const destinations = [
   { href: "/admin", label: "Dashboard", icon: LayoutDashboard },
   { href: "/admin/albums", label: "Albums", icon: Disc3 },
   { href: "/admin/artists", label: "Artists", icon: UsersRound },
+  { href: "/admin/duplicates", label: "Duplicates", icon: Layers2 },
   { href: "/admin/liked-unlogged", label: "Liked unlogged", icon: Heart },
   { href: "/admin/genres", label: "Genres", icon: Tags },
   { href: "/admin/lists", label: "Lists", icon: List },

@@ -4,6 +4,8 @@ import { z } from "zod";
 
 import { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, artists, genres } from "@/db/schema";
+import { getLinkedEditions } from "@/lib/duplicate-editions";
+import type { Transaction } from "@/lib/enrichment/catalog";
 import {
   albumSummaryFields, publicAlbum, publicArtistFields, publicGenreFields, queuedAlbum, withAlbumTaxonomy,
 } from "@/lib/public-albums";
@@ -42,9 +44,16 @@ export function getPublicGenres() {
 
 export function getListenTo() {
   const { db } = getDatabase();
-  return db.transaction(async (tx) => withAlbumTaxonomy(tx,
+  return db.transaction(async (tx) => withQueueDetails(tx,
     await tx.select(albumSummaryFields).from(albums).where(visibleQueue).orderBy(...queueOrder),
   ), { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+async function withQueueDetails<T extends { id: string }>(tx: Transaction, rows: T[]) {
+  if (!rows.length) return [];
+  const records = await withAlbumTaxonomy(tx, rows);
+  const { byQueuedId } = await getLinkedEditions(tx);
+  return records.map((album) => ({ ...album, loggedEdition: byQueuedId.get(album.id) ?? null }));
 }
 
 export function getListenToPage(page = 1, limit = queuePageSize) {
@@ -58,7 +67,7 @@ export function getListenToPage(page = 1, limit = queuePageSize) {
       tx.select(albumSummaryFields).from(albums).where(visibleQueue).orderBy(...queueOrder).limit(safeLimit).offset(offset),
     ]);
     return {
-      albums: await withAlbumTaxonomy(tx, rows),
+      albums: await withQueueDetails(tx, rows),
       total,
       page: safePage,
       limit: safeLimit,
@@ -99,7 +108,7 @@ export async function getNearbyListenTo(albumId: string, mode: SimilarityMode) {
 
     const rows = await tx.select(albumSummaryFields).from(albums)
       .where(and(visibleQueue, inArray(albums.id, [...similarities.keys()]))).orderBy(...queueOrder);
-    const records = await withAlbumTaxonomy(tx, rows);
+    const records = await withQueueDetails(tx, rows);
     return records.map((album) => ({ album, similarity: similarities.get(album.id)! }));
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
@@ -121,7 +130,7 @@ export function getRandomListenTo(popularityFocus: number) {
     let draw = Math.random() * weights.reduce((sum, weight) => sum + weight, 0);
     const selected = candidates.find((_, rank) => (draw -= weights[rank]) < 0) ?? candidates.at(-1);
     const rows = selected ? await tx.select(albumSummaryFields).from(albums).where(eq(albums.id, selected.id)) : [];
-    const [album] = await withAlbumTaxonomy(tx, rows);
+    const [album] = await withQueueDetails(tx, rows);
     return { album: album ?? null, poolSize: totalQueued, totalQueued, popularityFocus };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }

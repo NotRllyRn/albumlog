@@ -173,6 +173,14 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
                       <PopularityMeter level={levels.get(album.id) ?? 0} plays={plays} />
                     </span>
                   </Link>
+                  {album.loggedEdition && (
+                    <Link
+                      href={`/albums/${album.loggedEdition.slug}`}
+                      className="queue-logged-edition"
+                      title={album.loggedEdition.title}
+                      aria-label={`Already logged as ${album.loggedEdition.title}`}
+                    >Already logged</Link>
+                  )}
                 </li>
               );
             })}

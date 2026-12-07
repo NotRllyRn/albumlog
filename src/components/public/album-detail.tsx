@@ -269,7 +269,8 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
         <SleeveStage key={album.id} album={album} />
         <div className="stage-metrics">
           <div className="rating-block">
-            {album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
+            {album.status === "in_progress" ? <span className="rating-note pending">In progress</span>
+              : album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
               : rating ? <><span className="rating-value">{rating}</span><span className="rating-scale">/100</span></>
                 : <span className="rating-note pending">Pending review</span>}
           </div>
@@ -277,9 +278,9 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
             {album.favorite && (
               <span className="fav-badge"><Star aria-hidden="true" fill="currentColor" /> Favorite</span>
             )}
-            {detail
+            {album.status !== "in_progress" && (detail
               ? <LikeButton key={album.id} targetType="album" targetId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
-              : <span className="like-btn is-placeholder" aria-hidden="true" />}
+              : <span className="like-btn is-placeholder" aria-hidden="true" />)}
           </div>
         </div>
         {!reduced && <p className="stage-hint">
@@ -321,7 +322,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
           </div>
         ) : (
           <>
-            <Section title="Review">
+            {album.status !== "in_progress" && <Section title="Review">
               {album.status === "listen_to" ? (
                 <p className="callout queued">In the Listen-to crate. No spin yet, so no review.</p>
               ) : detail.reviewBody?.trim() ? (
@@ -329,7 +330,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
               ) : (
                 <p className="callout pending">Listened, review still being written.</p>
               )}
-            </Section>
+            </Section>}
             {detail.notes?.trim() && <Section title="Notes"><p className="notes-box">{detail.notes}</p></Section>}
             {detail.tracks.length > 0 && (
               <Section title="Tracklist" meta={`${detail.tracks.length} tracks · ${formatDuration(totalMs)}`}>

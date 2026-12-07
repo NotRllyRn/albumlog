@@ -264,6 +264,11 @@
   & .queue-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 1.12rem/1.2 var(--sans); }
   & .queue-artist { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.78rem; font-weight: 600; color: var(--ink-3); }
   & .queue-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 3px; font-size: 0.74rem; color: var(--ink-3); }
+  & .queue-logged-edition {
+    display: inline-flex; align-items: center; min-height: 32px; color: var(--ink-2); font-size: 0.78rem;
+    text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 3px;
+  }
+  & .queue-logged-edition:hover, & .queue-logged-edition:focus-visible { color: var(--accent); text-decoration-color: currentColor; }
   & .queue-item[data-state="shuffle"] .queue-cover { transform: translateY(-8px) scale(1.03); box-shadow: var(--shadow-lift), 0 0 0 2.5px var(--pending); transition-duration: 60ms; }
   & .queue-item[data-state="picked"] .queue-cover { transform: translateY(-8px); box-shadow: var(--shadow-lift), 0 0 0 3px var(--accent); }
   & .queue-item[data-state="picked"] .queue-title { color: var(--accent); }

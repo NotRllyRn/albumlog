@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, artists, genres, listenEvents, releaseType, tracks } from "@/db/schema";
+import { getLinkedEditions } from "@/lib/duplicate-editions";
 import { isoTimestamp } from "@/lib/iso-timestamp";
 import { readLikeState } from "@/lib/likes";
 import {
@@ -144,9 +145,15 @@ export function getPublicAlbum(slug: string, visitorHash: string | null) {
   const { db } = getDatabase();
   return db.transaction(async (tx) => {
     const rows = await tx.select({ ...albumSummaryFields, reviewBody: albums.reviewBody, notes: albums.notes })
-      .from(albums).where(and(eq(albums.slug, slug), publicAlbum));
+      .from(albums).where(and(eq(albums.slug, slug), eq(albums.hidden, false)));
     if (!rows.length) return null;
 
+    // In-progress editions can be opened from the queue without publishing their draft.
+    const inProgress = rows[0].status === "in_progress";
+    if (inProgress) {
+      if (!(await getLinkedEditions(tx)).linkedLoggedIds.has(rows[0].id)) return null;
+      Object.assign(rows[0], { reviewBody: null, notes: null, rating: null, favorite: false });
+    }
     const [album] = await withAlbumTaxonomy(tx, rows);
     const tracklist = await tx.select({
       id: tracks.id, title: tracks.title, discNumber: tracks.discNumber, trackNumber: tracks.trackNumber,
@@ -154,13 +161,14 @@ export function getPublicAlbum(slug: string, visitorHash: string | null) {
       spotifyId: tracks.spotifyId, previewUrl: tracks.previewUrl, spotifyLiked: tracks.spotifyLiked,
     }).from(tracks).where(eq(tracks.albumId, album.id))
       .orderBy(asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
-    const history = await tx.select({
+    const history = inProgress ? [] : await tx.select({
       id: listenEvents.id, listenedAt: listenEvents.listenedAt, source: listenEvents.source,
       tracksPlayed: listenEvents.tracksPlayed, totalTracks: listenEvents.totalTracks,
       completionRatio: listenEvents.completionRatio,
     }).from(listenEvents).where(eq(listenEvents.albumId, album.id))
       .orderBy(desc(listenEvents.listenedAt), asc(listenEvents.id));
-    const likeState = await readLikeState(tx, { albumId: album.id }, visitorHash);
+    const likeState = inProgress ? { likeCount: 0, visitorLiked: false }
+      : await readLikeState(tx, { albumId: album.id }, visitorHash);
     return { ...album, tracks: tracklist, listenEvents: history, ...likeState };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
