@@ -8,7 +8,6 @@ import { BubbleField } from "@/components/public/bubble-field";
 import { albumHue } from "@/components/public/cover-art";
 import { IndexEmpty, IndexSearch, ViewToggle, normalizeName, plural } from "@/components/public/discovery-index";
 import type { PublicArtist } from "@/components/public/types";
-import { formatRating } from "@/lib/catalog-filters";
 import { mediaUrl } from "@/lib/media-path";
 
 type View = "field" | "grid" | "list";
@@ -47,8 +46,8 @@ function Portrait({ artist }: { artist: PublicArtist }) {
 }
 
 function describe(artist: PublicArtist) {
-  const rating = formatRating(artist.avgRating);
-  return `${plural(artist.albumCount, "album")}${rating ? ` · avg ${rating}` : ""}`;
+  const rating = artist.avgRating?.toFixed(1);
+  return `${plural(artist.albumCount, "album")}${rating ? ` · avg ${rating}/100` : ""}`;
 }
 
 export function ArtistsIndex({ artists }: { artists: PublicArtist[] }) {
@@ -142,7 +141,7 @@ export function ArtistsIndex({ artists }: { artists: PublicArtist[] }) {
               <Link href={artistHref(artist.slug)} className="index-row">
                 <span className="index-row-face"><Portrait artist={artist} /></span>
                 <span className="index-row-name">{artist.name}</span>
-                <span className="index-row-meta num">{formatRating(artist.avgRating) ?? "—"}</span>
+                <span className="index-row-meta num">{artist.avgRating == null ? "—" : `${artist.avgRating.toFixed(1)}/100`}</span>
                 <span className="index-row-count num">{artist.albumCount}</span>
               </Link>
             </li>

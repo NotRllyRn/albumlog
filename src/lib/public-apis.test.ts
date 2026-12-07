@@ -63,7 +63,7 @@ describe("public API validation", () => {
   });
 
   it("rejects malformed catalog ranges, dates and pagination", async () => {
-    for (const query of ["limit=101", "page=0", "q=%00", "ratingMin=8&ratingMax=2", "explicit=maybe",
+    for (const query of ["limit=101", "page=0", "q=%00", "ratingMin=80&ratingMax=20", "ratingMin=39.5", "ratingMax=101", "explicit=maybe",
       "releaseYearMin=2020&releaseYearMax=2019", "listenedFrom=2024-02-30", "genre=%00", "sort=unknown"]) {
       expect((await catalog(request("/catalog?" + query))).status, query).toBe(400);
     }
@@ -108,7 +108,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
   async function seed() {
     const [reviewed, pending, queued, hidden, inProgress] = await db.insert(albums).values([
       {
-        slug: "ok-computer", title: "OK Computer", status: "reviewed", rating: 9.5, favorite: true,
+        slug: "ok-computer", title: "OK Computer", status: "reviewed", rating: 95, favorite: true,
         releaseYear: 1997, releaseDate: "1997-05-21", lengthMs: 3_600_000, notes: "Notes",
         firstListenedAt: new Date("2024-12-31T23:00:00Z"), lastListenedAt: new Date("2025-02-01T18:00:00Z"),
         reviewBody: "Review", lastfmPlaycount: 5000n, explicit: true, coverPath: "ok-computer.jpg",
@@ -191,7 +191,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
   it("combines facets, applies boundary dates, and orders album detail tracks and history", async () => {
     const { reviewed } = await seed();
     const result = await catalog(request("/catalog?artist=broadcast,missing&artist=other&genre=missing,alt-rock" +
-      "&releaseType=album&releaseYearMin=1997&releaseYearMax=1997&ratingMin=9&ratingMax=10" +
+      "&releaseType=album&releaseYearMin=1997&releaseYearMax=1997&ratingMin=90&ratingMax=100" +
       "&explicit=true&unreleased=false&listenedFrom=2025-02-01&listenedTo=2025-02-01&sort=oldest"));
     expect(await result.json()).toMatchObject({ total: 1, albums: [{ slug: "ok-computer" }] });
     const resultFor = async (query: string) => (await catalog(request("/catalog?" + query))).json();
@@ -205,7 +205,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     expect(facetPayload).toMatchObject({
       releaseTypes: ["album", "ep"], counts: { listened: 2, listenTo: 1 },
       bounds: {
-        minRating: 9.5, maxRating: 9.5, minReleaseYear: 1997, maxReleaseYear: 2024,
+        minRating: 95, maxRating: 95, minReleaseYear: 1997, maxReleaseYear: 2024,
         minListenedAt: "2024-12-31T23:00:00.000Z", maxListenedAt: "2026-01-01T00:00:00.000Z",
       },
     });
@@ -235,7 +235,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
   it("aggregates visible taxonomy and draws from the full ranked queue", async () => {
     await seed();
     expect(await (await artistIndex()).json()).toMatchObject({
-      artists: [{ slug: "broadcast", albumCount: 2, avgRating: 9.5 }, { slug: "radiohead", albumCount: 2, avgRating: 9.5 }],
+      artists: [{ slug: "broadcast", albumCount: 2, avgRating: 95 }, { slug: "radiohead", albumCount: 2, avgRating: 95 }],
     });
     expect(await (await genreIndex()).json()).toMatchObject({
       genres: [{ slug: "alt-rock", albumCount: 1 }, { slug: "electronic", albumCount: 3 }],
@@ -306,8 +306,8 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     const all = await (await stats(request("/stats?year=all"))).json();
     expect(all).toMatchObject({
       availableYears: [2025, 2024],
-      summary: { totalAlbums: 2, totalListens: 4, totalHours: 3.5, avgRating: 9.5, favoritesCount: 1, pendingReviewCount: 1 },
-      ratingDistribution: [{ rating: 9.5, albumCount: 1 }],
+      summary: { totalAlbums: 2, totalListens: 4, totalHours: 3.5, avgRating: 95, favoritesCount: 1, pendingReviewCount: 1 },
+      ratingDistribution: [{ rating: 95, albumCount: 1 }],
       topArtists: [{ slug: "broadcast", albumCount: 2, listenCount: 4 }, { slug: "radiohead", albumCount: 1, listenCount: 3 }],
       topGenres: [{ slug: "electronic", albumCount: 2, listenCount: 4 }, { slug: "alt-rock", albumCount: 1, listenCount: 3 }],
       releaseDecades: [{ decade: 1990, albumCount: 1 }, { decade: 2020, albumCount: 1 }],

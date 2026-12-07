@@ -73,7 +73,7 @@ function DateRange({ label, from, to, onChange }: {
 export function FilterDrawer({ id, filters, facets, update }: {
   id: string; filters: CatalogFilters; facets: CatalogFacets; update: Update;
 }) {
-  const ratingValue = [filters.ratingMin ?? 0, filters.ratingMax ?? 10];
+  const ratingValue = [filters.ratingMin ?? 0, filters.ratingMax ?? 100];
   return (
     <div id={id} className="filter-drawer" role="region" aria-label="Filters">
       <div className="filter-grid">
@@ -93,12 +93,12 @@ export function FilterDrawer({ id, filters, facets, update }: {
           </fieldset>
           <fieldset className="filter-group">
             <legend className="filter-label">
-              Rating <span className="filter-readout">{ratingValue[0].toFixed(1)} – {ratingValue[1].toFixed(1)}</span>
+              Rating <span className="filter-readout">{ratingValue[0]} – {ratingValue[1]}</span>
             </legend>
             <Slider
-              className="rating-slider" min={0} max={10} step={0.5} minStepsBetweenThumbs={0} value={ratingValue}
+              className="rating-slider" min={0} max={100} step={1} minStepsBetweenThumbs={0} value={ratingValue}
               aria-label="Rating range"
-              onValueChange={([min, max]) => update({ ratingMin: min > 0 ? min : null, ratingMax: max < 10 ? max : null })}
+              onValueChange={([min, max]) => update({ ratingMin: min > 0 ? min : null, ratingMax: max < 100 ? max : null })}
             />
           </fieldset>
           <fieldset className="filter-group">
@@ -145,7 +145,7 @@ export function activeChips(filters: CatalogFilters, facets: CatalogFacets): Chi
   }
   if (filters.ratingMin !== null || filters.ratingMax !== null) {
     chips.push({
-      key: "rating", label: `Rated ${(filters.ratingMin ?? 0).toFixed(1)}–${(filters.ratingMax ?? 10).toFixed(1)}`,
+      key: "rating", label: `Rated ${filters.ratingMin ?? 0}–${filters.ratingMax ?? 100}`,
       clear: { ratingMin: null, ratingMax: null },
     });
   }

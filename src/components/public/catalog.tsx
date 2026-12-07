@@ -299,7 +299,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
             <span className="dock-sub">
               {artistLine(previewAlbum.artists)}
               {previewAlbum.releaseYear ? ` · ${previewAlbum.releaseYear}` : ""}
-              {" · "}{statusLabel(previewAlbum) ?? (formatRating(previewAlbum.rating) ? <span className="num">{formatRating(previewAlbum.rating)}/10</span> : "Unrated")}
+              {" · "}{statusLabel(previewAlbum) ?? (formatRating(previewAlbum.rating) ? <span className="num">{formatRating(previewAlbum.rating)}/100</span> : "Unrated")}
             </span>
           </span>
           <button type="button" className="btn-primary" onClick={() => openAlbum(previewAlbum)}>Open</button>

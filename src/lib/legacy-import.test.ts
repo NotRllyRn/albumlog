@@ -87,7 +87,7 @@ function wordpressFixture(termId = 100, suffix = "") {
     release_type: [termId + 4],
     tags: [termId + 5],
     acf: {
-      music_rating: "8.3", music_favorite: "true", music_notes: "Great &amp; loud", music_tracks: [
+      music_rating: "38.7", music_favorite: "true", music_notes: "Great &amp; loud", music_tracks: [
         { disc_number: 2, track_number: 1, title: "An &#8217;Intro&#8217;", duration_ms: 12000, explicit: "1", spotify_id: "track", highlight: "1" },
         { disc_number: 2, track_number: 2, title: "Second", highlight: "0" },
       ],
@@ -121,7 +121,7 @@ describe("legacy import", () => {
     const mapped = mapWordPressPost(post, snapshot);
     expect(mapped.values).toEqual({
       wpPostId: 101, title: "Café ♫ & R&B", slug: "cafe-and-rnb", status: "reviewed",
-      reviewBody: "A review\nNext line.\n\nEncore & more.", rating: 8.3,
+      reviewBody: "A review\nNext line.\n\nEncore & more.", rating: 39,
       favorite: true, notes: "Great & loud", releaseType: "ep", unreleased: true, explicit: true,
       totalTracks: 2, lengthMs: 24000, avgTrackMs: 12000, listenCount: 3,
       releaseDate: "1991-07-16", releaseYear: 1991,
@@ -139,7 +139,11 @@ describe("legacy import", () => {
     expect(pending.values.status).toBe("pending_review");
     expect(pending.listenedAt?.toISOString()).toBe("2022-09-02T07:08:09.000Z");
     const zero = mapWordPressPost({ ...post, content: undefined, acf: { music_rating: 0 } }, snapshot);
-    expect(zero.values.status).toBe("reviewed");
+    expect(zero.values).toMatchObject({ rating: 0, status: "reviewed" });
+    const perfect = mapWordPressPost({ ...post, acf: { music_rating: "100" } }, snapshot);
+    expect(perfect.values.rating).toBe(100);
+    const invalid = mapWordPressPost({ ...post, acf: { music_rating: "100.1" } }, snapshot);
+    expect(invalid.values.rating).toBeUndefined();
   });
 
   it("rejects cleartext WordPress credentials before making a request", async () => {
@@ -273,7 +277,7 @@ describe.skipIf(!databaseUrl)("legacy import with PostgreSQL", () => {
     const index = db.select({ id: albums.id }).from(albums).where(inArray(albums.spotifyId, spotifyIds));
     try {
       await db.insert(albums).values({
-        title: "Existing review", status: "reviewed", rating: 9.5, reviewBody: "Keep me",
+        title: "Existing review", status: "reviewed", rating: 95, reviewBody: "Keep me",
         slug: "reviewed" + suffix, spotifyId: "reviewed" + suffix,
       });
       const options = { wordpress, db, sqlitePath: path, spotifyTokensPath: tokensPath, enqueueEmbed: true };
@@ -294,10 +298,13 @@ describe.skipIf(!databaseUrl)("legacy import with PostgreSQL", () => {
       expect(rows).toHaveLength(3);
       const archive = rows.find((album) => album.wpPostId === post.id)!;
       const queued = rows.find((album) => album.spotifyId === "queued" + suffix)!;
-      expect(archive).toMatchObject({ status: "reviewed", title: "Café ♫ & R&B", lastfmPlaycount: 9_007_199_254_740_993n });
+      expect(archive).toMatchObject({ status: "reviewed", title: "Café ♫ & R&B", lastfmPlaycount: 9_007_199_254_740_993n, rating: 39 });
+      await db.update(albums).set({ rating: null }).where(eq(albums.id, archive.id));
+      expect(await runLegacyImport(options)).toMatchObject({ albumsUpdated: 1 });
+      expect((await db.select({ rating: albums.rating }).from(albums).where(eq(albums.id, archive.id)))[0]?.rating).toBe(39);
       expect(queued).toMatchObject({ status: "listen_to", lastfmPlaycount: 9_007_199_254_740_993n });
       expect(rows.find((album) => album.spotifyId === "reviewed" + suffix)).toMatchObject({
-        status: "reviewed", reviewBody: "Keep me", rating: 9.5, title: "Existing review",
+        status: "reviewed", reviewBody: "Keep me", rating: 95, title: "Existing review",
       });
       expect(await db.select().from(jobs).where(and(eq(jobs.type, "embed_audio"),
         inArray(sql`${jobs.payload}->>'albumId'`, rows.map(({ id }) => id)),
@@ -327,7 +334,7 @@ describe.skipIf(!databaseUrl)("legacy import with PostgreSQL", () => {
       expect(await db.select().from(tracks).where(eq(tracks.albumId, archive.id)).orderBy(tracks.trackNumber))
         .toMatchObject([{ highlight: true }, { highlight: false }, { title: "Missing track", highlight: false }]);
       await db.update(albums).set({
-        title: "Editor title", rating: 9.5, favorite: false, reviewBody: "Editor review", notes: "Editor notes",
+        title: "Editor title", rating: 95, favorite: false, reviewBody: "Editor review", notes: "Editor notes",
         lockedFields: { title: true, artists: true, genres: true, tracks: true },
       }).where(eq(albums.id, archive.id));
       await db.update(tracks).set({ highlight: sql`not ${tracks.highlight}` })
@@ -338,7 +345,7 @@ describe.skipIf(!databaseUrl)("legacy import with PostgreSQL", () => {
       expect(await runLegacyImport(options)).toMatchObject({ albumsUpdated: 1, listenEventsSeeded: 0, vectorsComputed: 1 });
       const [edited] = await db.select().from(albums).where(eq(albums.id, archive.id));
       expect(edited).toMatchObject({
-        title: "Editor title", rating: 9.5, favorite: false, reviewBody: "Editor review", notes: "Editor notes",
+        title: "Editor title", rating: 95, favorite: false, reviewBody: "Editor review", notes: "Editor notes",
         status: "reviewed", releaseYear: 2011,
       });
       expect(edited.metadataVec).toHaveLength(384);

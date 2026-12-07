@@ -47,9 +47,9 @@ function list(params: URLSearchParams, name: string) {
 }
 
 function rating(value: string | null) {
-  if (value === null || !/^\d+(?:\.\d+)?$/.test(value)) return null;
+  if (value === null || !/^\d+$/.test(value)) return null;
   const number = Number(value);
-  return number >= 0 && number <= 10 ? number : null;
+  return number >= 0 && number <= 100 ? number : null;
 }
 
 function date(value: string | null) {
@@ -110,7 +110,7 @@ export function isSearching(filters: CatalogFilters) {
 }
 
 export function formatRating(value: number | null | undefined) {
-  return value === null || value === undefined ? null : value.toFixed(1);
+  return value === null || value === undefined ? null : String(value);
 }
 
 export function formatDuration(ms: number | null | undefined) {

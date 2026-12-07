@@ -96,7 +96,7 @@ function AlbumPanel({ album, discovery, onDiscover, ...shared }: Shared & {
           <h2 id="inspector-title" className="inspector-title">{album.title}</h2>
           <p className="inspector-artist">{detail ? artistLine(artists) : <span className="skeleton-line short" />}</p>
           <p className="inspector-facts num">
-            {rating ? <><strong>{rating}</strong>/10</> : album.status === "listen_to" ? "Queued to hear" : detail ? "Not rated yet" : ""}
+            {rating ? <><strong>{rating}</strong>/100</> : album.status === "listen_to" ? "Queued to hear" : detail ? "Not rated yet" : ""}
             {detail?.releaseYear && <> · {detail.releaseYear}</>}
           </p>
         </div>

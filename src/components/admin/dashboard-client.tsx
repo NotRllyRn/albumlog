@@ -136,7 +136,7 @@ function PendingReviewRow({ album }: { album: PendingAlbum }) {
                 {album.listenCount === 1 ? "1st listen" : `Relisten #${album.listenCount}`}
               </span>
             )}
-            {album.rating !== null && <span className={cn(chip, "font-mono")}>Draft {album.rating.toFixed(1)}</span>}
+            {album.rating !== null && <span className={cn(chip, "font-mono")}>Draft {album.rating}/100</span>}
             {album.lockedFieldCount > 0 && (
               <span className={cn(chip, lockedChip)}><LockKeyhole size={11} aria-hidden />{album.lockedFieldCount} locked</span>
             )}

@@ -22,7 +22,7 @@ export function EditorialAlbumCard({ album }: { album: EditorialAlbum }) {
         <span className="editorial-album-artist">{album.artists.map(({ name }) => name).join(", ") || "Unknown artist"}</span>
         <span className="editorial-album-meta">
           {album.releaseYear && <span>{album.releaseYear}</span>}
-          {album.rating !== null && <span>{album.rating.toFixed(1)}/10</span>}
+          {album.rating !== null && <span>{album.rating}/100</span>}
         </span>
       </span>
     </Link>

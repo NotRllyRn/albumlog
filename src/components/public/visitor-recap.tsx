@@ -164,7 +164,7 @@ function recapSlides(data: RecapData, replay: boolean, close: () => void): Slide
               <Link href={`/albums/${album.slug}`} onClick={close}>
                 <span className="rc-cover"><CoverArt album={album} artists={album.artists} sizes="64px" /></span>
                 <span className="rc-album-text"><b>{album.title}</b><span>{artistLine(album.artists)}</span></span>
-                {album.rating != null && <span className="rc-score num">{album.rating}<small>/10</small></span>}
+                {album.rating != null && <span className="rc-score num">{album.rating}<small>/100</small></span>}
               </Link>
             </li>
           ))}

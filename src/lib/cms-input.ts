@@ -81,7 +81,7 @@ const albumInput = z.strictObject({
   mbid: externalId,
   discogsId: externalId,
   appleMusicId: externalId,
-  rating: z.number().min(0).max(10).nullable(),
+  rating: z.number().int().min(0).max(100).nullable(),
   favorite: z.boolean(),
   notes: text.max(50_000).nullable(),
   reviewBody: text.max(100_000).nullable(),

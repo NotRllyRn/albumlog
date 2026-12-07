@@ -99,7 +99,8 @@ describe("CMS route guards and input validation", () => {
       albumList.GET(request("GET", "/albums?status=unknown&page=-1")),
       albumList.POST(request("POST", "/albums", { title: "" })),
       albumList.POST(request("POST", "/albums", { title: "Test", artists: [{ id: "bad" }] })),
-      albumList.POST(request("POST", "/albums", { title: "Test", rating: 11 })),
+      albumList.POST(request("POST", "/albums", { title: "Test", rating: 101 })),
+      albumList.POST(request("POST", "/albums", { title: "Test", rating: 39.5 })),
       albumList.POST(request("POST", "/albums", { title: "Test", totalTracks: 2147483647 })),
       albumList.POST(request("POST", "/albums", { title: "Test", coverPath: "../cover.jpg" })),
       albumList.POST(request("POST", "/albums", { title: "Test", lockedFields: { rating: true } })),
@@ -266,13 +267,13 @@ describe.skipIf(!testDatabaseUrl)("CMS routes with PostgreSQL", () => {
     await getDatabase().db.update(albums).set({ coverPath: "provider.png" }).where(eq(albums.id, created.id));
     const coverUrl = "https://example.test/custom.jpg";
     const saved = await album.PATCH(request("PATCH", "/albums", {
-      status: "reviewed", rating: 8.5, favorite: true, notes: "Vinyl", reviewBody: "**Good**", hidden: true,
+      status: "reviewed", rating: 85, favorite: true, notes: "Vinyl", reviewBody: "**Good**", hidden: true,
       coverUrl, trackHighlights: { [trackId]: true },
     }), id);
     expect(saved.status).toBe(200);
     const { album: savedAlbum } = await saved.json();
     expect(savedAlbum).toMatchObject({
-      status: "reviewed", rating: 8.5, favorite: true, notes: "Vinyl", reviewBody: "**Good**", hidden: true,
+      status: "reviewed", rating: 85, favorite: true, notes: "Vinyl", reviewBody: "**Good**", hidden: true,
       coverUrl, coverPath: null,
       tracks: [{ id: trackId, highlight: true }],
     });

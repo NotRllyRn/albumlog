@@ -149,7 +149,7 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
         },
         {
           id: pendingId, slug: pendingId, title: "Awaiting review", status: "pending_review",
-          listenCount: 2, rating: 8.5, lockedFields: { cover: true, title: false },
+          listenCount: 2, rating: 85, lockedFields: { cover: true, title: false },
           metadataVec: Array<number>(384).fill(0.01), lastListenedAt: listenedBefore,
         },
         { id: queuedId, slug: queuedId, title: "Queued", status: "listen_to" },
@@ -268,7 +268,7 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
       expect(data.pendingReview).toEqual([
         expect.objectContaining({ id: newestId }),
         expect.objectContaining({
-          id: pendingId, artistName: "Main Artist, Guest Artist", listenCount: 2, rating: 8.5,
+          id: pendingId, artistName: "Main Artist, Guest Artist", listenCount: 2, rating: 85,
           lockedFieldCount: 1, hasMetadataVec: true, hasAudioVecs: false,
         }),
         expect.objectContaining({ id: undatedId }),

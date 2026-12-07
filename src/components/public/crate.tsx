@@ -51,7 +51,7 @@ const Sleeve = memo(function Sleeve({ album, index, state, front, eager, onLift,
     <div className="sleeve-slot" data-state={state} data-front={front || undefined} data-queued={album.status === "listen_to" || undefined}>
       <button
         type="button" className="sleeve" data-album-slug={album.slug}
-        aria-label={`${album.title} by ${artists}${album.releaseYear ? `, ${album.releaseYear}` : ""}${status ? ` (${status})` : rating ? `, rated ${rating}` : ""}`}
+        aria-label={`${album.title} by ${artists}${album.releaseYear ? `, ${album.releaseYear}` : ""}${status ? ` (${status})` : rating ? `, rated ${rating} out of 100` : ""}`}
         onPointerEnter={(event) => event.pointerType === "mouse" && onLift(index, "pointer")}
         onFocus={() => onLift(index, "focus")}
         onBlur={() => onBlur(index)}
@@ -66,7 +66,7 @@ const Sleeve = memo(function Sleeve({ album, index, state, front, eager, onLift,
               : album.status === "pending_review" ? <span className="spine-dot" title="Pending review" role="img" aria-label="Pending review" />
               : rating && (
                 <span className="spine-rating">
-                  {album.favorite && <Star aria-hidden="true" fill="currentColor" />}{rating}
+                  {album.favorite && <Star aria-hidden="true" fill="currentColor" />}{rating}/100
                 </span>
               )}
           </span>

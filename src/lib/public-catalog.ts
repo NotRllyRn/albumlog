@@ -13,9 +13,8 @@ import {
 const searchText = z.string().trim().max(200).refine((value) => !value.includes("\0"));
 const slugs = z.array(z.string().max(255).regex(/^[\p{Letter}\p{Number}]+(?:-[\p{Letter}\p{Number}]+)*$/u)).max(100);
 const bool = z.enum(["true", "false"]).transform((value) => value === "true");
-const decimal = z.string().regex(/^\d+(?:\.\d+)?$/).transform(Number);
 const integer = z.string().regex(/^\d+$/).transform(Number);
-const rating = decimal.pipe(z.number().min(0).max(10));
+const rating = integer.pipe(z.number().int().min(0).max(100));
 const releaseYear = integer.pipe(z.number().int().min(0).max(9999));
 
 const calendarDate = z.iso.date().refine((value) => !value.startsWith("0000"));
@@ -48,7 +47,7 @@ const catalogQuery = z.object({
   page: integer.pipe(z.number().int().min(1).max(10_000)).optional().transform((value) => value ?? 1),
   limit: integer.pipe(z.number().int().min(1).max(100)).optional().transform((value) => value ?? 25),
   includeListenTo: bool.optional(),
-}).refine(({ ratingMin, ratingMax }) => (ratingMin ?? 0) <= (ratingMax ?? 10))
+}).refine(({ ratingMin, ratingMax }) => (ratingMin ?? 0) <= (ratingMax ?? 100))
   .transform(({ releaseYearFrom, releaseYearTo, releaseYearMin, releaseYearMax, ...query }) => ({
     ...query,
     releaseYearMin: releaseYearFrom ?? releaseYearMin,

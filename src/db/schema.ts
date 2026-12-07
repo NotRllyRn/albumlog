@@ -84,7 +84,7 @@ export const albums = pgTable(
     avgTrackMs: integer("avg_track_ms"),
     coverPath: text("cover_path"),
     coverUrl: text("cover_url"),
-    rating: real(),
+    rating: integer(),
     favorite: boolean().notNull().default(false),
     notes: text(),
     reviewBody: text("review_body"),
@@ -113,7 +113,7 @@ export const albums = pgTable(
     index("albums_title_trgm_idx").using("gin", table.title.op("gin_trgm_ops")),
     index("albums_status_idx").on(table.status),
     index("albums_hidden_idx").on(table.hidden),
-    check("albums_rating_range", sql`${table.rating} between 0 and 10`),
+    check("albums_rating_range", sql`${table.rating} between 0 and 100`),
   ],
 );
 

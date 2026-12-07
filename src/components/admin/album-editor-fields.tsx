@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
-const ratingPresets = [6, 7, 7.5, 8, 8.5, 9, 9.5, 10];
+const ratingPresets = [50, 60, 70, 75, 80, 85, 90, 95, 100];
 
 export function AlbumLinksField({ label, singular, items, lock, ordered, onAdd, onChange }: {
   label: string;
@@ -78,21 +78,21 @@ export function RatingField({ rating, onChange }: { rating: number | null; onCha
     <Field id="rating-slider" label="Rating">
       <div className="flex items-center gap-3">
         <input
-          id="rating-slider" type="range" min="0" max="10" step="0.5"
+          id="rating-slider" type="range" min={0} max={100} step={1}
           className="h-11 min-w-0 flex-1 accent-primary"
           value={rating ?? 0}
-          aria-valuetext={rating === null ? "Unrated" : `${rating} out of 10`}
+          aria-valuetext={rating === null ? "Unrated" : `${rating} out of 100`}
           onChange={(event) => onChange(Number(event.target.value))}
         />
-        <label htmlFor="rating-number" className="sr-only">Rating out of 10</label>
+        <label htmlFor="rating-number" className="sr-only">Rating out of 100</label>
         <Input
-          type="number" id="rating-number" min={0} max={10} step={0.5} placeholder="–"
+          type="number" id="rating-number" min={0} max={100} step={1} placeholder="–"
           value={rating ?? ""} className="h-11 w-20 font-mono tabular-nums"
           onChange={(event) => onChange(event.target.value === "" ? null : Number(event.target.value))}
         />
-        <span className="font-mono text-muted-foreground">/ 10</span>
+        <span className="font-mono text-muted-foreground">/ 100</span>
       </div>
-      <div className="mt-2 grid grid-cols-4 gap-1.5 xl:grid-cols-8">
+      <div className="mt-2 grid grid-cols-3 gap-1.5 xl:grid-cols-9">
         {ratingPresets.map((value) => (
           <Button
             key={value}

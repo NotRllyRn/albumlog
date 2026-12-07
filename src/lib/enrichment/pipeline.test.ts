@@ -206,7 +206,7 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     };
     const original = {
       releaseDate: "2020", releaseType: "ep" as const, releaseYear: 2020, coverUrl: "https://example.com/manual.jpg",
-      rating: 9.3, favorite: true, notes: "Notes", reviewBody: "Review", hidden: true, unreleased: true, lockedFields,
+      rating: 93, favorite: true, notes: "Notes", reviewBody: "Review", hidden: true, unreleased: true, lockedFields,
     };
     const { db, album, artist } = await seedAlbum(original);
     await db.insert(tracks).values({ title: "Highlight", trackNumber: 1, highlight: true, albumId: album.id });
@@ -228,7 +228,7 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
       "releaseDate", "releaseYear", "releaseType", "coverUrl", "genres", "lastfmPlaycount",
     ]));
     const [saved] = await db.select().from(albums).where(eq(albums.id, album.id));
-    expect(saved).toMatchObject({ ...original, rating: expect.closeTo(9.3), mbid, coverPath: null, lastfmPlaycount: null });
+    expect(saved).toMatchObject({ ...original, rating: 93, mbid, coverPath: null, lastfmPlaycount: null });
     expect(await db.select().from(tracks).where(eq(tracks.albumId, album.id))).toMatchObject([{ title: "Highlight", highlight: true }]);
     expect(await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id))).toEqual([]);
     expect(fetchRemoteImage).not.toHaveBeenCalled();

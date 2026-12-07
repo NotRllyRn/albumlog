@@ -270,7 +270,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
         <div className="stage-metrics">
           <div className="rating-block">
             {album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
-              : rating ? <><span className="rating-value">{rating}</span><span className="rating-scale">/10</span></>
+              : rating ? <><span className="rating-value">{rating}</span><span className="rating-scale">/100</span></>
                 : <span className="rating-note pending">Pending review</span>}
           </div>
           <div className="stage-actions">

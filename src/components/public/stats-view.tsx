@@ -35,12 +35,16 @@ function monthBars(rows: StatsData["monthlyCadence"], year: Year): Bar[] {
 }
 
 function ratingBars(rows: StatsData["ratingDistribution"]): Bar[] {
-  const counts = Array.from({ length: 11 }, () => 0);
-  for (const { rating, albumCount } of rows) if (rating !== null) counts[Math.min(10, Math.floor(rating))] += albumCount;
-  return counts.map((value, score) => ({
-    key: String(score), value, label: score === 10 ? "Rated 10" : `Rated ${score}–${score}.9`, tick: String(score),
-    detail: score === 10 ? "a perfect score" : `scores from ${score} up to ${score + 1}`,
-  }));
+  const counts = Array.from({ length: 10 }, () => 0);
+  for (const { rating, albumCount } of rows) {
+    if (rating !== null) counts[Math.min(9, Math.floor(rating / 10))] += albumCount;
+  }
+  return counts.map((value, index) => {
+    const low = index * 10;
+    const high = index === 9 ? 100 : low + 9;
+    const range = `${low}–${high}`;
+    return { key: String(low), value, label: `Rated ${range}`, tick: String(low), detail: `Scores ${range}` };
+  });
 }
 
 function decadeBars(rows: StatsData["releaseDecades"]): Bar[] {
@@ -125,7 +129,7 @@ export function StatsView({ initial }: { initial: StatsData }) {
   const kpis = [
     { label: "Listens", value: integer.format(summary.totalListens), note: `${integer.format(Math.round(summary.totalHours))} hours` },
     { label: "Albums", value: integer.format(summary.totalAlbums), note: "unique records" },
-    { label: "Avg rating", value: summary.avgRating == null ? "–" : summary.avgRating.toFixed(1), note: "out of 10" },
+    { label: "Avg rating", value: summary.avgRating == null ? "–" : summary.avgRating.toFixed(1), note: "out of 100" },
     { label: "Favorites", value: integer.format(summary.favoritesCount), note: "hearted records" },
     { label: "Top genre", value: topGenre?.name ?? "–", note: topGenre ? plural(topGenre.listenCount, "listen") : "no genres yet", text: true },
     { label: "Peak decade", value: peakDecade ? `${peakDecade.decade}s` : "–", note: peakDecade ? plural(peakDecade.albumCount, "album") : "no years yet" },
@@ -192,12 +196,12 @@ export function StatsView({ initial }: { initial: StatsData }) {
           <section className="st-card st-span-4" aria-labelledby="ratings-title">
             <div className="st-card-head">
               <h3 id="ratings-title">Ratings</h3>
-              <span className="mono">0–10</span>
+              <span className="mono">0–100</span>
             </div>
             {ratings.some((bar) => bar.value > 0) ? (
               <BarChart
                 bars={ratings} label={`Rating distribution, ${scope}`} unit="albums"
-                marker={average == null ? null : { value: average, label: `avg ${average.toFixed(1)}` }}
+                marker={average == null ? null : { value: average / 10 - 0.5, label: `avg ${average.toFixed(1)}/100` }}
               />
             ) : <p className="st-empty">No ratings yet.</p>}
           </section>
@@ -242,7 +246,7 @@ export function StatsView({ initial }: { initial: StatsData }) {
                         <span>{artistLine(event.album.artists)}</span>
                       </span>
                       <span className="st-recent-meta">
-                        {event.album.rating != null && <span className="st-score num">{event.album.rating}<small>/10</small></span>}
+                        {event.album.rating != null && <span className="st-score num">{event.album.rating}<small>/100</small></span>}
                         <time className="mono" dateTime={event.listenedAt}>{dayFormat.format(new Date(event.listenedAt))}</time>
                       </span>
                     </Link>

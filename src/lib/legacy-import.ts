@@ -204,7 +204,7 @@ export function mapWordPressPost(post: WordPressPost, catalog: Pick<WordPressCat
   const releaseDate = dateOnly(acf.music_release_date);
   const reviewBody = plainText(post.content?.rendered)?.replace(/</g, "\\<");
   const parsedRating = number(acf.music_rating);
-  const rating = parsedRating !== undefined && parsedRating >= 0 && parsedRating <= 10 ? parsedRating : undefined;
+  const rating = parsedRating !== undefined && parsedRating >= 0 && parsedRating <= 100 ? Math.round(parsedRating) : undefined;
   const values = {
     wpPostId: post.id,
     slug: string(post.slug) ?? title,
@@ -576,11 +576,11 @@ function protectedEditorialFields(album: Album) {
 
 function mergeWordPressAlbum(current: Album, values: AlbumValues) {
   const preserveEditorial = protectedEditorialFields(current);
+  const restoreRating = current.rating === null && current.wpPostId !== null && current.wpPostId === values.wpPostId;
   const patch = changes(current, {
     ...values,
     slug: undefined,
-    rating: preserveEditorial || (current.rating !== null && values.rating != null &&
-      Math.fround(current.rating) === Math.fround(values.rating)) ? undefined : values.rating,
+    rating: !preserveEditorial || restoreRating ? values.rating : undefined,
     favorite: preserveEditorial ? undefined : values.favorite,
     notes: preserveEditorial ? undefined : values.notes,
     reviewBody: preserveEditorial ? undefined : values.reviewBody,

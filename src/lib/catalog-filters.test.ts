@@ -12,7 +12,7 @@ describe("catalog filter URLs", () => {
       genre: ["art-pop"],
       releaseType: "album",
       ratingMin: 0,
-      ratingMax: 8.5,
+      ratingMax: 85,
       explicit: true,
       unreleased: true,
       releaseFrom: "2024-02-29",
@@ -26,7 +26,7 @@ describe("catalog filter URLs", () => {
   it("normalizes repeated facets and falls back on invalid values", () => {
     const params = new URLSearchParams(
       "artist=one,two&artist=two&artist=%20&sort=unknown&releaseType=constructor" +
-      "&ratingMin=NaN&ratingMax=11&explicit=1&releaseFrom=2023-02-29&listenedTo=2024-13-01",
+      "&ratingMin=NaN&ratingMax=101&explicit=1&releaseFrom=2023-02-29&listenedTo=2024-13-01",
     );
     expect(filtersFromParams(params)).toEqual({ ...emptyFilters, artist: ["one", "two"] });
   });
