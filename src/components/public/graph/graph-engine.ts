@@ -97,6 +97,7 @@ type Node = GraphInputNode & {
   anchor?: string; added?: boolean; pinned?: boolean;
 };
 type View = { x: number; y: number; k: number };
+type Circle = { id: string; x: number; y: number; r: number };
 type Edge = { source: Node; target: Node; similarity: number; external: boolean };
 type Palette = Record<"surface" | "ink" | "ink2" | "ink3" | "reviewed" | "pending" | "queued" | "external" | "edge" | "focusEdge" | "sans" | "mono", string>;
 export type HoverInfo = { id: string; x: number; y: number } | null;
@@ -115,12 +116,15 @@ export class GraphEngine {
   private nodes = new Map<string, Node>();
   private list: Node[] = [];
   private edges: Edge[] = [];
+  private drawnCircles: Circle[] = [];
   private view: View = { x: 0, y: 0, k: 1 };
   private width = 0;
   private height = 0;
   private dpr = 1;
   private alpha = 0;
   private frame = 0;
+  private needsDraw = false;
+  private fitAfterSettle = false;
   private tween: { from: View; to: View; start: number } | null = null;
   private hidden = new Set<NodeKind>();
   private minSimilarity = 0;
@@ -202,7 +206,12 @@ export class GraphEngine {
     this.edges = [...local, ...ghostEdges];
     if (this.selected && !next.has(this.selected)) this.selected = null;
     this.reindex();
-    this.heat(1, previous.size === 0);
+    if (!this.fitted && this.list.length > 0) {
+      this.fit(false);
+      this.fitAfterSettle = this.fitted;
+    }
+    this.heat(1);
+    this.requestDraw();
   }
 
   addExternal(anchorId: string, items: { id: string; title: string; similarity: number | null }[]) {
@@ -263,7 +272,7 @@ export class GraphEngine {
     this.minSimilarity = next;
     this.recomputeDegrees();
     if (this.list.length > 0) this.heat(0.45);
-    else this.requestDraw();
+    this.requestDraw();
   }
 
   setForces(forces: GraphForces, reheat = true) {
@@ -318,11 +327,16 @@ export class GraphEngine {
   }
 
   screenOf(id: string) {
+    if (this.reduced && this.alpha > alphaMin) {
+      const circle = this.drawnCircles.find((item) => item.id === id);
+      if (circle) return { x: circle.x, y: circle.y };
+    }
     const node = this.nodes.get(id);
     return node ? { x: node.x * this.view.k + this.view.x, y: node.y * this.view.k + this.view.y } : null;
   }
 
   private animateView(to: View) {
+    this.fitAfterSettle = false;
     if (this.reduced) { this.view = to; this.requestDraw(); return; }
     this.tween = { from: { ...this.view }, to, start: performance.now() };
     this.wake();
@@ -333,6 +347,7 @@ export class GraphEngine {
   }
 
   fit(animate = true) {
+    this.fitAfterSettle = false;
     const visible = this.list.filter((node) => !this.isHidden(node));
     if (!visible.length || !this.width || !this.height) return;
     this.fitted = true;
@@ -404,6 +419,7 @@ export class GraphEngine {
     const k = clamp(this.view.k * factor, 0.02, 5);
     const world = this.toWorld(cx, cy);
     this.view = { k, x: cx - world.x * k, y: cy - world.y * k };
+    this.fitAfterSettle = false;
     this.tween = null;
     this.emitHover();
     this.requestDraw();
@@ -421,16 +437,9 @@ export class GraphEngine {
 
   // ---------- Simulation ----------
 
-  private heat(alpha: number, settleFirst = false) {
+  private heat(alpha: number) {
     this.alpha = Math.max(this.alpha, alpha);
-    if (this.reduced || settleFirst) {
-      // With Barnes-Hut quadtree repulsion, even 2.7k nodes settle cleanly off-screen in <250ms.
-      const budget = this.reduced ? 260 : clamp(Math.floor(4.2e5 / Math.max(1, this.list.length)), 120, 220);
-      for (let step = 0; step < budget && this.alpha > alphaMin; step++) this.tick();
-      if (!this.fitted || settleFirst) this.fit(false);
-    }
-    if (this.reduced) { this.alpha = 0; this.requestDraw(); }
-    else this.wake();
+    this.wake();
   }
 
   private tick() {
@@ -451,7 +460,9 @@ export class GraphEngine {
       const midY = (minY + maxY) * 0.5;
       const root = makeQuad(midX - span, midY - span, midX + span, midY + span);
       for (const n of nodes) quadInsert(root, n);
-      for (const n of nodes) quadRepel(root, n, repelStrength, alpha);
+      for (const n of nodes) {
+        if (!n.pinned) quadRepel(root, n, repelStrength, alpha);
+      }
     }
 
     for (const { source, target, similarity, external } of this.edges) {
@@ -484,22 +495,38 @@ export class GraphEngine {
   }
 
   requestDraw() {
+    this.needsDraw = true;
     this.wake();
   }
 
   private step = (now: number) => {
     this.frame = 0;
+    const settling = this.alpha > alphaMin;
+    if (settling) {
+      const deadline = performance.now() + 8;
+      const tickLimit = this.reduced || this.fitAfterSettle ? 10 : 1;
+      for (let i = 0; i < tickLimit && this.alpha > alphaMin; i++) {
+        this.tick();
+        if (performance.now() >= deadline) break;
+      }
+      if (this.fitAfterSettle && this.alpha <= alphaMin) this.fit(false);
+    }
     let active = false;
-    if (!this.reduced && this.alpha > alphaMin) { this.tick(); active = true; }
     if (this.tween) {
       const t = clamp((now - this.tween.start) / 420, 0, 1);
       const ease = 1 - (1 - t) ** 3;
       const { from, to } = this.tween;
       this.view = { k: from.k + (to.k - from.k) * ease, x: from.x + (to.x - from.x) * ease, y: from.y + (to.y - from.y) * ease };
       if (t < 1) active = true; else { this.tween = null; this.emitHover(); }
+      this.needsDraw = true;
     }
-    this.draw();
-    if (active || this.gesture?.kind === "node") this.wake();
+    // In reduced-motion mode, redraw for input and once the layout has settled.
+    if (this.needsDraw || (settling && (!this.reduced || this.alpha <= alphaMin))) {
+      this.needsDraw = false;
+      this.draw();
+      if (this.reduced && this.hovered) this.emitHover();
+    }
+    if (active || this.alpha > alphaMin) this.wake();
   };
 
   // ---------- Pointer ----------
@@ -517,13 +544,14 @@ export class GraphEngine {
   private nodeAt(x: number, y: number) {
     let best: Node | null = null;
     let bestDistance = Infinity;
-    for (const node of this.list) {
-      if (this.isHidden(node)) continue;
-      const sx = node.x * this.view.k + this.view.x;
-      const sy = node.y * this.view.k + this.view.y;
-      const d = Math.hypot(sx - x, sy - y);
-      const reach = this.radiusOnScreen(node) + 6;
-      if (d <= reach && d < bestDistance) { best = node; bestDistance = d; }
+    for (const circle of this.drawnCircles) {
+      const node = this.nodes.get(circle.id);
+      if (!node || this.isHidden(node)) continue;
+      const distance = Math.hypot(circle.x - x, circle.y - y);
+      if (distance <= circle.r + 6 && distance < bestDistance) {
+        best = node;
+        bestDistance = distance;
+      }
     }
     return best;
   }
@@ -551,6 +579,7 @@ export class GraphEngine {
     const point = this.local(event);
     this.canvas.setPointerCapture(event.pointerId);
     this.pointers.set(event.pointerId, point);
+    this.fitAfterSettle = false;
     this.tween = null;
     if (this.pointers.size === 2) {
       const [a, b] = [...this.pointers.values()];
@@ -641,6 +670,7 @@ export class GraphEngine {
     const action = actions[event.key];
     if (!action) return;
     event.preventDefault();
+    this.fitAfterSettle = false;
     action();
     this.emitHover();
     this.requestDraw();
@@ -745,7 +775,7 @@ export class GraphEngine {
     ctx.globalAlpha = 1;
 
     // Nodes
-    const circles: { id: string; x: number; y: number; r: number }[] = [];
+    const circles: Circle[] = [];
     const labels: { node: Node; x: number; y: number; r: number; priority: number; alpha: number }[] = [];
     const sparse = this.list.length <= 24;
     for (const node of this.list) {
@@ -794,6 +824,7 @@ export class GraphEngine {
       // Every label competes for space; at far zoom only the important and well-connected ones are tried.
       if (sparse || priority >= 1e3 || view.k >= labelZoom || node.degree >= 3) labels.push({ node, x, y, r, priority, alpha });
     }
+    this.drawnCircles = circles;
     ctx.globalAlpha = 1;
 
     // Greedy label placement: highest priority first, trying below/above/right/left and avoiding both other labels and node circles.

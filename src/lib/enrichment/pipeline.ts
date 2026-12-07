@@ -52,8 +52,8 @@ function collectGenres(source: Provider, group: WeightedTag[] | undefined, allow
     const canonical = canonicalizeGenre(raw, allowlist);
     if (source === "lastfm" && !canonical) continue;
     const name = canonical ?? raw;
-    const slug = normalizeGenreKey(name).replaceAll(" ", "-").slice(0, 230).replace(/-$/, "");
-    if (slug && !tags.has(slug)) tags.set(slug, { name, weight, source });
+    const key = normalizeGenreKey(name);
+    if (key && !tags.has(key)) tags.set(key, { name, weight, source });
   }
   return [...tags].sort(([left, a], [right, b]) =>
     b.weight - a.weight || (source === "discogs" ? 0 : left.localeCompare(right)));
@@ -61,45 +61,58 @@ function collectGenres(source: Provider, group: WeightedTag[] | undefined, allow
 
 function selectGenres(...tiers: [string, Genre][][]) {
   const selected = new Map<string, Genre>();
-  for (const [slug, tag] of tiers.flat()) {
+  for (const [key, tag] of tiers.flat()) {
     if (selected.size >= MAX_AUTO_GENRES) break;
-    if (!selected.has(slug)) selected.set(slug, tag);
+    if (!selected.has(key)) selected.set(key, tag);
   }
   return [...selected];
 }
 
+async function resolveGenre(tx: Transaction, key: string, name: string) {
+  const [existing] = await tx.select({ id: genres.id }).from(genres)
+    .where(sql`lower(${genres.name}) = lower(${name})`).orderBy(genres.id).limit(1);
+  if (existing) return existing;
+
+  const baseSlug = key.replaceAll(" ", "-").slice(0, 230).replace(/-$/, "");
+  for (let suffix = 1; ; suffix++) {
+    const slug = suffix === 1 ? baseSlug : `${baseSlug}-${suffix}`;
+    const [inserted] = await tx.insert(genres).values({ slug, name }).onConflictDoNothing()
+      .returning({ id: genres.id });
+    if (inserted) return inserted;
+    const [match] = await tx.select({ id: genres.id, name: genres.name }).from(genres).where(eq(genres.slug, slug));
+    if (match && normalizeGenreKey(match.name) === key) return match;
+  }
+}
+
 async function saveGenres(tx: Transaction, albumId: string, tags: [string, Genre][]) {
   const links: (typeof albumGenres.$inferInsert)[] = [];
-  for (const [slug, { name, weight, source }] of tags) {
-    const [existing] = await tx.select({ id: genres.id }).from(genres)
-      .where(sql`lower(${genres.name}) = lower(${name})`).orderBy(genres.id).limit(1);
-    const genre = existing ?? (await tx.insert(genres).values({ slug, name }).onConflictDoNothing()
-      .returning({ id: genres.id }))[0] ??
-      (await tx.select({ id: genres.id }).from(genres).where(eq(genres.slug, slug)))[0];
-
-    if (genre && !links.some(({ genreId }) => genreId === genre.id)) {
+  for (const [key, { name, weight, source }] of tags) {
+    const genre = await resolveGenre(tx, key, name);
+    if (!links.some(({ genreId }) => genreId === genre.id)) {
       links.push({ albumId, genreId: genre.id, weight, source });
     }
   }
 
+  const selected = new Set(links.map(({ genreId }) => genreId));
+  const existing = await tx.select().from(albumGenres)
+    .where(and(eq(albumGenres.albumId, albumId), inArray(albumGenres.source, autoGenreSources)))
+    .orderBy(desc(albumGenres.weight), albumGenres.genreId);
+  const retained = (links.length
+    ? existing.filter(({ genreId, source }) => source === audioGenreSource && !selected.has(genreId))
+    : existing).slice(0, MAX_AUTO_GENRES - links.length);
+  for (const { genreId } of retained) selected.add(genreId);
+  const staleIds = existing.filter(({ genreId }) => !selected.has(genreId)).map(({ genreId }) => genreId);
+  if (staleIds.length) {
+    await tx.delete(albumGenres).where(and(eq(albumGenres.albumId, albumId), inArray(albumGenres.genreId, staleIds)));
+  }
   if (links.length) {
-    const selected = new Set(links.map(({ genreId }) => genreId));
-    const existing = await tx.select().from(albumGenres).where(eq(albumGenres.albumId, albumId))
-      .orderBy(desc(albumGenres.weight), albumGenres.genreId);
-    const retainedAudio = existing.filter(({ genreId, source }) => source === audioGenreSource && !selected.has(genreId))
-      .slice(0, MAX_AUTO_GENRES - links.length);
-    for (const { genreId } of retainedAudio) selected.add(genreId);
-    const staleIds = existing.filter(({ genreId, source }) => !selected.has(genreId) && autoGenreSources.includes(source))
-      .map(({ genreId }) => genreId);
-    if (staleIds.length) {
-      await tx.delete(albumGenres).where(and(eq(albumGenres.albumId, albumId), inArray(albumGenres.genreId, staleIds)));
-    }
     await tx.insert(albumGenres).values(links).onConflictDoUpdate({
       target: [albumGenres.albumId, albumGenres.genreId],
       set: { weight: sql`excluded.weight`, source: sql`excluded.source` },
       setWhere: inArray(albumGenres.source, autoGenreSources),
     });
   }
+  return links.length > 0 || staleIds.length > 0;
 }
 
 export async function enrichAlbum(db: Database, albumId: string, options: { includeFallbacks?: boolean; retrySpotifyFailures?: boolean } = {}) {
@@ -266,8 +279,7 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
       }
     }
 
-    if (edits.appliedFields.includes("genres")) {
-      await saveGenres(tx, current.id, tags);
+    if (!isProviderFieldLocked(current.lockedFields, "genres") && await saveGenres(tx, current.id, tags)) {
       result.appliedFields.push("genres");
     }
     if (edits.appliedFields.includes("tracks")) {

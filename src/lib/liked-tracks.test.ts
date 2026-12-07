@@ -63,22 +63,36 @@ describe.skipIf(!dbUrl)("Spotify liked track sync", () => {
     const filler = Array.from({ length: 49 }, (_, i) => saved(`other-${i}`));
     const first = saved("relinked");
     const single = saved("single-version");
+    const firstPage = page([{ ...first, track: { ...first.track, linked_from: { id: "first" } } }, ...filler], 0, 52);
     spotify.getSavedTracks
-      .mockResolvedValueOnce(page([{ ...first, track: { ...first.track, linked_from: { id: "first" } } }, ...filler], 0, 52))
+      .mockResolvedValueOnce(firstPage)
       .mockResolvedValueOnce(page([
         { ...single, track: { ...single.track, name: "  SECOND   song " } },
         { ...saved("different-third"), track: { id: "different-third", name: "Third", artists: [{ id: "other", name: "Other" }] } },
-      ], 50, 52));
+      ], 50, 52))
+      .mockResolvedValueOnce(firstPage);
 
     await expect(run()).resolves.toMatchObject({ full: true, updated: 2, total: 52 });
-    expect(spotify.getSavedTracks.mock.calls).toEqual([[50, 0], [50, 50]]);
+    expect(spotify.getSavedTracks.mock.calls).toEqual([[50, 0], [50, 50], [50, 0]]);
     expect(await likedIds()).toEqual(["first", "album-version"]);
+  });
+
+  it("matches same-name titles only when known artist IDs agree", async () => {
+    await database.db.update(artists).set({ spotifyId: "spotify-artist" }).where(eq(artists.slug, "liked-tracks-artist"));
+    spotify.getSavedTracks.mockResolvedValueOnce(page([
+      { added_at: older, track: { id: "other-artist-track", name: "First", artists: [{ id: "homonym", name: "Artist" }] } },
+      { added_at: older, track: { id: "single-version", name: "Second Song", artists: [{ id: "spotify-artist", name: "Artist" }] } },
+      { added_at: older, track: { id: "no-artist-id", name: "Third", artists: [{ id: null, name: "Artist" }] } },
+    ]));
+
+    await expect(run()).resolves.toMatchObject({ updated: 2 });
+    expect(await likedIds()).toEqual(["album-version", "third"]);
   });
 
   it("stops an incremental sync at the timestamp cutoff on the first page", async () => {
     spotify.getSavedTracks.mockResolvedValueOnce(page([saved("first")]));
     await run();
-    const filler = Array.from({ length: 48 }, (_, i) => saved(`other-${i}`));
+    const filler = Array.from({ length: 48 }, (_, i) => saved(`other-${i}`, "2026-11-30T00:00:00Z"));
     spotify.getSavedTracks.mockClear().mockResolvedValueOnce(page([saved("third", newer), saved("first"), ...filler], 0, 51));
 
     await expect(run()).resolves.toMatchObject({ full: false, updated: 1, total: 51 });
@@ -86,6 +100,31 @@ describe.skipIf(!dbUrl)("Spotify liked track sync", () => {
     expect(await likedIds()).toEqual(["first", "third"]);
     const [state] = await database.db.select().from(appSettings).where(eq(appSettings.key, stateKey));
     expect(state.value).toMatchObject({ lastAddedAt: newer, total: 51 });
+  });
+
+  it("reads same-second likes at the cutoff across page boundaries", async () => {
+    spotify.getSavedTracks.mockResolvedValueOnce(page([saved("first")]));
+    await run();
+    const filler = Array.from({ length: 49 }, (_, i) => saved(`other-${i}`, newer));
+    spotify.getSavedTracks.mockClear().mockResolvedValueOnce(page([...filler, saved("first")], 0, 51))
+      .mockResolvedValueOnce(page([saved("third")], 50, 51));
+
+    await expect(run()).resolves.toMatchObject({ full: false, updated: 1, total: 51 });
+    expect(spotify.getSavedTracks.mock.calls).toEqual([[50, 0], [50, 50]]);
+    expect(await likedIds()).toEqual(["first", "third"]);
+  });
+
+  it("leaves flags and the watermark untouched when the library shrinks during a full scan", async () => {
+    const { db } = database;
+    await db.update(tracks).set({ spotifyLiked: true }).where(eq(tracks.spotifyId, "third"));
+    const filler = Array.from({ length: 50 }, (_, i) => saved(`other-${i}`));
+    spotify.getSavedTracks.mockResolvedValueOnce(page(filler, 0, 51))
+      .mockResolvedValueOnce(page([saved("first")], 50, 51))
+      .mockResolvedValueOnce(page(filler));
+
+    await expect(run()).rejects.toMatchObject({ status: 502 });
+    expect(await likedIds()).toEqual(["third"]);
+    expect(await db.select().from(appSettings).where(eq(appSettings.key, stateKey))).toEqual([]);
   });
 
   it("clears unlikes when the library total drops", async () => {

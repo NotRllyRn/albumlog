@@ -7,6 +7,7 @@ import { POST as libraryAction } from "@/app/api/admin/albums/[id]/library/route
 import { POST as publishAlbum } from "@/app/api/admin/albums/[id]/publish/route";
 import { GET as authorizeSpotify } from "@/app/api/admin/spotify/authorize/route";
 import { GET as spotifyCallback } from "@/app/api/admin/spotify/callback/route";
+import { POST as syncLikedTracksRoute } from "@/app/api/admin/spotify/sync-liked-tracks/route";
 import { queueMissingMetadataVectors, runCatalogJobs } from "@/lib/catalog-jobs";
 import { notifyAlbumPendingReview } from "@/lib/discord";
 import { getSpotifyClient, spotifyScopes, type SpotifyAlbum, type SpotifyPlayback } from "@/lib/spotify";
@@ -245,27 +246,54 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
   });
 
   it.each([
-    { elapsed: 35_500, completedListens: 1 },
-    { elapsed: 10_000, completedListens: 0 },
-  ])("credits the prior final track on autoplay only if it had time to finish ($elapsed ms)", async ({
-    elapsed, completedListens,
+    { elapsed: 35_500, staleContext: false, outro: false, completedListens: 1 },
+    { elapsed: 10_000, staleContext: false, outro: false, completedListens: 0 },
+    { elapsed: 35_500, staleContext: true, outro: false, completedListens: 1 },
+    { elapsed: 40_500, staleContext: true, outro: true, completedListens: 1 },
+    { elapsed: 35_500, staleContext: true, outro: true, completedListens: 0 },
+  ])("credits the prior album on autoplay when timing fits ($elapsed ms, stale context $staleContext, outro $outro)", async ({
+    elapsed, staleContext, outro, completedListens,
   }) => {
-    const album = makeAlbum("album-ending", 1);
+    const album = makeAlbum("album-ending", outro ? 2 : 1);
     album.tracks[0].duration_ms = 60_000;
     const autoplay = makeAlbum("autoplay", 1);
     servePlayback(album);
-    await observe(current(album, 1, 25_000));
+    const previous = current(album, 1, 25_000);
+    await observe(previous);
+    const tracked = await albumRow(album.id);
+    if (outro) {
+      album.tracks[1].duration_ms = 5_000;
+      await db.insert(tracks).values(album.tracks.map((item) => ({
+        albumId: tracked.id, trackNumber: item.track_number, title: item.name, spotifyId: item.id, durationMs: item.duration_ms,
+      })));
+    }
     expect(await getNowPlaying(now)).toMatchObject({
       isPlaying: true, isAlbumListening: true, contextType: "album", shuffleState: false,
     });
 
-    expect(await observe({ ...current(autoplay, 1, 500), context: null }, elapsed))
+    expect(await observe({ ...current(autoplay, 1, 500), context: staleContext ? previous.context : null }, elapsed))
       .toEqual({ isPlaying: true, completedListens });
     expect(await albumRow(album.id)).toMatchObject({ listenCount: completedListens });
+    expect(await db.select().from(listenEvents)).toMatchObject(completedListens ? [
+      { albumId: tracked.id, tracksPlayed: album.total_tracks, totalTracks: album.total_tracks },
+    ] : []);
     expect(await albumRow(autoplay.id)).toBeUndefined();
     expect(await getNowPlaying(now)).toMatchObject({
       isPlaying: true, isAlbumListening: false, track: { spotifyTrackId: autoplay.tracks[0].id },
     });
+  });
+
+  it.each([
+    { mode: "shuffle", change: { shuffle_state: true } },
+    { mode: "playlist", change: { context: { type: "playlist", uri: "spotify:playlist:mix" } } },
+  ])("keeps a single listen when the same track switches briefly to $mode", async ({ change }) => {
+    const album = makeAlbum("mode-change", 1);
+    servePlayback(album);
+    expect(await observe(current(album, 1, 196_000))).toMatchObject({ completedListens: 1 });
+    expect(await observe({ ...current(album, 1, 216_000), ...change }, 20_000)).toMatchObject({ completedListens: 0 });
+    expect(await observe(current(album, 1, 226_000), 10_000)).toMatchObject({ completedListens: 0 });
+    expect(await albumRow(album.id)).toMatchObject({ listenCount: 1 });
+    expect(await db.$count(listenEvents)).toBe(1);
   });
 
   it("publishes at 9 of 10 tracks, records the event, clears progress, and sends one webhook", async () => {
@@ -502,6 +530,33 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     await expect(runDailySpotifyLibrarySync(db, spotify)).rejects.toThrow("Spotify unavailable");
     expect(await runDailySpotifyLibrarySync(db, spotify)).toEqual({ imported: 0 });
     expect(getSavedAlbums).toHaveBeenCalledTimes(4);
+  });
+
+  it("rejects a Spotify saved-album page that repeats the prior offset", async () => {
+    const repeated = { items: [{ album: null, added_at: "2026-12-01T00:00:00Z" }], next: "next", offset: 0 };
+    const getSavedAlbums = vi.fn().mockResolvedValue({ items: [], next: null, offset: 1 })
+      .mockResolvedValueOnce(repeated).mockResolvedValueOnce(repeated);
+    await expect(syncSavedLibrary(db, { getSavedAlbums })).rejects.toMatchObject({ status: 502 });
+    expect(getSavedAlbums.mock.calls).toEqual([[50, 0], [50, 1]]);
+  });
+
+  it("rechecks existing Spotify likes when an admin starts a manual sync", async () => {
+    const [album] = await db.insert(albums).values({ slug: "already-liked", title: "Already liked" }).returning();
+    await db.insert(tracks).values({ albumId: album.id, trackNumber: 1, title: "Liked track", spotifyId: "liked-track" });
+    const addedAt = "2026-12-01T00:00:00Z";
+    await db.insert(appSettings).values({ key: "spotify_liked_tracks_sync", value: {
+      lastAddedAt: "2026-12-02T00:00:00Z", lastFullSyncAt: new Date(now).toISOString(), total: 1,
+    } });
+    request.mockResolvedValueOnce(Response.json({ offset: 0, total: 1, next: null, items: [{
+      added_at: addedAt, track: { id: "liked-track", name: "Liked track", artists: [] },
+    }] }));
+
+    const response = await syncLikedTracksRoute(new Request(`${origin}/api/admin/spotify/sync-liked-tracks`, {
+      method: "POST", headers: { Origin: origin },
+    }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ full: true, updated: 1 });
+    expect(await db.select().from(tracks)).toMatchObject([{ spotifyLiked: true }]);
   });
 
   it("backfills missing metadata vectors without duplicating active jobs", async () => {

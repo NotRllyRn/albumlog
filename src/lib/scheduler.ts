@@ -38,8 +38,8 @@ export function runSpotifyLibrarySync() {
   return scheduler.albumlogSpotifySync;
 }
 
-export function runSpotifyLikedTracksSync() {
-  return syncLikedTracks(getDatabase().db, getSpotifyClient());
+export function runSpotifyLikedTracksSync(options?: { forceFull?: boolean }) {
+  return syncLikedTracks(getDatabase().db, getSpotifyClient(), options);
 }
 
 function startLoop(label: string, run: () => Promise<unknown>, interval: number) {

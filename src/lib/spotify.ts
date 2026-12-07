@@ -82,22 +82,57 @@ const savedTracksPage = z.object({
 
 export type SpotifySavedTracksPage = z.infer<typeof savedTracksPage>;
 
-export type SpotifyPlayback = {
-  is_playing: boolean;
-  shuffle_state?: boolean;
-  context?: { type?: string | null; uri?: string | null } | null;
-  progress_ms: number | null;
-  item: (SpotifyTrack & { album: SpotifyAlbumSummary }) | {
-    type: "episode";
-    id: string | null;
-    name: string;
-    duration_ms: number;
-    images: SpotifyImage[];
-    show?: { name: string; publisher?: string };
-    external_urls?: { spotify?: string };
-    uri?: string;
-  } | null;
-};
+const playbackArtists = z.array(z.object({ id: z.string().catch(""), name: z.string() })).catch([]);
+const playbackImages = z.array(z.object({ url: z.string() })).catch([]);
+const spotifyUrls = z.object({ spotify: z.string().optional() }).optional();
+const playbackMilliseconds = z.int32().nonnegative();
+const playbackItem = z.object({
+  id: z.string().nullable(),
+  name: z.string(),
+  duration_ms: playbackMilliseconds,
+  external_urls: spotifyUrls,
+  uri: z.string().optional(),
+});
+const playbackTrack = playbackItem.extend({
+  type: z.literal("track"),
+  disc_number: z.int32().nonnegative(),
+  track_number: z.int32().nonnegative(),
+  explicit: z.boolean().default(false),
+  artists: playbackArtists,
+  is_local: z.boolean().optional(),
+  linked_from: z.object({ id: z.string() }).optional(),
+  preview_url: z.string().nullish(),
+  album: z.object({
+    id: z.string().nullish(), name: z.string(), album_type: z.enum(["album", "single", "compilation"]).nullish(),
+    artists: playbackArtists, images: playbackImages, total_tracks: z.int32().nonnegative().nullish(),
+    release_date: z.string().optional(), uri: z.string().optional(), external_urls: spotifyUrls,
+  }),
+}).refine((item) => item.is_local || (Boolean(item.album.id) && item.album.album_type != null && item.album.total_tracks != null &&
+  item.disc_number > 0 && item.track_number > 0));
+const playbackResponse = z.object({
+  is_playing: z.boolean(),
+  shuffle_state: z.boolean().optional(),
+  context: z.object({ type: z.string().nullish(), uri: z.string().nullish() }).nullish(),
+  progress_ms: playbackMilliseconds.nullable().default(null),
+  item: z.discriminatedUnion("type", [
+    playbackTrack,
+    playbackItem.extend({
+      type: z.literal("episode"),
+      images: playbackImages,
+      show: z.object({ name: z.string(), publisher: z.string().optional() }).optional(),
+    }),
+  ]).nullable(),
+});
+export type SpotifyPlayback = z.infer<typeof playbackResponse>;
+
+async function parsePlayback(response: Response): Promise<SpotifyPlayback | null> {
+  const body: unknown = await response.json().catch((error: unknown) => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  });
+  const playback = playbackResponse.safeParse(body);
+  return playback.success ? playback.data : null;
+}
 
 export function spotifyCredentialsConfigured() {
   return Boolean(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET);
@@ -177,7 +212,9 @@ export class SpotifyClient {
 
   constructor(private readonly store: SpotifyTokenStore, private readonly fetcher: typeof fetch = fetch) {}
 
-  private async request<T>(url: string, init: RequestInit): Promise<T | null> {
+  private async request<T>(
+    url: string, init: RequestInit, parse = (response: Response) => response.json() as Promise<T | null>,
+  ): Promise<T | null> {
     for (let attempt = 0; ; attempt++) {
       if (Date.now() < this.retryAt) {
         throw new SpotifyError("Spotify rate limit reached.", 429, this.retryAt);
@@ -205,7 +242,7 @@ export class SpotifyClient {
           await response.body?.cancel();
           return null;
         }
-        return await response.json() as T;
+        return await parse(response);
       } catch (error) {
         if (isSpotifyError(error)) throw error;
         if (error instanceof Error && error.name === "TimeoutError") {
@@ -310,11 +347,11 @@ export class SpotifyClient {
     return this.appTokenWork;
   }
 
-  private async apiRequest<T>(path: string, method = "GET", catalog = false) {
+  private async apiRequest<T>(path: string, method = "GET", catalog = false, parse?: (response: Response) => Promise<T | null>) {
     const send = (token: string) => this.request<T>(`${api}${path}`, {
       method,
       headers: { Authorization: `Bearer ${token}` },
-    });
+    }, parse);
     let useAppToken = false;
     const token = await this.accessToken().catch((error: unknown) => {
       if (!catalog || !spotifyCredentialsConfigured() || !isSpotifyError(error) ||
@@ -347,7 +384,7 @@ export class SpotifyClient {
   }
 
   getCurrentlyPlaying() {
-    return this.apiRequest<SpotifyPlayback>("/me/player?additional_types=track,episode");
+    return this.apiRequest("/me/player?additional_types=track,episode", "GET", false, parsePlayback);
   }
 
   async getAlbum(spotifyId: string): Promise<SpotifyAlbum> {

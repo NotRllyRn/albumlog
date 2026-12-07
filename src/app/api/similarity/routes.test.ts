@@ -59,6 +59,13 @@ describe("similarity routes", () => {
     expect(getAlbumGraphJson).toHaveBeenCalledWith(db, { mode: "clap", k: 2, minSimilarity: 0.5 });
   });
 
+  it("includes links below 20% when the graph threshold is omitted", async () => {
+    const data = { nodes: [], edges: [{ source: albumId, target: "neighbor", similarity: 0.1 }] };
+    vi.mocked(getAlbumGraphJson).mockResolvedValueOnce(JSON.stringify(data));
+    expect(await (await graph(request("graph"))).json()).toEqual(data);
+    expect(getAlbumGraphJson).toHaveBeenCalledWith(db, { mode: "hybrid", k: 3, minSimilarity: 0 });
+  });
+
   it("rejects missing, empty, or oversized vibe queries and invalid limits", async () => {
     for (const path of ["vibe", "vibe?q=%20", `vibe?q=${"x".repeat(4097)}`, "vibe?q=ambient&limit=0"]) {
       expect((await vibe(request(path))).status).toBe(400);

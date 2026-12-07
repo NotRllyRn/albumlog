@@ -6,7 +6,7 @@ import { getAlbumGraphJson, similarityModes } from "@/lib/similarity";
 const query = z.object({
   mode: z.enum(similarityModes).default("hybrid"),
   k: z.coerce.number().int().min(1).max(20).default(3),
-  minSimilarity: z.string().trim().min(1).pipe(z.coerce.number<string>().min(-1).max(1)).default(0.2),
+  minSimilarity: z.string().trim().min(1).pipe(z.coerce.number<string>().min(-1).max(1)).default(0),
 });
 
 export async function GET(request: Request) {

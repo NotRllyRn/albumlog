@@ -1,4 +1,4 @@
-import { and, asc, avg, count, eq, sql } from "drizzle-orm";
+import { and, asc, avg, count, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
@@ -7,10 +7,21 @@ import {
   albumSummaryFields, publicAlbum, publicArtistFields, publicGenreFields, queuedAlbum, withAlbumTaxonomy,
 } from "@/lib/public-albums";
 import { popularityWeight } from "@/lib/popularity";
+import { getSimilarAlbums, type SimilarityMode } from "@/lib/similarity";
 
 const visibleQueue = and(publicAlbum, queuedAlbum);
 const queueOrder = [sql`${albums.lastfmPlaycount} desc nulls last`, asc(albums.id)];
 const popularityOrder = [sql`coalesce(${albums.lastfmPlaycount}, 0) desc`, asc(albums.id)];
+const maxQueuePage = 10_000;
+const maxQueuePageSize = 100;
+const queuePageSize = 48;
+const boundedInteger = (max: number) => z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(1).max(max));
+const pageSizeInput = boundedInteger(maxQueuePageSize).optional();
+export const listenToPaginationInput = z.object({
+  page: boundedInteger(maxQueuePage).default(1),
+  limit: pageSizeInput,
+  pageSize: pageSizeInput,
+}).transform(({ page, limit, pageSize }) => ({ page, limit: pageSize ?? limit ?? queuePageSize }));
 
 export function getPublicArtists() {
   return getDatabase().db.select({
@@ -35,9 +46,9 @@ export function getListenTo() {
   ), { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
-export function getListenToPage(page = 1, limit = 48) {
-  const safePage = Math.max(1, Math.floor(page));
-  const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+export function getListenToPage(page = 1, limit = queuePageSize) {
+  const safePage = Number.isFinite(page) ? Math.min(maxQueuePage, Math.max(1, Math.floor(page))) : 1;
+  const safeLimit = Number.isFinite(limit) ? Math.min(maxQueuePageSize, Math.max(1, Math.floor(limit))) : queuePageSize;
   const offset = (safePage - 1) * safeLimit;
   const { db } = getDatabase();
   return db.transaction(async (tx) => {
@@ -47,10 +58,28 @@ export function getListenToPage(page = 1, limit = 48) {
     ]);
     return {
       albums: await withAlbumTaxonomy(tx, rows),
-      total: Number(total ?? 0),
+      total,
       page: safePage,
       limit: safeLimit,
+      hasMore: safePage < maxQueuePage && offset + rows.length < total,
     };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+export async function getNearbyListenTo(albumId: string, mode: SimilarityMode) {
+  const { db } = getDatabase();
+  // The shared ranker has no status filter. Keep its ranked catalog before capping queue matches.
+  const ranked = await getSimilarAlbums(db, albumId, { mode, limit: 2_147_483_647 });
+  if (!ranked) return null;
+  const queued = ranked.filter(({ status }) => status === "listen_to").slice(0, 100);
+  if (!queued.length) return [];
+
+  const similarities = new Map(queued.map(({ id, similarity }) => [id, similarity]));
+  return db.transaction(async (tx) => {
+    const rows = await tx.select(albumSummaryFields).from(albums)
+      .where(and(visibleQueue, inArray(albums.id, [...similarities.keys()]))).orderBy(...queueOrder);
+    const records = await withAlbumTaxonomy(tx, rows);
+    return records.map((album) => ({ album, similarity: similarities.get(album.id)! }));
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 

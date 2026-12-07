@@ -18,6 +18,7 @@ import { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, appSettings, artists, externalDiscoveryCache, genres, jobs, listenEvents, playbackState, tracks } from "@/db/schema";
 import { popularityWeight } from "@/lib/public-discovery";
 import { SpotifyError } from "@/lib/spotify";
+import { pollSpotifyPlayback } from "@/lib/tracker";
 
 const { auth, librarySave } = vi.hoisted(() => ({ auth: { signedIn: false }, librarySave: vi.fn() }));
 vi.mock("@/lib/auth", async (importOriginal) => {
@@ -74,6 +75,20 @@ describe("public API validation", () => {
     expect((await stats(request("/stats?year=25"))).status).toBe(400);
     expect((await recap(request("/recap?since=2025-01-01"))).status).toBe(400);
     expect((await recap(request("/recap?since=2025-02-30T00:00:00Z"))).status).toBe(400);
+  });
+
+  it("rejects fractional, malformed, and oversized queue pagination", async () => {
+    for (const query of [
+      "page=0", "page=1.5", "page=10001", "page=9007199254740991", "page=1e2", "page=0x10",
+      "limit=0", "limit=1.5", "limit=101", "limit=", "pageSize=1.5", "pageSize=101",
+    ]) {
+      expect((await queue(request("/listen-to?" + query))).status, query).toBe(400);
+    }
+  });
+
+  it("rejects malformed nearby queue queries", async () => {
+    expect((await queue(request("/listen-to?nearAlbumId=bad"))).status).toBe(400);
+    expect((await queue(request(`/listen-to?nearAlbumId=${randomUUID()}&mode=unknown`))).status).toBe(400);
   });
 
   it("guards discovery adds and validates the discovery and Spotify IDs", async () => {
@@ -261,6 +276,43 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     });
   });
 
+  it("returns page bounds and fresh queue counts", async () => {
+    await seed();
+    const [second] = await db.insert(albums).values({ title: "Second queued", slug: "second-queued" }).returning();
+    const page = async (params: string) => (await queue(request("/listen-to?" + params))).json();
+    expect(await page("page=1&limit=1")).toMatchObject({
+      albums: [{ slug: "kid-a" }], page: 1, limit: 1, total: 2, hasMore: true,
+    });
+    expect(await page("page=2&pageSize=1")).toMatchObject({
+      albums: [{ slug: "second-queued" }], page: 2, limit: 1, total: 2, hasMore: false,
+    });
+    await db.delete(albums).where(eq(albums.id, second.id));
+    expect(await page("page=2&limit=1")).toEqual({ albums: [], page: 2, limit: 1, total: 1, hasMore: false });
+    expect(await page("page=10000&limit=100")).toEqual({ albums: [], page: 10000, limit: 100, total: 1, hasMore: false });
+  });
+
+  it("finds a nearby queued record below the first 100 reviewed matches", async () => {
+    const strong = [1, ...Array<number>(383).fill(0)];
+    const weak = [0.1, 1, ...Array<number>(382).fill(0)];
+    const [source] = await db.insert(albums).values({
+      title: "Source", slug: "source", status: "reviewed", metadataVec: strong,
+    }).returning();
+    await db.insert(albums).values(Array.from({ length: 101 }, (_, index) => ({
+      slug: `reviewed-${index}`, title: "Reviewed", status: "reviewed" as const, metadataVec: strong,
+    })));
+    await db.insert(albums).values([
+      { slug: "near-queue", title: "Queue", metadataVec: weak },
+      { slug: "hidden-queue", title: "Hidden queue", metadataVec: strong, hidden: true },
+      { slug: "unembedded-queue", title: "Unembedded queue" },
+    ]);
+    const response = await queue(request(`/listen-to?nearAlbumId=${source.id}&mode=metadata`));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      matches: [{ album: { slug: "near-queue", status: "listen_to" }, similarity: expect.closeTo(0.1, 2) }],
+    });
+    expect((await queue(request(`/listen-to?nearAlbumId=${randomUUID()}`))).status).toBe(404);
+  });
+
   it("adds a discovered release once, enqueues jobs, and makes the Spotify save retryable", async () => {
     const { reviewed } = await seed();
     const [discovery] = await db.insert(externalDiscoveryCache).values({
@@ -375,7 +427,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     expect(await active.json()).toEqual({
       isPlaying: true, isAlbumListening: false, contextType: null, shuffleState: false,
       updatedAt: updatedAt.toISOString(), track: {
-        title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: "ok-computer",
+        type: "track", title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: "ok-computer",
         coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
         spotifyUrl: "https://open.spotify.com/track/track-1", previewUrl: "https://example.test/preview.mp3",
         positionMs: 15_000, durationMs: 240_000,
@@ -385,7 +437,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
       await db.update(albums).set({ status }).where(eq(albums.id, reviewed.id));
       const payload = await (await nowPlaying()).json();
       expect(payload.track).toEqual({
-        title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: null,
+        type: "track", title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: null,
         coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
         spotifyUrl: "https://open.spotify.com/track/track-1", previewUrl: "https://example.test/preview.mp3",
         positionMs: 15_000, durationMs: 240_000,
@@ -398,5 +450,20 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     await db.update(playbackState).set({ updatedAt: new Date() });
     await db.update(albums).set({ hidden: true }).where(eq(albums.id, reviewed.id));
     expect(await (await nowPlaying()).json()).toMatchObject({ isPlaying: false, track: null });
+  });
+
+  it("returns a Spotify episode URL for podcast playback without an external URL", async () => {
+    await pollSpotifyPlayback(db, { getCurrentlyPlaying: async () => ({
+      is_playing: true, progress_ms: 15_000, item: {
+        type: "episode", id: "episode-1", name: "Side B", duration_ms: 240_000,
+        images: [], show: { name: "Vinyl Radio", publisher: "Albumlog" },
+      },
+    }) }, vi.fn());
+    expect(await (await nowPlaying()).json()).toMatchObject({
+      isPlaying: true, isAlbumListening: false, track: {
+        type: "episode", title: "Side B", albumTitle: "Vinyl Radio", artistName: "Albumlog", albumSlug: null,
+        spotifyUrl: "https://open.spotify.com/episode/episode-1",
+      },
+    });
   });
 });

@@ -207,6 +207,26 @@ def test_effnet_pools_both_outputs_across_batches(monkeypatch):
     assert [call.args[0] for call in net.session.run.call_args_list] == [["activations", "embeddings"]] * 2
 
 
+@pytest.mark.parametrize("scores", [
+    np.zeros((2, 400)), np.zeros((1, 399)), np.full((1, 400), np.nan), np.full((1, 400), np.inf),
+])
+def test_effnet_rejects_invalid_batch_activations(monkeypatch, scores):
+    monkeypatch.setattr(models, "_resample", lambda audio, rate: audio)
+    net = object.__new__(models.EffNetEmbedder)
+    net.frame_generator = lambda *args, **kwargs: range(128)
+    net.mel = lambda frame: [frame]
+    net.session = Mock()
+    net.session.run.return_value = (scores, np.ones((1, 1280)))
+
+    with pytest.raises(ValueError, match="finite Discogs-EffNet activations"):
+        net.embed_audio_with_activations(np.ones(1))
+
+
+def test_effnet_rejects_empty_clip_activations():
+    with pytest.raises(ValueError, match="finite Discogs-EffNet activations"):
+        models.predict_genres(np.empty((0, 400)))
+
+
 def test_effnet_predictions_rank_deduplicate_and_cap(monkeypatch):
     assert len(models.EFFNET_CLASSES) == len(set(models.EFFNET_CLASSES)) == 400
     assert "Electronic---Synth-pop" in models.EFFNET_CLASSES

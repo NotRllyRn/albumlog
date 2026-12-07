@@ -1,18 +1,39 @@
 import { and, eq } from "drizzle-orm";
+import { z } from "zod";
 
 import { getDatabase } from "@/db";
 import { jobs } from "@/db/schema";
-import { isRecordId } from "@/lib/admin-dashboard";
 import { adminJson, requireAdminApi, requireSameOrigin } from "@/lib/auth";
+import { readCmsInput } from "@/lib/cms-api";
+
+const input = z.union([
+  z.strictObject({ jobId: z.guid() }),
+  z.strictObject({ all: z.literal(true) }),
+]);
+
+async function hasInput(request: Request) {
+  if (request.headers.has("content-type") || Number(request.headers.get("content-length")) !== 0) return true;
+  // Next.js can supply a stream even for the dashboard's bodyless POST.
+  const reader = request.clone().body?.getReader();
+  if (!reader) return false;
+  try {
+    return !(await reader.read()).done;
+  } catch {
+    return true;
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+}
 
 export async function POST(request: Request) {
   const blocked = (await requireAdminApi()) ?? requireSameOrigin(request);
   if (blocked) return blocked;
 
-  const body = await request.json().catch(() => ({})) as { jobId?: unknown };
-  const jobId = typeof body.jobId === "string" ? body.jobId : null;
-  if (jobId !== null && !isRecordId(jobId)) {
-    return adminJson({ error: "Invalid job ID." }, 400);
+  let jobId: string | undefined;
+  if (await hasInput(request)) {
+    const parsed = await readCmsInput(request, input);
+    if (!parsed.ok) return parsed.response;
+    if ("jobId" in parsed.data) jobId = parsed.data.jobId;
   }
 
   const { db } = getDatabase();

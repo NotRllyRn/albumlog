@@ -9,6 +9,12 @@ type Release = {
   style?: string[];
 };
 
+function withoutArtistNumber(title: string) {
+  const separator = title.indexOf(" - ");
+  if (separator < 0) return title;
+  return title.slice(0, separator).replace(/ \(\d+\)$/, "") + title.slice(separator);
+}
+
 export async function searchRelease(artist: string, title: string) {
   const { DISCOGS_TOKEN: token, DISCOGS_CONSUMER_KEY: key, DISCOGS_CONSUMER_SECRET: secret } = process.env;
   const authorization = token ? `Discogs token=${token}` : key && secret ? `Discogs key=${key}, secret=${secret}` : undefined;
@@ -19,8 +25,12 @@ export async function searchRelease(artist: string, title: string) {
   const response = await fetchProvider(url, { Authorization: authorization, "User-Agent": "albumlog/0.1" });
   const { results } = await providerJson<{ results?: Release[] }>(response);
   const matches = Array.isArray(results)
-    ? results.filter((item) => matchesName(item?.title, `${artist} - ${title}`) &&
-      Number.isSafeInteger(item.id) && item.id! > 0)
+    ? results.filter((item) => {
+      const resultTitle = providerText(item?.title);
+      return resultTitle && Number.isSafeInteger(item.id) && item.id! > 0 &&
+        (matchesName(resultTitle, `${artist} - ${title}`) ||
+          matchesName(withoutArtistNumber(resultTitle), `${artist} - ${title}`));
+    })
     : [];
   if (!matches.length) return null;
   // Discogs indexes editions individually, so prefer the earliest dated match.

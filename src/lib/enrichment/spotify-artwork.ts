@@ -15,11 +15,11 @@ export async function* linkedSpotifyArtistIds(
     if (!/^[0-9a-z]+$/i.test(albumSpotifyId)) continue;
     try {
       const album = await spotify.getAlbum(albumSpotifyId);
-      const credits = album?.artists ?? [];
-      const matched = credits.find((credit) =>
+      const matches = (album?.artists ?? []).filter((credit) =>
         providerText(credit?.name)?.normalize("NFC").toLowerCase() === exactName,
-      ) ?? (credits.length === 1 ? credits[0] : undefined);
-      if (matched?.id && /^[0-9a-z]+$/i.test(matched.id)) yield matched.id;
+      );
+      const [match] = matches;
+      if (matches.length === 1 && match?.id && /^[0-9a-z]+$/i.test(match.id)) yield match.id;
     } catch (error) {
       if (isSpotifyError(error) && error.status === 404) continue;
       throw error;

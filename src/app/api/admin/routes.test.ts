@@ -10,12 +10,13 @@ import {
 } from "@/db/schema";
 
 import { downloadImage } from "@/lib/enrichment/media-download";
-import { findSpotifyArtistArtwork } from "@/lib/enrichment/spotify-artwork";
+import { resolveSpotifyArtistArtwork } from "@/lib/enrichment/spotify-artwork";
 
 import { POST as publish } from "./albums/[id]/publish/route";
 import { POST as artwork } from "./artists/[id]/artwork/route";
 import { POST as fetchArtwork } from "./artists/[id]/fetch-artwork/route";
 import { GET as dashboard } from "./dashboard/route";
+import { POST as retryJobs } from "./jobs/retry/route";
 import { POST as login } from "./login/route";
 import { POST as logout } from "./logout/route";
 import { GET as session } from "./session/route";
@@ -39,7 +40,7 @@ const { jar } = vi.hoisted(() => {
 
 vi.mock("next/headers", () => ({ cookies: async () => jar }));
 vi.mock("@/lib/enrichment/media-download", () => ({ downloadImage: vi.fn() }));
-vi.mock("@/lib/enrichment/spotify-artwork", () => ({ findSpotifyArtistArtwork: vi.fn() }));
+vi.mock("@/lib/enrichment/spotify-artwork", () => ({ resolveSpotifyArtistArtwork: vi.fn() }));
 
 const cookieName = "albumlog_admin_session";
 const password = "test-owner-password";
@@ -65,6 +66,8 @@ function post(path: string, body?: unknown, headers?: HeadersInit) {
 beforeEach(() => {
   jar.clear();
   vi.clearAllMocks();
+  vi.mocked(downloadImage).mockReset();
+  vi.mocked(resolveSpotifyArtistArtwork).mockReset();
   vi.stubEnv("ADMIN_PASSWORD", password);
   vi.stubEnv("ADMIN_PASSWORD_HASH", undefined);
 });
@@ -84,8 +87,9 @@ describe("admin route access", () => {
       publish(post(`/api/admin/albums/${id}/publish`), params(id)),
       artwork(post(`/api/admin/artists/${id}/artwork`, { action: "approve" }), params(id)),
       fetchArtwork(post(`/api/admin/artists/${id}/fetch-artwork`, { apply: false }), params(id)),
+      retryJobs(post("/api/admin/jobs/retry")),
     ]);
-    expect(responses.map((response) => response.status)).toEqual([401, 401, 401, 401, 401, 401]);
+    expect(responses.map((response) => response.status)).toEqual([401, 401, 401, 401, 401, 401, 401]);
     expect(responses[0].headers.get("cache-control")).toBe("no-store");
     expect(await responses[0].json()).toEqual({ error: "Authentication required." });
   });
@@ -287,6 +291,58 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
     }
   });
 
+  it("retries failed audio jobs only after a valid selection or a bodyless dashboard request", async () => {
+    await signIn();
+    vi.stubEnv("EMBEDDER_URL", undefined);
+    const { db } = database;
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const [first, second, other] = ids;
+    const path = "/api/admin/jobs/retry";
+    await db.insert(jobs).values(ids.map((id) => ({
+      id, type: id === other ? "enrich_album" as const : "embed_audio" as const,
+      status: "failed" as const, attempts: 3, lastError: "Previous error.",
+    })));
+    try {
+      const malformed = new Request(origin + path, {
+        method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: "{",
+      });
+      expect((await retryJobs(malformed)).status).toBe(400);
+      for (const body of [null, [], {}, { jobId: 1 }, { jobId: "bad-id" }, { all: false }, { jobId: first, all: true }]) {
+        expect((await retryJobs(post(path, body))).status).toBe(400);
+      }
+      expect((await retryJobs(post(path, { jobId: "x".repeat(512 * 1024) }))).status).toBe(413);
+      expect(await db.$count(jobs, and(inArray(jobs.id, ids), eq(jobs.status, "failed")))).toBe(3);
+
+      const selected = await retryJobs(post(path, { jobId: first }));
+      expect(selected.status).toBe(200);
+      expect(await selected.json()).toEqual({ retried: 1 });
+      const [updated] = await db.select().from(jobs).where(eq(jobs.id, first));
+      expect(updated).toMatchObject({ status: "pending", attempts: 0, lastError: null });
+      expect(await db.$count(jobs, and(eq(jobs.id, second), eq(jobs.status, "failed")))).toBe(1);
+
+      const all = await retryJobs(post(path, { all: true }));
+      expect(all.status).toBe(200);
+      expect(await all.json()).toEqual({ retried: 1 });
+      await db.update(jobs).set({ status: "failed" }).where(eq(jobs.id, first));
+      const bodyless = await retryJobs(post(path));
+      expect(bodyless.status).toBe(200);
+      expect(await bodyless.json()).toEqual({ retried: 1 });
+      await db.update(jobs).set({ status: "failed" }).where(eq(jobs.id, first));
+      const init = {
+        method: "POST", headers: { Origin: origin, "Content-Length": "0" },
+        body: new ReadableStream({ start: (controller) => controller.close() }),
+        duplex: "half",
+      };
+      const streamed = await retryJobs(new Request(origin + path, init));
+      expect(streamed.status).toBe(200);
+      expect(await streamed.json()).toEqual({ retried: 1 });
+      expect(await db.$count(jobs, and(eq(jobs.id, other), eq(jobs.status, "failed")))).toBe(1);
+    } finally {
+      await db.delete(jobs).where(inArray(jobs.id, ids));
+      await logout(post("/api/admin/logout"));
+    }
+  });
+
   it("fetches missing artwork directly and requires a current Spotify preview to replace it", async () => {
     await signIn();
     const id = randomUUID();
@@ -294,7 +350,8 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
     const path = `/api/admin/artists/${id}/fetch-artwork`;
     const fetch = (body: unknown) => fetchArtwork(post(path, body), params(id));
     const downloads = vi.mocked(downloadImage);
-    vi.mocked(findSpotifyArtistArtwork).mockResolvedValue(oldImage);
+    const spotifyId = "spotifyTest";
+    vi.mocked(resolveSpotifyArtistArtwork).mockResolvedValue({ imageUrl: oldImage, spotifyId });
     downloads.mockResolvedValueOnce("first.jpg");
 
     try {
@@ -302,10 +359,10 @@ describe.skipIf(!testDatabaseUrl)("admin routes with PostgreSQL", () => {
       expect((await fetchArtwork(post(path, { apply: false }, { Origin: "https://other.test" }), params(id))).status).toBe(403);
       const initial = await fetch({ apply: false });
       expect(initial.status).toBe(200);
-      expect(await initial.json()).toEqual({ artist: { imagePath: "first.jpg", imageUrl: oldImage } });
+      expect(await initial.json()).toEqual({ artist: { imagePath: "first.jpg", imageUrl: oldImage, spotifyId } });
       expect(downloads).toHaveBeenCalledOnce();
 
-      vi.mocked(findSpotifyArtistArtwork).mockResolvedValue(newImage);
+      vi.mocked(resolveSpotifyArtistArtwork).mockResolvedValue({ imageUrl: newImage, spotifyId });
       const check = await fetch({ apply: false });
       expect(check.status).toBe(200);
       const { preview } = await check.json();

@@ -123,7 +123,7 @@ describe("metadata providers", () => {
       return { results: [
         { id: 1, title: "Other - Album", year: "1980" },
         { id: 2, title: "Artist - Album", year: "2024" },
-        { id: 3, title: "Artist - Album", year: "1990", genre: ["Rock"], style: ["Indie Rock"], cover_image: "https://example.com/art" },
+        { id: 3, title: "Artist (2) - Album", year: "1990", genre: ["Rock"], style: ["Indie Rock"], cover_image: "https://example.com/art" },
       ] };
     });
     expect(await discogs.searchRelease("Artist", "Album")).toEqual({
@@ -455,6 +455,50 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     expect(await db.$count(albumGenres, eq(albumGenres.albumId, album.id))).toBe(0);
   });
 
+  it("disambiguates a provider genre slug owned by unrelated manual taxonomy", async () => {
+    const { db, album, artist } = await seedAlbum({ lockedFields: { coverPath: true } });
+    const style = "Provider style " + randomUUID();
+    const slug = style.toLowerCase().replaceAll(" ", "-");
+    const manual = "Manual genre " + randomUUID();
+    genreNames.push(style, manual);
+    const [existing] = await db.insert(genres).values({ name: manual, slug }).returning();
+    await db.insert(albumGenres).values({ albumId: album.id, genreId: existing.id, source: "manual" });
+    vi.stubEnv("DISCOGS_TOKEN", "discogs-test");
+    mockHttp((url) => url.hostname === "api.discogs.com"
+      ? { results: [{ id: 101, title: `${artist.name} - ${album.title}`, style: [style] }] }
+      : {});
+
+    await enrichAlbum(db, album.id);
+    await enrichAlbum(db, album.id);
+    const links = await db.select({ name: genres.name, slug: genres.slug, source: albumGenres.source })
+      .from(albumGenres).innerJoin(genres, eq(genres.id, albumGenres.genreId))
+      .where(eq(albumGenres.albumId, album.id)).orderBy(genres.slug);
+    expect(links).toEqual([
+      { name: manual, slug, source: "manual" },
+      { name: style, slug: slug + "-2", source: "discogs" },
+    ]);
+  });
+
+  it("trims the weakest legacy auto genres on an empty refresh and respects locks", async () => {
+    const { db, album } = await seedAlbum({ lockedFields: { genres: true } });
+    const sources = ["discogs", "lastfm", "musicbrainz", "discogs_effnet", "discogs", "musicbrainz", "lastfm",
+      "manual", "wordpress_import"];
+    const rows = sources.map(() => ({ name: "Test genre " + randomUUID(), slug: randomUUID() }));
+    genreNames.push(...rows.map(({ name }) => name));
+    const inserted = await db.insert(genres).values(rows).returning({ id: genres.id });
+    const links = inserted.map(({ id }, index) => ({ albumId: album.id, genreId: id, weight: 9 - index, source: sources[index] }));
+    await db.insert(albumGenres).values(links);
+    mockHttp(() => ({}));
+
+    expect((await enrichAlbum(db, album.id)).appliedFields).not.toContain("genres");
+    expect(await db.$count(albumGenres, eq(albumGenres.albumId, album.id))).toBe(9);
+    await db.update(albums).set({ lockedFields: {} }).where(eq(albums.id, album.id));
+    expect((await enrichAlbum(db, album.id)).appliedFields).toContain("genres");
+    const remaining = await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id));
+    expect(remaining).toHaveLength(7);
+    expect(remaining).toEqual(expect.arrayContaining([...links.slice(0, 5), ...links.slice(7)]));
+  });
+
   it("caches successful empty discovery for seven days but retries provider failures", async () => {
     const { db, album } = await seedAlbum();
     vi.stubEnv("LASTFM_API_KEY", "lastfm-test");
@@ -509,9 +553,12 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     expect(await fetchExternalDiscovery(db, album.id)).toMatchObject([{ title: lastfmTitle }, { provider: "musicbrainz" }]);
     expect(fetch).toHaveBeenCalledTimes(3);
 
-    await db.update(albums).set({ hidden: true }).where(eq(albums.id, album.id));
-    const response = await discoveryRoute(new Request("http://localhost"), { params: Promise.resolve({ albumId: album.id }) });
-    expect(response.status).toBe(404);
+    const getDiscovery = () => discoveryRoute(new Request("http://localhost"), { params: Promise.resolve({ albumId: album.id }) });
+    await db.update(albums).set({ status: "in_progress" }).where(eq(albums.id, album.id));
+    expect((await getDiscovery()).status).toBe(404);
+    await db.update(albums).set({ hidden: true, status: "listen_to" }).where(eq(albums.id, album.id));
+    expect((await getDiscovery()).status).toBe(404);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 });
 

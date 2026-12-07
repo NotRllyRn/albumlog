@@ -20,7 +20,7 @@ function trackKey(artist: string, title: string) {
 export function syncLikedTracks(
   db: Database,
   spotify: Pick<SpotifyClient, "getSavedTracks">,
-  { requestDelayMs = 1_000 } = {},
+  { requestDelayMs = 1_000, forceFull = false } = {},
 ) {
   return db.transaction(async (tx) => {
     const lock = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(781935501, 3) as acquired`);
@@ -48,12 +48,12 @@ export function syncLikedTracks(
 
     let page = await getPage(0);
     const total = page.total;
-    const full = !previous || !(Date.now() - Date.parse(previous.lastFullSyncAt) < fullSyncIntervalMs)
+    const full = forceFull || !previous || !(Date.now() - Date.parse(previous.lastFullSyncAt) < fullSyncIntervalMs)
       || total < previous.total;
     const cutoff = !full && previous.lastAddedAt ? Date.parse(previous.lastAddedAt) : -Infinity;
     let lastAddedAt = full ? null : previous.lastAddedAt;
     const spotifyIds = new Set<string>();
-    const names = new Set<string>();
+    const artistIdsByNameAndTitle = new Map<string, Set<string | null>>();
     let offset = 0;
 
     while (true) {
@@ -66,7 +66,7 @@ export function syncLikedTracks(
       let reachedCutoff = false;
       for (const { added_at, track } of page.items) {
         const addedAt = Date.parse(added_at);
-        if (addedAt <= cutoff) {
+        if (addedAt < cutoff) {
           reachedCutoff = true;
           break;
         }
@@ -74,18 +74,30 @@ export function syncLikedTracks(
         if (!track) continue;
         if (track.id) spotifyIds.add(track.id);
         if (track.linked_from?.id) spotifyIds.add(track.linked_from.id);
-        for (const artist of track.artists) names.add(trackKey(artist.name, track.name));
+        for (const artist of track.artists) {
+          const key = trackKey(artist.name, track.name);
+          const ids = artistIdsByNameAndTitle.get(key) ?? new Set<string | null>();
+          ids.add(artist.id || null);
+          artistIdsByNameAndTitle.set(key, ids);
+        }
       }
       if (reachedCutoff || !page.next) break;
       offset = end;
       page = await getPage(offset);
     }
 
+    if (full && offset > 0) {
+      const head = await getPage(0);
+      if (head.offset !== 0 || head.total !== total) {
+        throw new SpotifyError("Spotify saved tracks changed during pagination. Retry the sync.", 502);
+      }
+    }
+
     let updated = 0;
-    if (full || spotifyIds.size || names.size) {
+    if (full || spotifyIds.size || artistIdsByNameAndTitle.size) {
       const catalog = await tx.select({
         id: tracks.id, spotifyId: tracks.spotifyId, liked: tracks.spotifyLiked,
-        title: tracks.title, artist: artists.name,
+        title: tracks.title, artist: artists.name, artistSpotifyId: artists.spotifyId,
       }).from(tracks)
         .leftJoin(albumArtists, eq(albumArtists.albumId, tracks.albumId))
         .leftJoin(artists, eq(artists.id, albumArtists.artistId))
@@ -94,8 +106,9 @@ export function syncLikedTracks(
       const existing = new Map<string, boolean>();
       for (const track of catalog) {
         existing.set(track.id, track.liked);
+        const artistIds = track.artist ? artistIdsByNameAndTitle.get(trackKey(track.artist, track.title)) : undefined;
         if ((track.spotifyId && spotifyIds.has(track.spotifyId))
-          || (track.artist && names.has(trackKey(track.artist, track.title)))) {
+          || (artistIds && (!track.artistSpotifyId || artistIds.has(null) || artistIds.has(track.artistSpotifyId)))) {
           matches.add(track.id);
         }
       }

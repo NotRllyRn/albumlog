@@ -113,6 +113,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [mode, setMode] = useState<Mode>("hybrid");
   const [graphs, setGraphs] = useState<Partial<Record<Mode, GraphData>>>({ hybrid: initial });
   const [failedMode, setFailedMode] = useState<Mode | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hover, setHover] = useState<HoverInfo>(null);
   const [hidden, setHidden] = useState<Set<NodeKind>>(() => new Set());
@@ -125,8 +126,12 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [saveToSpotify, setSaveToSpotify] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  const data = graphs[mode] ?? graphs.hybrid ?? initial;
-  const loading = !graphs[mode] && failedMode !== mode;
+  const currentGraph = graphs[mode];
+  const data = currentGraph ?? graphs.hybrid ?? initial;
+  // The initial Hybrid payload can be trimmed by the server. Fill it in when lowering the threshold.
+  const needsGraph = !currentGraph || (mode === "hybrid" && currentGraph === initial && minSimilarity < DEFAULT_HYBRID_MIN_SIMILARITY);
+  const failed = needsGraph && failedMode === mode;
+  const loading = needsGraph && !failed;
   const albums = useMemo(() => new Map(data.nodes.map((node) => [node.id, node])), [data]);
   const releases = useMemo(() => {
     const found = new Map<string, { release: Release; anchor: string }>();
@@ -159,14 +164,19 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   }, [forces]);
 
   useEffect(() => {
-    if (graphs[mode]) return;
+    if (!needsGraph) return;
     const abort = new AbortController();
-    fetch(`/api/similarity/graph?mode=${mode}`, { signal: abort.signal })
+    fetch(`/api/similarity/graph?mode=${mode}&minSimilarity=0`, { signal: abort.signal })
       .then((response) => json<GraphData>(response))
       .then((next) => { if (!abort.signal.aborted) setGraphs((current) => ({ ...current, [mode]: next })); })
       .catch(() => { if (!abort.signal.aborted) setFailedMode(mode); });
     return () => abort.abort();
-  }, [graphs, mode]);
+  }, [needsGraph, mode, retryNonce]);
+
+  function retryGraph() {
+    setFailedMode(null);
+    setRetryNonce((current) => current + 1);
+  }
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id);
@@ -248,7 +258,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
                 onClick={() => {
                   setMode(value);
                   if (!minCustomized) setMinSimilarity(defaultMinSimilarity(value));
-                  if (failedMode === value) setFailedMode(null);
+                  if (failedMode === value) retryGraph();
                 }}
               >
                 {label}
@@ -268,9 +278,14 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
           ref={canvas} className="graph-canvas" tabIndex={0}
           aria-label={`Similarity map of ${data.nodes.length} albums under the ${modeInfo.label} model. Drag to pan, scroll or pinch to zoom, click a node to inspect. Arrow keys pan, plus and minus zoom, 0 fits.`}
         />
-        {(loading || failedMode === mode || !data.edges.length) && (
+        {(loading || failed || !data.edges.length) && (
           <div className="graph-status" role="status">
-            {loading ? `Loading ${modeInfo.label} links…` : failedMode === mode ? `Couldn’t load ${modeInfo.label} links.`
+            {loading ? `Loading ${modeInfo.label} links…` : failed ? (
+              <>
+                Couldn’t load {modeInfo.label} links.{" "}
+                <button type="button" className="btn-secondary" onClick={retryGraph}>Retry</button>
+              </>
+            )
               : !data.nodes.length ? "No albums on the map yet." : `No ${modeInfo.label} links yet. Embeddings may still be computing.`}
           </div>
         )}

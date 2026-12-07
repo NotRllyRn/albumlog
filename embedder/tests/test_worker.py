@@ -115,6 +115,14 @@ def test_audio_genres_reuse_canonical_name_and_queue_metadata(queue):
     ]
 
 
+def test_audio_genres_skip_empty_keys_and_nonfinite_weights(queue):
+    consumer, _, statements, results, _, _ = queue
+    results[worker.GENRE_STATE] = {"unlocked": True, "genre_count": 0}
+    consumer.models.embed_album_with_genres.return_value.genres = [(" - & ", 0.9), ("House", float("nan"))]
+    assert consumer.process_next()
+    assert statements[-1] == (worker.CANONICAL_GENRES, ())
+
+
 @pytest.mark.parametrize("job_status", [None, "pending", "running", "completed"])
 def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
     import os
@@ -131,6 +139,8 @@ def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
         ).fetchone()["id"]
         slug = str(uuid4())
         style = "Test " + slug
+        collision_slug = "tech-house-" + slug
+        audio_style = "tech house " + slug
         conn.execute(
             """INSERT INTO app_settings (key, value)
                VALUES ('canonical_genres', jsonb_build_object('genres', jsonb_build_array(%s::text)))
@@ -144,6 +154,7 @@ def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
             "INSERT INTO album_genres (album_id, genre_id, source) VALUES (%s, %s, 'musicbrainz')",
             (album_id, genre_id),
         )
+        conn.execute("INSERT INTO genres (slug, name) VALUES (%s, 'Manual Genre')", (collision_slug,))
         if job_status:
             conn.execute(
                 """INSERT INTO jobs (type, status, payload)
@@ -155,17 +166,19 @@ def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(job_status):
         pending = "SELECT status FROM jobs WHERE type = 'recompute_metadata_vec' AND payload->>'albumId' = %s"
         assert len(conn.execute(pending, (str(album_id),)).fetchall()) == (1 if job_status else 0)
 
-        worker.save_audio_genres(conn, album_id, [(style.lower(), 0.5), ("tech house", 0.22227)])
+        worker.save_audio_genres(conn, album_id, [(style.lower(), 0.5), (audio_style, 0.22227)])
         worker.save_audio_genres(conn, album_id, [("rock", 0.99)])
         rows = conn.execute(
-            """SELECT genres.name, album_genres.source, album_genres.weight
+            """SELECT genres.slug, genres.name, album_genres.source, album_genres.weight
                FROM album_genres JOIN genres ON genres.id = genre_id
                WHERE album_id = %s ORDER BY source""", (album_id,),
         ).fetchall()
         assert rows == [
-            {"name": "tech house", "source": "discogs_effnet", "weight": pytest.approx(0.2223)},
-            {"name": style.upper(), "source": "musicbrainz", "weight": 1},
+            {"slug": collision_slug + "-2", "name": audio_style, "source": "discogs_effnet", "weight": pytest.approx(0.2223)},
+            {"slug": "test-" + slug, "name": style.upper(), "source": "musicbrainz", "weight": 1},
         ]
         statuses = [row["status"] for row in conn.execute(pending, (str(album_id),))]
-        expected = ["completed", "pending"] if job_status == "completed" else [job_status or "pending"]
-        assert sorted(statuses) == expected
+        expected = ["pending"]
+        if job_status in {"completed", "running"}:
+            expected.append(job_status)
+        assert sorted(statuses) == sorted(expected)

@@ -64,7 +64,8 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
   const [uploading, setUploading] = useState(false);
   const [fetchingArtwork, setFetchingArtwork] = useState(false);
   const [artworkPreview, setArtworkPreview] = useState<ArtworkPreview | null>(null);
-  const [linkedAlbumsState, setLinkedAlbumsState] = useState<{ artistId: string; items: LinkedAlbum[] } | null>(null);
+  const [linkedAlbumsState, setLinkedAlbumsState] = useState<{ artistId: string; items: LinkedAlbum[] | null } | null>(null);
+  const [linkedAlbumsAttempt, setLinkedAlbumsAttempt] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const artworkDialog = useRef<HTMLDialogElement>(null);
@@ -83,17 +84,18 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
   }, [artworkPreview]);
 
   const activeArtistId = draft && isArtist(draft) && draft.id ? draft.id : null;
-  const linkedAlbums = activeArtistId && linkedAlbumsState?.artistId === activeArtistId ? linkedAlbumsState.items : null;
+  const linkedAlbums = linkedAlbumsState?.artistId === activeArtistId ? linkedAlbumsState.items : undefined;
   useEffect(() => {
     if (!activeArtistId) return;
     let cancelled = false;
     cmsRequest<{ albums?: LinkedAlbum[] }>(`/api/admin/artists/${activeArtistId}`, "GET")
       .then((res) => { if (!cancelled) setLinkedAlbumsState({ artistId: activeArtistId, items: res.albums ?? [] }); })
-      .catch(() => { if (!cancelled) setLinkedAlbumsState({ artistId: activeArtistId, items: [] }); });
+      .catch(() => { if (!cancelled) setLinkedAlbumsState({ artistId: activeArtistId, items: null }); });
     return () => { cancelled = true; };
-  }, [activeArtistId]);
+  }, [activeArtistId, linkedAlbumsAttempt]);
 
   function select(item: Item | null) {
+    if (item?.id !== activeArtistId) setLinkedAlbumsState(null);
     setOriginal(item);
     setDraft(item);
     setError("");
@@ -242,10 +244,18 @@ export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; item
                     <div className="flex items-baseline justify-between gap-2">
                       <h3 className="text-sm font-semibold">Albums</h3>
                       <span className="font-mono text-xs text-muted-foreground">
-                        {linkedAlbums === null ? "Loading…" : linkedAlbums.length}
+                        {linkedAlbums === undefined ? "Loading…" : linkedAlbums?.length}
                       </span>
                     </div>
-                    {linkedAlbums && linkedAlbums.length > 0 ? (
+                    {linkedAlbums === null ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs text-destructive" role="alert">Couldn’t load linked albums.</p>
+                        <Button type="button" variant="outline" size="sm" onClick={() => {
+                          setLinkedAlbumsState(null);
+                          setLinkedAlbumsAttempt((attempt) => attempt + 1);
+                        }}>Retry</Button>
+                      </div>
+                    ) : linkedAlbums && linkedAlbums.length > 0 ? (
                       <ul className="max-h-64 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-background">
                         {linkedAlbums.map((album) => (
                           <li key={album.id}>

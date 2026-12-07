@@ -6,7 +6,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { CoverArt, VinylDisc, artistLine } from "@/components/public/cover-art";
 import { PopularityFocus, PopularityMeter, formatPlays, popularityLevels } from "@/components/public/popularity";
-import type { QueueAlbum } from "@/components/public/types";
+import type { Json, QueueAlbum } from "@/components/public/types";
+import type { getListenToPage, getRandomListenTo } from "@/lib/public-discovery";
 
 type Pick = { album: QueueAlbum; focus: number };
 
@@ -43,19 +44,24 @@ export function PickedRecord({ album, title = "Tonight’s pick", onLocate, comp
 
 const PAGE_SIZE = 48;
 
-export function ListenToQueue({ initialAlbums, total }: { initialAlbums: QueueAlbum[]; total: number }) {
-  const [albums, setAlbums] = useState<QueueAlbum[]>(initialAlbums);
-  const [page, setPage] = useState(1);
+export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialAlbums: QueueAlbum[]; total: number }) {
+  const [queue, setQueue] = useState(() => ({
+    albums: initialAlbums, total: initialTotal, page: 1, hasMore: initialAlbums.length < initialTotal,
+  }));
+  const { albums, total, page, hasMore } = queue;
   const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState(false);
   const [focus, setFocus] = useState(50);
   const [pick, setPick] = useState<Pick | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
+  const pageRequest = useRef<AbortController | null>(null);
   const levels = useMemo(() => popularityLevels(albums), [albums]);
 
   useEffect(() => () => {
     request.current?.abort();
+    pageRequest.current?.abort();
   }, []);
 
   async function pickRandom() {
@@ -68,10 +74,15 @@ export function ListenToQueue({ initialAlbums, total }: { initialAlbums: QueueAl
     try {
       const response = await fetch(`/api/listen-to/random?popularityFocus=${focus}`, { cache: "no-store", signal });
       if (!response.ok) throw new Error();
-      const body = await response.json() as { album: QueueAlbum | null };
+      const body = await response.json() as Json<Awaited<ReturnType<typeof getRandomListenTo>>>;
       if (signal.aborted) return;
+      setQueue((current) => ({
+        ...current,
+        total: body.totalQueued,
+        hasMore: current.hasMore && current.page * PAGE_SIZE < body.totalQueued,
+      }));
+      setPick(body.album ? { album: body.album, focus } : null);
       if (!body.album) setError("The queue is empty right now.");
-      else setPick({ album: body.album, focus });
     } catch {
       if (!signal.aborted) setError("Couldn’t load a random pick. Try again.");
     } finally {
@@ -81,20 +92,32 @@ export function ListenToQueue({ initialAlbums, total }: { initialAlbums: QueueAl
   }
 
   async function loadMore() {
-    if (loadingMore || albums.length >= total) return;
+    if (pageRequest.current || !hasMore) return;
+    const controller = new AbortController();
+    pageRequest.current = controller;
+    const { signal } = controller;
     setLoadingMore(true);
+    setPageError(false);
     try {
-      const nextPage = page + 1;
-      const response = await fetch(`/api/listen-to?page=${nextPage}&limit=${PAGE_SIZE}`);
-      if (!response.ok) return;
-      const body = await response.json() as { albums: QueueAlbum[] };
-      setAlbums((current) => {
-        const seen = new Set(current.map((a) => a.id));
-        return [...current, ...body.albums.filter((a) => !seen.has(a.id))];
+      const response = await fetch(`/api/listen-to?page=${page + 1}&limit=${PAGE_SIZE}`, { cache: "no-store", signal });
+      if (!response.ok) throw new Error();
+      const body = await response.json() as Json<Awaited<ReturnType<typeof getListenToPage>>>;
+      if (signal.aborted) return;
+      setQueue((current) => {
+        const merged = new Map(current.albums.map((album) => [album.id, album]));
+        for (const album of body.albums) merged.set(album.id, album);
+        return {
+          albums: [...merged.values()],
+          total: body.total,
+          page: body.page,
+          hasMore: body.hasMore && merged.size > current.albums.length,
+        };
       });
-      setPage(nextPage);
+    } catch {
+      if (!signal.aborted) setPageError(true);
     } finally {
-      setLoadingMore(false);
+      pageRequest.current = null;
+      if (!signal.aborted) setLoadingMore(false);
     }
   }
 
@@ -154,7 +177,8 @@ export function ListenToQueue({ initialAlbums, total }: { initialAlbums: QueueAl
               );
             })}
           </ul>
-          {albums.length < total && (
+          {pageError && <p className="picker-error" role="alert">Couldn’t load more records. Try again.</p>}
+          {hasMore && (
             <div style={{ display: "flex", justifyContent: "center", padding: "24px 0 8px" }}>
               <button type="button" className="btn-secondary" onClick={loadMore} disabled={loadingMore}>
                 {loadingMore ? "Loading…" : `Load more (${albums.length} of ${total.toLocaleString("en-US")})`}

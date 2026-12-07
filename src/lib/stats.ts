@@ -150,6 +150,7 @@ export function getRecap(since: Date | null, now = new Date()) {
 }
 
 const playbackDetails = z.object({
+  itemType: z.enum(["track", "episode"]).default("track"),
   trackTitle: z.string().min(1),
   trackSpotifyId: z.string().nullable(),
   artistName: z.string().nullish(),
@@ -182,16 +183,16 @@ export async function getNowPlaying(now = Date.now()) {
   const { trackSpotifyId, positionMs, durationMs } = row.state;
   if (!live.success || live.data.trackSpotifyId !== trackSpotifyId) return idle;
 
-  const { trackTitle, artistName, albumTitle, coverUrl, spotifyUrl, previewUrl, isAlbumListening, contextType, shuffleState } = live.data;
+  const { itemType, trackTitle, artistName, albumTitle, coverUrl, spotifyUrl, previewUrl, isAlbumListening, contextType, shuffleState } = live.data;
   return {
     isPlaying: true, isAlbumListening, contextType: contextType ?? null, shuffleState, updatedAt,
     track: {
-      title: trackTitle, artistName: artistName ?? null, albumTitle: row.album?.title ?? albumTitle ?? null,
+      type: itemType, title: trackTitle, artistName: artistName ?? null, albumTitle: row.album?.title ?? albumTitle ?? null,
       // Live playback shows titles and artwork while unpublished albums have no review link.
       albumSlug: row.album?.status === "in_progress" || row.album?.status === "listen_to" ? null : row.album?.slug ?? null,
       coverUrl: mediaUrl(row.album?.coverPath) ?? row.album?.coverUrl ?? coverUrl ?? null,
       spotifyTrackId: trackSpotifyId,
-      spotifyUrl: spotifyUrl ?? (trackSpotifyId ? `https://open.spotify.com/track/${encodeURIComponent(trackSpotifyId)}` : null),
+      spotifyUrl: spotifyUrl ?? (trackSpotifyId ? `https://open.spotify.com/${itemType}/${encodeURIComponent(trackSpotifyId)}` : null),
       positionMs, durationMs, previewUrl: previewUrl ?? null,
     },
   };

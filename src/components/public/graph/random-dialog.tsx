@@ -5,30 +5,20 @@ import { useEffect, useRef, useState } from "react";
 
 import { PickedRecord } from "@/components/public/listen-to-queue";
 import { PopularityFocus } from "@/components/public/popularity";
-import type { QueueAlbum } from "@/components/public/types";
+import type { Json, QueueAlbum } from "@/components/public/types";
 import { popularityWeight } from "@/lib/popularity";
+import type { getNearbyListenTo } from "@/lib/public-discovery";
 
-import type { GraphAlbum, Mode, SimilarMatch } from "./types";
+import type { GraphAlbum, Mode } from "./types";
 
 type Scope = "all" | "near";
 
 /** Weighted pick among queued albums near the selection: popularity curve times similarity. */
 async function pickNear(album: GraphAlbum, mode: Mode, focus: number, signal: AbortSignal) {
-  const [similar, queue] = await Promise.all([
-    fetch(`/api/similarity/${album.id}?mode=${mode}&limit=100`, { signal }).then((response) => {
-      if (!response.ok) throw new Error();
-      return response.json() as Promise<{ matches: SimilarMatch[] }>;
-    }),
-    fetch("/api/listen-to", { signal, cache: "no-store" }).then(async (response) => {
-      if (!response.ok) throw new Error();
-      return (await response.json() as { albums: QueueAlbum[] }).albums;
-    }),
-  ]);
-  const queued = new Map(queue.map((item) => [item.id, item]));
-  const pool = similar.matches.filter(({ id, status }) => status === "listen_to" && queued.has(id))
-    .map((match) => ({ match, album: queued.get(match.id)! }))
-    .sort((a, b) => Number(b.album.lastfmPlaycount ?? 0) - Number(a.album.lastfmPlaycount ?? 0));
-  const weights = pool.map(({ match }, rank) => popularityWeight(rank, pool.length, focus) * (0.2 + Math.max(0, match.similarity)));
+  const response = await fetch(`/api/listen-to?nearAlbumId=${album.id}&mode=${mode}`, { signal, cache: "no-store" });
+  if (!response.ok) throw new Error();
+  const { matches: pool } = await response.json() as { matches: Json<NonNullable<Awaited<ReturnType<typeof getNearbyListenTo>>>> };
+  const weights = pool.map(({ similarity }, rank) => popularityWeight(rank, pool.length, focus) * (0.2 + Math.max(0, similarity)));
   let draw = Math.random() * weights.reduce((sum, weight) => sum + weight, 0);
   const chosen = pool.find((_, index) => (draw -= weights[index]) < 0) ?? pool.at(-1);
   return { album: chosen?.album ?? null, poolSize: pool.length };

@@ -83,6 +83,53 @@ describe("Spotify token persistence", () => {
 });
 
 describe("Spotify requests", () => {
+  const playbackTrack = {
+    type: "track", id: "track", name: "Song", duration_ms: 180_000, disc_number: 1, track_number: 1,
+    artists: [{ id: "artist", name: "Artist" }],
+    album: { id: "album", name: "Album", album_type: "album", total_tracks: 1, images: [{ url: "https://example.test/cover" }] },
+  };
+
+  it.each([undefined, { url: "bad-array" }])("tolerates unavailable playback artists and artwork (%j)", async (invalidArray) => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(Response.json({ is_playing: true, item: {
+      ...playbackTrack, artists: invalidArray, album: { ...playbackTrack.album, images: invalidArray },
+    } }));
+    await expect(spotify.getCurrentlyPlaying()).resolves.toMatchObject({
+      is_playing: true, progress_ms: null, item: { artists: [], album: { images: [] } },
+    });
+  });
+
+  it("keeps local playback visible without Spotify album and artist IDs", async () => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(Response.json({ is_playing: true, progress_ms: 10_000, item: {
+      ...playbackTrack, is_local: true, id: null, disc_number: 0, track_number: 0,
+      artists: [{ id: null, name: "Local Artist" }], album: { id: null, name: "Local Album", album_type: null },
+    } }));
+    await expect(spotify.getCurrentlyPlaying()).resolves.toMatchObject({
+      is_playing: true, item: { is_local: true, artists: [{ name: "Local Artist" }], album: { name: "Local Album" } },
+    });
+  });
+
+  it.each([
+    { field: "duration", item: { ...playbackTrack, duration_ms: undefined } },
+    { field: "disc number", item: { ...playbackTrack, disc_number: undefined } },
+    { field: "track number", item: { ...playbackTrack, track_number: undefined } },
+    { field: "track count", item: { ...playbackTrack, album: { ...playbackTrack.album, total_tracks: undefined } } },
+  ])("safely ignores playback without a $field", async ({ item }) => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(Response.json({ is_playing: true, progress_ms: 1_000, item }));
+    await expect(spotify.getCurrentlyPlaying()).resolves.toBeNull();
+  });
+
+  it("ignores malformed playback JSON and out-of-range progress", async () => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(new Response("{ broken", { status: 200 })).mockResolvedValueOnce(Response.json({
+      is_playing: true, progress_ms: 2_147_483_648, item: playbackTrack,
+    }));
+    await expect(spotify.getCurrentlyPlaying()).resolves.toBeNull();
+    await expect(spotify.getCurrentlyPlaying()).resolves.toBeNull();
+  });
+
   it("loads the user's saved tracks with pagination and relinked IDs", async () => {
     const { request, spotify } = setup();
     const page = {

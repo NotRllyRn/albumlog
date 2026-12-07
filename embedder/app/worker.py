@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import logging
+from itertools import count
+from math import isfinite
 from threading import Event
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -87,7 +89,7 @@ CANONICAL_GENRES = "SELECT value->'genres' AS names FROM app_settings WHERE key 
 
 FIND_GENRE_NAME = "SELECT id FROM genres WHERE lower(name) = lower(%s) ORDER BY id LIMIT 1"
 INSERT_GENRE = "INSERT INTO genres (slug, name) VALUES (%s, %s) ON CONFLICT (slug) DO NOTHING RETURNING id"
-FIND_GENRE_SLUG = "SELECT id FROM genres WHERE slug = %s"
+FIND_GENRE_SLUG = "SELECT id, name FROM genres WHERE slug = %s"
 
 INSERT_ALBUM_GENRE = """
 INSERT INTO album_genres (album_id, genre_id, weight, source)
@@ -99,7 +101,7 @@ INSERT INTO jobs (type, payload)
 SELECT 'recompute_metadata_vec', jsonb_build_object('albumId', %(album_id)s::text)
 WHERE NOT EXISTS (
     SELECT 1 FROM jobs WHERE type = 'recompute_metadata_vec'
-      AND status IN ('pending', 'running') AND payload->>'albumId' = %(album_id)s::text
+      AND status = 'pending' AND payload->>'albumId' = %(album_id)s::text
 )
 """
 
@@ -127,13 +129,20 @@ def save_audio_genres(conn, album_id: UUID, predictions: list[tuple[str, float]]
     inserted = 0
     for style, score in predictions:
         key = genre_key(style)
+        base_slug = key.replace(" ", "-")[:230].rstrip("-")
+        if not base_slug or not isfinite(score):
+            continue
         name = canonical.get(key, style)
-        slug = key.replace(" ", "-")[:230].rstrip("-")
         genre = conn.execute(FIND_GENRE_NAME, (name,)).fetchone()
         if genre is None:
-            genre = conn.execute(INSERT_GENRE, (slug, name)).fetchone()
-        if genre is None:
-            genre = conn.execute(FIND_GENRE_SLUG, (slug,)).fetchone()
+            for suffix in count(1):
+                slug = base_slug if suffix == 1 else f"{base_slug}-{suffix}"
+                genre = conn.execute(INSERT_GENRE, (slug, name)).fetchone()
+                if genre is not None:
+                    break
+                genre = conn.execute(FIND_GENRE_SLUG, (slug,)).fetchone()
+                if genre is not None and genre_key(genre["name"]) == key:
+                    break
         inserted += conn.execute(INSERT_ALBUM_GENRE, (album_id, genre["id"], round(score, 4))).rowcount
         if inserted >= limit:
             break

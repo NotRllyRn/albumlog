@@ -52,13 +52,19 @@ def genre_key(name: str) -> str:
     return key
 
 
+def _validate_effnet_activations(activations: np.ndarray, rows: int) -> None:
+    import numpy as np
+
+    if (rows == 0 or activations.shape != (rows, len(EFFNET_CLASSES))
+            or not np.isfinite(activations).all()):
+        raise ValueError("Expected finite Discogs-EffNet activations")
+
+
 def predict_genres(clip_activations: Sequence[np.ndarray]) -> list[tuple[str, float]]:
     import numpy as np
 
     activations = np.asarray(clip_activations, dtype=np.float32)
-    if (activations.ndim != 2 or activations.shape[1] != len(EFFNET_CLASSES)
-            or not np.isfinite(activations).all()):
-        raise ValueError("Expected finite Discogs-EffNet activations")
+    _validate_effnet_activations(activations, len(clip_activations))
     scores = activations.mean(axis=0)
     predictions = {}
     for index in np.argsort(-scores, kind="stable"):
@@ -156,9 +162,11 @@ class EffNetEmbedder:
         activations = []
         embeddings = []
         for start in range(0, len(patches), 8):
+            batch = patches[start:start + 8]
             scores, vectors = self.session.run(
-                ["activations", "embeddings"], {"melspectrogram": patches[start:start + 8]},
+                ["activations", "embeddings"], {"melspectrogram": batch},
             )
+            _validate_effnet_activations(scores, len(batch))
             activations.append(scores)
             embeddings.append(vectors)
         return np.concatenate(embeddings).mean(axis=0), np.concatenate(activations).mean(axis=0)

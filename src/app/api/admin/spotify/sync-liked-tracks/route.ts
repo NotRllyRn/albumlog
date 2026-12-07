@@ -4,5 +4,5 @@ import { spotifyAdminResponse } from "@/lib/spotify-admin";
 
 export async function POST(request: Request) {
   const blocked = await guardCms(request, "write");
-  return blocked ?? spotifyAdminResponse(runSpotifyLikedTracksSync);
+  return blocked ?? spotifyAdminResponse(() => runSpotifyLikedTracksSync({ forceFull: true }));
 }

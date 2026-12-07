@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 
 import { albumArtists, albums, artists, externalDiscoveryCache } from "@/db/schema";
+import { publicAlbum } from "@/lib/public-albums";
 
 import { AlbumNotFound, albumCredits, primaryArtist, type Database } from "./catalog";
 import { getSimilarArtists, getTopAlbums } from "./lastfm";
@@ -47,7 +48,7 @@ async function refreshDiscovery(db: Database, albumId: string): Promise<CachedRe
   const [album] = await db.select({
     id: albums.id, title: albums.title, emptyDiscoveryFetchedAt: albums.emptyDiscoveryFetchedAt,
   }).from(albums)
-    .where(and(eq(albums.id, albumId), eq(albums.hidden, false)));
+    .where(and(eq(albums.id, albumId), publicAlbum));
   if (!album) throw new AlbumNotFound();
 
   if (album.emptyDiscoveryFetchedAt && Date.now() - album.emptyDiscoveryFetchedAt.getTime() < cacheTtlMs) return [];
@@ -104,7 +105,7 @@ async function refreshDiscovery(db: Database, albumId: string): Promise<CachedRe
 
   return db.transaction(async (tx) => {
     const [current] = await tx.select({ title: albums.title }).from(albums)
-      .where(and(eq(albums.id, album.id), eq(albums.hidden, false))).for("update");
+      .where(and(eq(albums.id, album.id), publicAlbum)).for("update");
     if (!current) throw new AlbumNotFound();
     if (current.title !== album.title || primaryArtist(await albumCredits(tx, album.id))?.name !== artist.name) return [];
     await tx.delete(externalDiscoveryCache).where(eq(externalDiscoveryCache.sourceAlbumId, album.id));

@@ -177,7 +177,7 @@ function TuneIn({ track }: { track: Track }) {
       {tuned && mode === "embed" && (
         <div className="np-embed">
           <iframe
-            title={`Spotify player: ${track.title}`} src={`https://open.spotify.com/embed/track/${trackId}`}
+            title={`Spotify player: ${track.title}`} src={`https://open.spotify.com/embed/${track.type}/${trackId}`}
             width="100%" height="152" loading="lazy" allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
           />
           {preview && (
@@ -253,7 +253,7 @@ export function NowPlayingHero({ lastSpun }: { lastSpun: LastSpun }) {
                 <div className="np-times num"><span>{clockTime(progress.position)}</span><span>{clockTime(progress.duration)}</span></div>
               </div>
             )}
-            <TuneIn key={JSON.stringify([track.spotifyTrackId, track.title, track.artistName, track.previewUrl])} track={track} />
+            <TuneIn key={JSON.stringify([track.type, track.spotifyTrackId, track.title, track.artistName, track.previewUrl])} track={track} />
           </>
         ) : (
           <>

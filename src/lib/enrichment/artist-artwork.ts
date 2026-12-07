@@ -17,6 +17,7 @@ const artworkMissPrefix = "artist_artwork_miss:";
 const spotifyIdMissPrefix = "artist_spid_miss:";
 const dayMs = 24 * 60 * 60 * 1_000;
 const retryDelayMs = 15 * 60 * 1_000;
+const inlineRetryMs = 30_000;
 const imageUnlocked = sql`${artists.lockedFields}->'image' is distinct from 'true'::jsonb`;
 const missingImage = and(isNull(artists.imagePath), isNull(artists.imageUrl));
 
@@ -36,7 +37,8 @@ function artistBackfillCandidates(db: Database, batchSize: number, missCooldownD
   }).from(artists)
     .leftJoin(appSettings, and(
       eq(appSettings.key, sql`${missPrefix} || ${artists.id}::text`),
-      sql`${appSettings.updatedAt} > now() - ${missCooldownDays} * interval '1 day'`,
+      sql`${appSettings.updatedAt} > now() - case when ${appSettings.value}->'failed' = 'true'::jsonb
+        then interval '2 days' else ${missCooldownDays} * interval '1 day' end`,
     ))
     .leftJoin(albumArtists, eq(albumArtists.artistId, artists.id))
     .leftJoin(albums, eq(albums.id, albumArtists.albumId))
@@ -62,10 +64,11 @@ async function linkedAlbumIds(db: Database, artistId: string) {
   return rows.flatMap(({ spotifyId }) => spotifyId ? [spotifyId] : []);
 }
 
-async function recordMiss(db: Database, key: string) {
+async function recordMiss(db: Database, key: string, failed = false) {
   const now = new Date();
-  await db.insert(appSettings).values({ key, value: {}, updatedAt: now }).onConflictDoUpdate({
-    target: appSettings.key, set: { updatedAt: now },
+  const value = failed ? { failed: true } : {};
+  await db.insert(appSettings).values({ key, value, updatedAt: now }).onConflictDoUpdate({
+    target: appSettings.key, set: { value, updatedAt: now },
   });
 }
 
@@ -74,25 +77,31 @@ function isUniqueConflict(error: unknown) {
   return cause && typeof cause === "object" && "code" in cause && cause.code === "23505";
 }
 
+async function retrySpotifyLookup<T>(lookup: () => Promise<T>, requestDelayMs = 0) {
+  try {
+    return await lookup();
+  } catch (error) {
+    if (!isSpotifyError(error) || error.status !== 429) throw error;
+    const now = Date.now();
+    const retryAt = Math.max(now + requestDelayMs, error.retryAt ?? now + inlineRetryMs);
+    if (retryAt - now > inlineRetryMs) throw error;
+    await waitUntil(retryAt);
+    return lookup();
+  }
+}
+
 function pacedSpotifyLookup(requestDelayMs: number) {
   let nextRequestAt = 0;
   return async <T>(lookup: () => Promise<T>) => {
     await waitUntil(nextRequestAt);
     try {
-      return { value: await lookup() };
+      return await retrySpotifyLookup(lookup, requestDelayMs);
     } catch (error) {
-      if (isSpotifyError(error) && error.status === 429) {
-        await waitUntil(Math.max(Date.now() + requestDelayMs, error.retryAt ?? Date.now() + 30_000));
-        try {
-          return { value: await lookup() };
-        } catch {
-          return { stop: true };
-        }
-      }
+      if (isSpotifyError(error) && error.status === 429) throw error;
       if ((isSpotifyError(error) && error.status === 404) || (error instanceof CmsError && error.status === 409)) {
-        return { value: null };
+        return null;
       }
-      return {};
+      return undefined;
     } finally {
       nextRequestAt = Date.now() + requestDelayMs;
     }
@@ -114,9 +123,11 @@ export async function backfillMissingArtistArtwork(db: Database, {
   for (const artist of candidates) {
     const albumIds = artist.spotifyId ? [] : await linkedAlbumIds(db, artist.id);
     const key = artworkMissPrefix + artist.id;
-    const { value: resolved, stop } = await lookup(() => resolveArtwork(artist, undefined, albumIds));
-    if (stop) return false;
-    if (resolved === undefined) continue;
+    const resolved = await lookup(() => resolveArtwork(artist, undefined, albumIds));
+    if (resolved === undefined) {
+      await recordMiss(db, key, true);
+      continue;
+    }
 
     const candidateUrl = resolved?.imageUrl;
     if (!candidateUrl) {
@@ -124,8 +135,20 @@ export async function backfillMissingArtistArtwork(db: Database, {
       continue;
     }
 
+    const observed = and(
+      eq(appSettings.key, artworkSettingPrefix + artist.id),
+      sql`${appSettings.value}->>'url' = ${candidateUrl}`,
+    );
+    if (await db.$count(appSettings, observed)) {
+      await recordMiss(db, key);
+      continue;
+    }
+
     const imagePath = await storeRemoteImage(candidateUrl).catch(() => null);
-    if (!imagePath) continue;
+    if (!imagePath) {
+      await recordMiss(db, key, true);
+      continue;
+    }
     const saveArtwork = (spotifyId?: string) => db.transaction(async (tx) => {
       const [updated] = await tx.update(artists).set({
         imagePath,
@@ -139,6 +162,7 @@ export async function backfillMissingArtistArtwork(db: Database, {
         missingImage,
         imageUnlocked,
         sql`${artists.updatedAt} = ${artist.revision}::timestamptz`,
+        sql`not exists (select 1 from ${appSettings} where ${observed})`,
       )).returning({ id: artists.id });
       if (updated) await tx.delete(appSettings).where(eq(appSettings.key, key));
     });
@@ -150,7 +174,6 @@ export async function backfillMissingArtistArtwork(db: Database, {
       await saveArtwork();
     }
   }
-  return true;
 }
 
 export async function backfillMissingArtistSpotifyIds(db: Database, {
@@ -165,14 +188,12 @@ export async function backfillMissingArtistSpotifyIds(db: Database, {
     const albumIds = await linkedAlbumIds(db, artist.id);
     if (!albumIds.length) continue;
     const key = spotifyIdMissPrefix + artist.id;
-    const { value: spotifyId, stop } = await lookup(async () => {
+    const spotifyId = await lookup(async () => {
       for await (const id of linkedSpotifyArtistIds(artist, spotify ?? getSpotifyClient(), albumIds)) return id;
       return null;
     });
-    if (stop) return;
-    if (spotifyId === undefined) continue;
     if (!spotifyId) {
-      await recordMiss(db, key);
+      await recordMiss(db, key, spotifyId === undefined);
       continue;
     }
 
@@ -198,9 +219,15 @@ export class ArtistNotFound extends Error {
   }
 }
 
-export async function checkArtistArtworkUpdates(
-  db: Database, fetchImage: FetchArtistImage, { artistId, skipMissingImages }: {
-    artistId?: string; skipMissingImages?: boolean;
+type ArtworkCheckOptions = { artistId?: string; skipMissingImages?: boolean };
+
+export function checkArtistArtworkUpdates(db: Database, fetchImage: FetchArtistImage, options?: ArtworkCheckOptions) {
+  return runArtistArtworkCheck(db, fetchImage, options);
+}
+
+async function runArtistArtworkCheck(
+  db: Database, fetchImage: FetchArtistImage, { artistId, skipMissingImages, backfill }: ArtworkCheckOptions & {
+    backfill?: () => Promise<void>;
   } = {},
 ) {
   const catalog = await db.select({
@@ -219,7 +246,6 @@ export async function checkArtistArtworkUpdates(
   if (artistId && !catalog.length) throw new ArtistNotFound();
 
   const result = { checked: 0, queued: 0, skippedLocked: 0, failed: 0 };
-  let nextRequestAt = 0;
   const payload = () => ({ ...result, ...(artistId && { artistId }) });
   try {
     for (const artist of catalog) {
@@ -231,21 +257,13 @@ export async function checkArtistArtworkUpdates(
 
       result.checked++;
       let image: string | undefined;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        await waitUntil(nextRequestAt);
-        try {
-          image = httpsUrl(await fetchImage(artist.spotifyId));
-          break;
-        } catch (error) {
-          if (isSpotifyError(error) && error.status === 404) break;
-          if (artistId) throw error;
-          if (isSpotifyError(error) && error.status === 429) {
-            nextRequestAt = error.retryAt ?? Date.now() + 30_000;
-            if (attempt === 0) continue;
-          }
-          result.failed++;
-          break;
-        }
+      const lookup = () => fetchImage(artist.spotifyId!);
+      try {
+        image = httpsUrl(await (artistId ? lookup() : retrySpotifyLookup(lookup)));
+      } catch (error) {
+        if (isSpotifyError(error) && error.status === 404) continue;
+        result.failed++;
+        if (artistId || (isSpotifyError(error) && error.status === 429)) throw error;
       }
       if (!image || image === artist.pendingImageUrl) continue;
 
@@ -282,10 +300,13 @@ export async function checkArtistArtworkUpdates(
       });
       if (queued) result.queued++;
     }
+    await backfill?.();
   } catch (error) {
+    const rateLimited = isSpotifyError(error) && error.status === 429;
     await db.insert(jobs).values({
       type: "check_artist_artwork", status: "failed", attempts: 1, payload: payload(),
-      lastError: "Artist artwork check failed.",
+      lastError: rateLimited ? "Spotify rate limit reached." : "Artist artwork check failed.",
+      runAfter: new Date(rateLimited && error.retryAt ? error.retryAt : Date.now() + retryDelayMs),
     });
     throw error;
   }
@@ -301,14 +322,18 @@ export async function runDailyArtistArtworkCheck(db: Database, fetchImage?: Fetc
   return db.transaction(async (tx) => {
     const lock = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(781935501, 1) as acquired`);
     if (!lock.rows[0]?.acquired) return;
-    const [last] = await tx.select({ status: jobs.status, finishedAt: jobs.updatedAt }).from(jobs)
+    const [last] = await tx.select({ status: jobs.status, finishedAt: jobs.updatedAt, runAfter: jobs.runAfter }).from(jobs)
       .where(and(eq(jobs.type, "check_artist_artwork"), sql`not (${jobs.payload} ? 'artistId')`))
       .orderBy(desc(jobs.updatedAt)).limit(1);
-    if (last && Date.now() - last.finishedAt.getTime() < (last.status === "completed" ? dayMs : retryDelayMs)) return;
+    if (last && Date.now() < (last.status === "completed" ? last.finishedAt.getTime() + dayMs : last.runAfter.getTime())) return;
 
     // Scan via the pool so only short transactions lock artist rows.
-    const result = await checkArtistArtworkUpdates(db, fetchImage ?? fetchSpotifyArtistImage, { skipMissingImages: !fetchImage });
-    if (!fetchImage && await backfillMissingArtistArtwork(db)) await backfillMissingArtistSpotifyIds(db);
-    return result;
+    return runArtistArtworkCheck(db, fetchImage ?? fetchSpotifyArtistImage, {
+      skipMissingImages: !fetchImage,
+      backfill: fetchImage ? undefined : async () => {
+        await backfillMissingArtistArtwork(db);
+        await backfillMissingArtistSpotifyIds(db);
+      },
+    });
   });
 }
