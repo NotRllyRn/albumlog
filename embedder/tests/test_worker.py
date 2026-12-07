@@ -189,7 +189,7 @@ def test_invalid_payload_is_a_failed_attempt(queue):
     assert worker.FETCH_ALBUM not in dict(statements)
 
 
-@pytest.mark.parametrize("unlocked,count", [(False, 0), (True, 2)])
+@pytest.mark.parametrize("unlocked,count", [(False, 0), (True, worker.MAX_AUTO_GENRES)])
 def test_audio_genres_skip_locked_or_already_tagged_albums(queue, unlocked, count):
     consumer, _, statements, results, _, album_id = queue
     results[worker.GENRE_STATE] = {"unlocked": unlocked, "genre_count": count}
@@ -297,11 +297,19 @@ def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(postgres_url, 
         assert len(conn.execute(pending, (str(album_id),)).fetchall()) == (1 if job_status else 0)
 
         worker.save_audio_genres(conn, album_id, [(style.lower(), 0.5), (audio_style, 0.22227)])
+        for idx in range(3):
+            extra_id = conn.execute(
+                "INSERT INTO genres (slug, name) VALUES (%s, %s) RETURNING id",
+                (f"fill-{idx}-{slug}", f"Fill {idx} {slug}"),
+            ).fetchone()["id"]
+            conn.execute(
+                "INSERT INTO album_genres (album_id, genre_id, source) VALUES (%s, %s, 'discogs')", (album_id, extra_id),
+            )
         worker.save_audio_genres(conn, album_id, [("rock", 0.99)])
         rows = conn.execute(
             """SELECT genres.slug, genres.name, album_genres.source, album_genres.weight
                FROM album_genres JOIN genres ON genres.id = genre_id
-               WHERE album_id = %s ORDER BY source""", (album_id,),
+               WHERE album_id = %s AND album_genres.source <> 'discogs' ORDER BY source""", (album_id,),
         ).fetchall()
         assert rows == [
             {"slug": collision_slug + "-2", "name": audio_style, "source": "discogs_effnet", "weight": pytest.approx(0.2223)},

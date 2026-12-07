@@ -131,7 +131,7 @@ def save_audio_genres(conn, album_id: UUID, predictions: list[tuple[str, float]]
     if not predictions:
         return
     state = conn.execute(GENRE_STATE, (album_id,)).fetchone()
-    if not state["unlocked"] or state["genre_count"] >= 2:
+    if not state["unlocked"] or state["genre_count"] >= MAX_AUTO_GENRES:
         return
     limit = min(MAX_AUDIO_GENRES, MAX_AUTO_GENRES - state["genre_count"])
     settings = conn.execute(CANONICAL_GENRES).fetchone()
