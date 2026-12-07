@@ -1,8 +1,8 @@
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { setTimeout as delay } from "node:timers/promises";
 
 import type { getDatabase } from "@/db";
-import { albumArtists, appSettings, artists, tracks } from "@/db/schema";
+import { albumArtists, albums, appSettings, artists, tracks } from "@/db/schema";
 import { isSpotifyError, SpotifyError, type SpotifyClient } from "@/lib/spotify";
 
 type Database = ReturnType<typeof getDatabase>["db"];
@@ -188,6 +188,43 @@ export function syncLikedTracks(
         cache.set(id, entry);
       }
       settings.push({ key: likedAlbumsCacheKey, value: Object.fromEntries(cache), updatedAt: now });
+
+      // Backfill missing albums.spotify_id (and spotify_url) when an album in the catalog
+      // has no spotify_id yet and uniquely matches a liked-song album by exact title + primary artist.
+      const missingSpotifyAlbums = await tx.select({
+        id: albums.id, title: albums.title, spotifyUrl: albums.spotifyUrl, artist: artists.name,
+      }).from(albums)
+        .innerJoin(albumArtists, and(eq(albumArtists.albumId, albums.id), eq(albumArtists.position, 0)))
+        .innerJoin(artists, eq(artists.id, albumArtists.artistId))
+        .where(isNull(albums.spotifyId));
+      if (missingSpotifyAlbums.length) {
+        const usedIds = new Set(
+          (await tx.select({ spotifyId: albums.spotifyId }).from(albums))
+            .map(({ spotifyId }) => spotifyId)
+            .filter((id): id is string => typeof id === "string"),
+        );
+        const byKey = new Map<string, LikedAlbum[]>();
+        for (const entry of cache.values()) {
+          const primary = entry.artistNames[0];
+          if (!primary) continue;
+          const key = trackKey(primary, entry.title);
+          const list = byKey.get(key) ?? [];
+          list.push(entry);
+          byKey.set(key, list);
+        }
+        for (const row of missingSpotifyAlbums) {
+          const candidates = (byKey.get(trackKey(row.artist, row.title)) ?? [])
+            .filter((entry) => !usedIds.has(entry.spotifyId));
+          if (candidates.length !== 1) continue;
+          const [match] = candidates;
+          await tx.update(albums).set({
+            spotifyId: match.spotifyId,
+            spotifyUrl: row.spotifyUrl ?? match.spotifyUrl,
+            updatedAt: now,
+          }).where(and(eq(albums.id, row.id), isNull(albums.spotifyId)));
+          usedIds.add(match.spotifyId);
+        }
+      }
     }
     await tx.insert(appSettings).values(settings).onConflictDoUpdate({
       target: appSettings.key, set: { value: sql`excluded.value`, updatedAt: now },
