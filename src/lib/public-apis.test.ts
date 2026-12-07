@@ -214,12 +214,12 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
 
     await db.insert(tracks).values([
       { albumId: reviewed.id, discNumber: 2, trackNumber: 1, title: "Disc two" },
-      { albumId: reviewed.id, discNumber: 1, trackNumber: 2, title: "Second", highlight: true },
+      { albumId: reviewed.id, discNumber: 1, trackNumber: 2, title: "Second", highlight: true, spotifyLiked: true },
       { albumId: reviewed.id, discNumber: 1, trackNumber: 1, title: "First" },
     ]);
     expect(await (await albumDetail(request("/albums/ok-computer"), slugContext("ok-computer"))).json()).toMatchObject({
       notes: "Notes", reviewBody: "Review", likeCount: 0, visitorLiked: false,
-      tracks: [{ title: "First" }, { title: "Second", highlight: true }, { title: "Disc two" }],
+      tracks: [{ title: "First", spotifyLiked: false }, { title: "Second", highlight: true, spotifyLiked: true }, { title: "Disc two" }],
       artists: [{ slug: "radiohead" }, { slug: "broadcast", role: "featured" }],
       genres: [{ slug: "alt-rock" }, { slug: "electronic" }],
       listenEvents: [

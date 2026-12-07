@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Link2, Star, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Star, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
@@ -158,13 +158,24 @@ function Tracklist({ tracks }: { tracks: AlbumDetailData["tracks"] }) {
       {discs.size > 1 && <p className="disc-label">Disc {disc}</p>}
       <ol className="tracklist">
         {discTracks.map((track) => (
-          <li key={track.id} className="track" data-highlight={track.highlight || undefined}>
+          <li key={track.id} className="track">
             <span className="track-num">{String(track.trackNumber).padStart(2, "0")}</span>
             <span className="track-name">
               {track.title}
               {track.explicit && <span className="track-explicit" title="Explicit">E</span>}
             </span>
-            {track.highlight && <span className="track-tag">Highlight</span>}
+            <span className="track-icons">
+              {track.spotifyLiked && (
+                <span className="track-heart" role="img" aria-label="Liked on Spotify" title="Liked on Spotify">
+                  <Heart size={13} fill="currentColor" aria-hidden="true" />
+                </span>
+              )}
+              {track.highlight && (
+                <span className="track-star" role="img" aria-label="Highlighted track" title="Highlighted track">
+                  <Star size={13} fill="currentColor" aria-hidden="true" />
+                </span>
+              )}
+            </span>
             <span className="track-dur">{formatDuration(track.durationMs)}</span>
           </li>
         ))}

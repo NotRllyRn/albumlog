@@ -152,6 +152,7 @@ export const tracks = pgTable(
     spotifyId: text("spotify_id"),
     previewUrl: text("preview_url"),
     highlight: boolean().notNull().default(false),
+    spotifyLiked: boolean("spotify_liked").notNull().default(false),
     createdAt: createdAt(),
   },
   (table) => [

@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
 
 import { getDatabase } from "@/db";
 import { appSettings } from "@/db/schema";
@@ -63,6 +64,23 @@ type SpotifyPage<T> = { items: T[]; next: string | null; offset: number };
 type AlbumResponse = SpotifyAlbumSummary & { tracks?: SpotifyPage<SpotifyTrack> };
 export type SpotifyAlbum = SpotifyAlbumSummary & { tracks: SpotifyTrack[] };
 export type SpotifySavedAlbum = { album: SpotifyAlbumSummary | null; added_at: string };
+const savedTracksPage = z.object({
+  items: z.array(z.object({
+    added_at: z.iso.datetime({ offset: true }),
+    track: z.object({
+      id: z.string().nullable(),
+      name: z.string(),
+      linked_from: z.object({ id: z.string() }).optional(),
+      artists: z.array(z.object({ id: z.string().nullable(), name: z.string() })),
+    }).nullable(),
+  })),
+  next: z.string().nullable(),
+  offset: z.int().nonnegative(),
+  total: z.int().nonnegative(),
+});
+
+export type SpotifySavedTracksPage = z.infer<typeof savedTracksPage>;
+
 export type SpotifyPlayback = {
   is_playing: boolean;
   progress_ms: number | null;
@@ -346,6 +364,12 @@ export class SpotifyClient {
   async getSavedAlbums(limit: number, offset: number) {
     const page = await this.apiRequest<SpotifyPage<SpotifySavedAlbum>>(`/me/albums?limit=${limit}&offset=${offset}`);
     return page ?? { items: [], next: null, offset };
+  }
+
+  async getSavedTracks(limit = 50, offset = 0): Promise<SpotifySavedTracksPage> {
+    const page = savedTracksPage.safeParse(await this.apiRequest(`/me/tracks?limit=${limit}&offset=${offset}`));
+    if (!page.success) throw new SpotifyError("Spotify returned an invalid saved tracks page.", 502);
+    return page.data;
   }
 
   private async updateLibrary(method: "PUT" | "DELETE", spotifyIds: string[]) {

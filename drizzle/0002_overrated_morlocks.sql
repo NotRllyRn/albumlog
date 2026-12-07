@@ -1,0 +1,1 @@
+ALTER TABLE "tracks" ADD COLUMN "spotify_liked" boolean DEFAULT false NOT NULL;

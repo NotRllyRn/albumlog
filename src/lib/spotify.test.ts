@@ -83,6 +83,27 @@ describe("Spotify token persistence", () => {
 });
 
 describe("Spotify requests", () => {
+  it("loads the user's saved tracks with pagination and relinked IDs", async () => {
+    const { request, spotify } = setup();
+    const page = {
+      items: [{ added_at: "2026-12-01T00:00:00Z", track: {
+        id: "playable", name: "Track", linked_from: { id: "original" }, artists: [{ id: "artist", name: "Artist" }],
+      } }],
+      next: null, offset: 25, total: 26,
+    };
+    request.mockResolvedValueOnce(Response.json(page));
+    await expect(spotify.getSavedTracks(25, 25)).resolves.toEqual(page);
+    expect(request).toHaveBeenCalledExactlyOnceWith("https://api.spotify.com/v1/me/tracks?limit=25&offset=25",
+      expect.objectContaining({ method: "GET", headers: { Authorization: "Bearer initial" } }));
+  });
+
+  it("rejects an invalid saved tracks response instead of treating it as empty", async () => {
+    const { request, spotify } = setup();
+    request.mockResolvedValueOnce(Response.json({ items: [], next: null, offset: 0 }));
+    await expect(spotify.getSavedTracks()).rejects.toMatchObject({ status: 502 });
+    expect(request.mock.calls[0][0]).toBe("https://api.spotify.com/v1/me/tracks?limit=50&offset=0");
+  });
+
   it("retries a short rate limit response and accepts 204 playback", async () => {
     const { request, spotify } = setup();
     request.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "0" } }));

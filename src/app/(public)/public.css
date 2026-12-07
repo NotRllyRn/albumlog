@@ -567,19 +567,17 @@ html.has-dialog { overflow: hidden; }
   & .disc-label { margin: 10px 0 4px; font: 600 0.72rem var(--mono); color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.08em; }
   & .tracklist { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
   & .track {
-    display: grid; grid-template-columns: 22px minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
+    display: grid; grid-template-columns: 22px minmax(0, 1fr) 32px 6ch; align-items: center; gap: 10px;
     min-height: 31px; padding: 3px 10px; border-radius: 8px; font-size: 0.87rem;
     &:hover { background: var(--paper-sunk); }
-    &[data-highlight] { background: color-mix(in srgb, var(--accent) 6%, transparent); & .track-num { color: var(--accent); font-weight: 600; } & .track-name { font-weight: 700; } }
   }
   & .track-num { font: 500 0.76rem var(--mono); color: var(--ink-3); text-align: right; font-variant-numeric: tabular-nums; }
   & .track-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
   & .track-explicit { margin-left: 6px; padding: 0 4px; border-radius: 3px; background: var(--ink-3); color: var(--paper); font: 600 0.62rem/1.5 var(--mono); vertical-align: 1px; }
-  & .track-tag {
-    padding: 1px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-    background: var(--accent-soft); color: var(--accent); font-size: 0.68rem; font-weight: 600; letter-spacing: 0.01em;
-  }
-  & .track-dur { font: 500 0.76rem var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  & .track-icons { display: grid; grid-template-columns: repeat(2, 13px); gap: 6px; color: var(--accent); }
+  & .track-heart { grid-area: 1 / 1; }
+  & .track-star { grid-area: 1 / 2; }
+  & .track-dur { text-align: right; font: 500 0.76rem var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
   & .history { margin: 0 0 12px 4px; padding: 0 0 0 16px; list-style: none; border-left: 1.5px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
   & .history-item {
     position: relative; display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 0.84rem;
@@ -683,8 +681,7 @@ html.has-dialog { overflow: hidden; }
     & .tilt-scene { max-width: 190px; }
     & .detail-stage { gap: 10px; }
     & .detail-body { padding: 18px 16px calc(28px + env(safe-area-inset-bottom)); }
-    & .track { grid-template-columns: 20px minmax(0, 1fr) auto; gap: 8px; padding: 3px 6px; }
-    & .track-tag { display: none; }
+    & .track { grid-template-columns: 20px minmax(0, 1fr) 32px 6ch; gap: 8px; padding: 3px 6px; }
     & .history-item { flex-direction: column; gap: 1px; }
   }
 }

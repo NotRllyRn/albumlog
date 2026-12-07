@@ -3,6 +3,7 @@ import { queueMissingMetadataVectors, runCatalogJobs } from "@/lib/catalog-jobs"
 import { notifyAlbumPendingReview } from "@/lib/discord";
 import { runDailyArtistArtworkCheck } from "@/lib/enrichment/artist-artwork";
 import { refreshCanonicalGenres } from "@/lib/enrichment/canonical-genres";
+import { syncLikedTracks } from "@/lib/liked-tracks";
 import { getAlbumGraphJson, refreshAlbumSimilarityGraph, similarityModes } from "@/lib/similarity";
 import { getSpotifyClient, isSpotifyError, type SpotifyClient } from "@/lib/spotify";
 import { pollSpotifyPlayback, runDailySpotifyLibrarySync, runManualSpotifyLibrarySync } from "@/lib/tracker";
@@ -35,6 +36,10 @@ export function runSpotifyLibrarySync() {
       .finally(() => { scheduler.albumlogSpotifySync = undefined; });
   }
   return scheduler.albumlogSpotifySync;
+}
+
+export function runSpotifyLikedTracksSync() {
+  return syncLikedTracks(getDatabase().db, getSpotifyClient());
 }
 
 function startLoop(label: string, run: () => Promise<unknown>, interval: number) {
@@ -70,5 +75,6 @@ export function startScheduler() {
     startLoop("Spotify playback poll", runSpotifyPoll, 30_000);
     startLoop("Spotify library sync", () => runWithSpotifyLibrary((spotify) =>
       runDailySpotifyLibrarySync(getDatabase().db, spotify)), 60 * 60_000);
+    startLoop("Spotify liked tracks sync", runSpotifyLikedTracksSync, 15 * 60_000);
   }
 }

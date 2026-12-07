@@ -152,7 +152,7 @@ export function getPublicAlbum(slug: string, visitorHash: string | null) {
     const tracklist = await tx.select({
       id: tracks.id, title: tracks.title, discNumber: tracks.discNumber, trackNumber: tracks.trackNumber,
       durationMs: tracks.durationMs, explicit: tracks.explicit, highlight: tracks.highlight,
-      spotifyId: tracks.spotifyId, previewUrl: tracks.previewUrl,
+      spotifyId: tracks.spotifyId, previewUrl: tracks.previewUrl, spotifyLiked: tracks.spotifyLiked,
     }).from(tracks).where(eq(tracks.albumId, album.id))
       .orderBy(asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
     const history = await tx.select({
