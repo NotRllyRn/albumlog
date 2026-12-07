@@ -195,6 +195,8 @@ export function NowPlayingHero({ lastSpun }: { lastSpun: LastSpun }) {
   const { data, receivedAt, checked } = useNowPlaying();
   const now = useClock();
   const track = data?.isPlaying ? data.track : null;
+  const listeningMode = data?.isAlbumListening ? "Album listening"
+    : data?.shuffleState ? "Shuffled" : data?.contextType === "playlist" ? "Playlist" : "Listening loosely";
   const progress = trackProgress(track, data?.updatedAt ?? null, receivedAt, now);
   const loading = !checked;
   const cover = httpsUrl(track?.coverUrl);
@@ -229,6 +231,7 @@ export function NowPlayingHero({ lastSpun }: { lastSpun: LastSpun }) {
         <p className="np-live mono">
           <span className="np-dot" aria-hidden="true" />
           {loading ? "Checking the turntable…" : track ? "Live from Spotify" : data ? "Spotify · nothing playing" : "Spotify status unavailable"}
+          {track && <span className="np-listening-mode">{listeningMode}</span>}
         </p>
         {track ? (
           <>

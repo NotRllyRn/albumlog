@@ -148,7 +148,12 @@
 
   /* Track info */
   & .np-info { min-width: 0; transition: opacity 200ms; }
-  & .np-live { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 0.72rem; color: var(--ink-2); }
+  & .np-listening-mode {
+    padding: 2px 7px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+  }
+  & .np-live { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 0.72rem; color: var(--ink-2); }
   & .np-title {
     margin: 0; font: 400 clamp(1.8rem, 3vw, 2.5rem)/1.04 var(--serif); letter-spacing: -0.01em; overflow-wrap: anywhere;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;

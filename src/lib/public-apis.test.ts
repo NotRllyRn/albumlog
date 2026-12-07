@@ -358,7 +358,9 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
   });
 
   it("returns active linked playback and suppresses paused, stale and hidden playback", async () => {
-    expect(await (await nowPlaying()).json()).toEqual({ isPlaying: false, updatedAt: null, track: null });
+    expect(await (await nowPlaying()).json()).toEqual({
+      isPlaying: false, isAlbumListening: false, contextType: null, shuffleState: false, updatedAt: null, track: null,
+    });
     const { reviewed } = await seed();
     const updatedAt = new Date();
     await db.insert(playbackState).values({
@@ -371,7 +373,8 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     const active = await nowPlaying();
     expect(active.headers.get("Cache-Control")).toBe("no-store");
     expect(await active.json()).toEqual({
-      isPlaying: true, updatedAt: updatedAt.toISOString(), track: {
+      isPlaying: true, isAlbumListening: false, contextType: null, shuffleState: false,
+      updatedAt: updatedAt.toISOString(), track: {
         title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: "ok-computer",
         coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
         spotifyUrl: "https://open.spotify.com/track/track-1", previewUrl: "https://example.test/preview.mp3",

@@ -57,6 +57,7 @@ export type SpotifyAlbumSummary = {
   images: SpotifyImage[];
   total_tracks: number;
   release_date?: string;
+  uri?: string;
   external_urls?: { spotify?: string };
 };
 
@@ -83,6 +84,8 @@ export type SpotifySavedTracksPage = z.infer<typeof savedTracksPage>;
 
 export type SpotifyPlayback = {
   is_playing: boolean;
+  shuffle_state?: boolean;
+  context?: { type?: string | null; uri?: string | null } | null;
   progress_ms: number | null;
   item: (SpotifyTrack & { album: SpotifyAlbumSummary }) | {
     type: "episode";
@@ -344,7 +347,7 @@ export class SpotifyClient {
   }
 
   getCurrentlyPlaying() {
-    return this.apiRequest<SpotifyPlayback>("/me/player/currently-playing?additional_types=track,episode");
+    return this.apiRequest<SpotifyPlayback>("/me/player?additional_types=track,episode");
   }
 
   async getAlbum(spotifyId: string): Promise<SpotifyAlbum> {

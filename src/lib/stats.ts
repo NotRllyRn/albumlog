@@ -157,6 +157,9 @@ const playbackDetails = z.object({
   coverUrl: z.string().nullish(),
   spotifyUrl: z.string().nullish(),
   previewUrl: z.string().nullish(),
+  isAlbumListening: z.boolean().default(false),
+  contextType: z.string().nullish(),
+  shuffleState: z.boolean().default(false),
 });
 
 export async function getNowPlaying(now = Date.now()) {
@@ -172,16 +175,16 @@ export async function getNowPlaying(now = Date.now()) {
     .leftJoin(appSettings, eq(appSettings.key, "live_playback")).where(eq(playbackState.singleton, true));
 
   const updatedAt = row?.state.updatedAt ?? null;
-  const idle = { isPlaying: false, updatedAt, track: null };
+  const idle = { isPlaying: false, isAlbumListening: false, contextType: null, shuffleState: false, updatedAt, track: null };
   if (!row?.state.isPlaying || row.album?.hidden || now - row.state.updatedAt.getTime() >= playbackTtlMs) return idle;
 
   const live = playbackDetails.safeParse(row.snapshot);
   const { trackSpotifyId, positionMs, durationMs } = row.state;
   if (!live.success || live.data.trackSpotifyId !== trackSpotifyId) return idle;
 
-  const { trackTitle, artistName, albumTitle, coverUrl, spotifyUrl, previewUrl } = live.data;
+  const { trackTitle, artistName, albumTitle, coverUrl, spotifyUrl, previewUrl, isAlbumListening, contextType, shuffleState } = live.data;
   return {
-    isPlaying: true, updatedAt,
+    isPlaying: true, isAlbumListening, contextType: contextType ?? null, shuffleState, updatedAt,
     track: {
       title: trackTitle, artistName: artistName ?? null, albumTitle: row.album?.title ?? albumTitle ?? null,
       // Live playback shows titles and artwork while unpublished albums have no review link.

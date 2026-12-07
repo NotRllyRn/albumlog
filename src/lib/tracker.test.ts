@@ -10,7 +10,8 @@ import { GET as spotifyCallback } from "@/app/api/admin/spotify/callback/route";
 import { queueMissingMetadataVectors, runCatalogJobs } from "@/lib/catalog-jobs";
 import { notifyAlbumPendingReview } from "@/lib/discord";
 import { getSpotifyClient, spotifyScopes, type SpotifyAlbum, type SpotifyPlayback } from "@/lib/spotify";
-import { isTrackComplete, pollSpotifyPlayback, runDailySpotifyLibrarySync, runManualSpotifyLibrarySync, syncSavedLibrary } from "@/lib/tracker";
+import { getNowPlaying } from "@/lib/stats";
+import { isTrackComplete, pollSpotifyPlayback, qualifiesForAlbumTracking, runDailySpotifyLibrarySync, runManualSpotifyLibrarySync, syncSavedLibrary } from "@/lib/tracker";
 
 const { admin, jar } = vi.hoisted(() => ({
   admin: { signedIn: true, sessionId: "session-a" },
@@ -55,7 +56,10 @@ function makeAlbum(id: string, trackCount = 10): SpotifyAlbum {
 
 function current(album: SpotifyAlbum, trackNumber: number, progressMs: number, playing = true): SpotifyPlayback {
   const { tracks, ...details } = album;
-  return { is_playing: playing, progress_ms: progressMs, item: { ...tracks[trackNumber - 1], album: details } };
+  return {
+    is_playing: playing, progress_ms: progressMs, item: { ...tracks[trackNumber - 1], album: details },
+    context: { type: "album", uri: album.uri ?? `spotify:album:${album.id}` }, shuffle_state: false,
+  };
 }
 
 function spotifyResponse(album: SpotifyAlbum) {
@@ -78,6 +82,36 @@ describe("track completion", () => {
     [0, 15_000, false], [0, 0, false], [1_000, 20_000, false], [10_000, 20_000, true],
   ])("checks %i ms played out of %i ms", (position, duration, complete) => {
     expect(isTrackComplete(position, duration)).toBe(complete);
+  });
+});
+
+const casualPlaybackCases = [
+  { mode: "playlist", context: { type: "playlist", uri: "spotify:playlist:mix" } },
+  { mode: "DJ or autoplay", context: null },
+  { mode: "different album", context: { type: "album", uri: "spotify:album:other" } },
+  { mode: "shuffle", shuffle_state: true },
+  { mode: "single", single: true },
+] satisfies ({ mode: string; single?: boolean } & Partial<SpotifyPlayback>)[];
+
+function casualPlayback(album: SpotifyAlbum, scenario: (typeof casualPlaybackCases)[number]): SpotifyPlayback {
+  const playback = current(scenario.single ? { ...album, album_type: "single" } : album, 1, 210_000);
+  return {
+    ...playback, context: scenario.context === undefined ? playback.context : scenario.context,
+    shuffle_state: scenario.shuffle_state ?? playback.shuffle_state,
+  };
+}
+
+describe("album playback qualification", () => {
+  it.each(casualPlaybackCases)("rejects $mode", (scenario) => {
+    expect(qualifiesForAlbumTracking(casualPlayback(makeAlbum("casual"), scenario))).toBe(false);
+  });
+
+  it("uses the supplied album URI and requires active playback", () => {
+    const album = { ...makeAlbum("uri"), uri: "spotify:album:canonical" };
+    const playback = current(album, 1, 10_000);
+    expect(qualifiesForAlbumTracking(playback)).toBe(true);
+    expect(qualifiesForAlbumTracking({ ...playback, context: { type: "album", uri: "spotify:album:uri" } })).toBe(false);
+    expect(qualifiesForAlbumTracking({ ...playback, is_playing: false })).toBe(false);
   });
 });
 
@@ -122,7 +156,7 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
   function servePlayback(album: SpotifyAlbum, { albumStatus = 200 }: { albumStatus?: number } = {}) {
     request.mockImplementation(async (url) => {
       if (url === webhook) return new Response(null, { status: 204 });
-      if (String(url).includes("/currently-playing")) {
+      if (String(url) === "https://api.spotify.com/v1/me/player?additional_types=track,episode") {
         return playback ? Response.json(playback) : new Response(null, { status: 204 });
       }
       if (String(url).endsWith(`/albums/${album.id}`)) {
@@ -185,6 +219,53 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     ]);
     expect(await db.$count(tracks, eq(tracks.albumId, tracked.id))).toBe(10);
     expect(webhookCalls()).toHaveLength(0);
+  });
+
+  it.each(casualPlaybackCases)("shows $mode live without tracking", async (scenario) => {
+    const album = makeAlbum("casual", 1);
+    const next = casualPlayback(album, scenario);
+    const expected = {
+      isPlaying: true, isAlbumListening: false,
+      contextType: next.context?.type ?? null, shuffleState: Boolean(next.shuffle_state),
+    };
+    servePlayback(album);
+    await observe(next);
+    expect(await albumRow(album.id)).toBeUndefined();
+    await db.insert(albums).values({ title: album.name, slug: album.id, spotifyId: album.id, status: "listen_to" });
+    await observe(next);
+
+    expect(await albumRow(album.id)).toMatchObject({ status: "listen_to", listenCount: 0 });
+    expect(await db.select().from(playbackState)).toMatchObject([{ isPlaying: true, trackSpotifyId: next.item?.id }]);
+    expect(await db.select().from(appSettings).where(eq(appSettings.key, "live_playback")))
+      .toMatchObject([{ value: { ...expected, cursor: null } }]);
+    expect(await getNowPlaying(now)).toMatchObject(expected);
+    expect(await db.$count(jobs)).toBe(0);
+    expect(await db.$count(inProgressTracks)).toBe(0);
+    expect(await db.$count(listenEvents)).toBe(0);
+  });
+
+  it.each([
+    { elapsed: 35_500, completedListens: 1 },
+    { elapsed: 10_000, completedListens: 0 },
+  ])("credits the prior final track on autoplay only if it had time to finish ($elapsed ms)", async ({
+    elapsed, completedListens,
+  }) => {
+    const album = makeAlbum("album-ending", 1);
+    album.tracks[0].duration_ms = 60_000;
+    const autoplay = makeAlbum("autoplay", 1);
+    servePlayback(album);
+    await observe(current(album, 1, 25_000));
+    expect(await getNowPlaying(now)).toMatchObject({
+      isPlaying: true, isAlbumListening: true, contextType: "album", shuffleState: false,
+    });
+
+    expect(await observe({ ...current(autoplay, 1, 500), context: null }, elapsed))
+      .toEqual({ isPlaying: true, completedListens });
+    expect(await albumRow(album.id)).toMatchObject({ listenCount: completedListens });
+    expect(await albumRow(autoplay.id)).toBeUndefined();
+    expect(await getNowPlaying(now)).toMatchObject({
+      isPlaying: true, isAlbumListening: false, track: { spotifyTrackId: autoplay.tracks[0].id },
+    });
   });
 
   it("publishes at 9 of 10 tracks, records the event, clears progress, and sends one webhook", async () => {

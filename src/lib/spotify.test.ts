@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SpotifyClient, spotifyScopes, type SpotifyTokens } from "@/lib/spotify";
 
-const playbackPath = "https://api.spotify.com/v1/me/player/currently-playing?additional_types=track,episode";
+const playbackPath = "https://api.spotify.com/v1/me/player?additional_types=track,episode";
 const tokenPath = "https://accounts.spotify.com/api/token";
 const noContent = () => new Response(null, { status: 204 });
 
