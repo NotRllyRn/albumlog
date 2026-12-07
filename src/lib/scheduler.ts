@@ -5,12 +5,12 @@ import { runDailyArtistArtworkCheck } from "@/lib/enrichment/artist-artwork";
 import { refreshCanonicalGenres } from "@/lib/enrichment/canonical-genres";
 import { getAlbumGraphJson, refreshAlbumSimilarityGraph, similarityModes } from "@/lib/similarity";
 import { getSpotifyClient, isSpotifyError, type SpotifyClient } from "@/lib/spotify";
-import { pollSpotifyPlayback, syncSavedLibrary } from "@/lib/tracker";
+import { pollSpotifyPlayback, runDailySpotifyLibrarySync, runManualSpotifyLibrarySync } from "@/lib/tracker";
 
 const scheduler = globalThis as typeof globalThis & {
   albumlogSchedulerStarted?: boolean;
   albumlogSpotifyPoll?: ReturnType<typeof pollSpotifyPlayback>;
-  albumlogSpotifySync?: ReturnType<typeof syncSavedLibrary>;
+  albumlogSpotifySync?: ReturnType<typeof runManualSpotifyLibrarySync>;
   albumlogSpotifyLibraryQueue?: Promise<void>;
 };
 
@@ -31,7 +31,7 @@ export function runWithSpotifyLibrary<T>(action: (spotify: SpotifyClient) => Pro
 
 export function runSpotifyLibrarySync() {
   if (!scheduler.albumlogSpotifySync) {
-    scheduler.albumlogSpotifySync = runWithSpotifyLibrary((spotify) => syncSavedLibrary(getDatabase().db, spotify))
+    scheduler.albumlogSpotifySync = runWithSpotifyLibrary((spotify) => runManualSpotifyLibrarySync(getDatabase().db, spotify))
       .finally(() => { scheduler.albumlogSpotifySync = undefined; });
   }
   return scheduler.albumlogSpotifySync;
@@ -68,6 +68,7 @@ export function startScheduler() {
   startLoop("MusicBrainz genre refresh", () => refreshCanonicalGenres(getDatabase().db), 60 * 60_000);
   if (process.env.SPOTIFY_POLLING_ENABLED === "true") {
     startLoop("Spotify playback poll", runSpotifyPoll, 30_000);
-    startLoop("Spotify library sync", runSpotifyLibrarySync, 30 * 60_000);
+    startLoop("Spotify library sync", () => runWithSpotifyLibrary((spotify) =>
+      runDailySpotifyLibrarySync(getDatabase().db, spotify)), 60 * 60_000);
   }
 }

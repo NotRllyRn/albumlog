@@ -10,7 +10,7 @@ import { GET as spotifyCallback } from "@/app/api/admin/spotify/callback/route";
 import { queueMissingMetadataVectors, runCatalogJobs } from "@/lib/catalog-jobs";
 import { notifyAlbumPendingReview } from "@/lib/discord";
 import { getSpotifyClient, spotifyScopes, type SpotifyAlbum, type SpotifyPlayback } from "@/lib/spotify";
-import { isTrackComplete, pollSpotifyPlayback, syncSavedLibrary } from "@/lib/tracker";
+import { isTrackComplete, pollSpotifyPlayback, runDailySpotifyLibrarySync, runManualSpotifyLibrarySync, syncSavedLibrary } from "@/lib/tracker";
 
 const { admin, jar } = vi.hoisted(() => ({
   admin: { signedIn: true, sessionId: "session-a" },
@@ -382,13 +382,45 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     expect(added.metadataVec).toHaveLength(384);
     expect(await db.select().from(albumArtists)).toMatchObject([{ albumId: added.id }]);
 
-    await db.insert(jobs).values({ type: "enrich_album", status: "running", payload: { albumId: added.id } });
+    expect(await db.select().from(jobs)).toMatchObject([
+      { type: "enrich_album", status: "pending", payload: { albumId: added.id } },
+    ]);
+
+    await db.update(jobs).set({ status: "running" }).where(eq(jobs.type, "enrich_album"));
     servePlayback(queued);
     await observe(current(queued, 1, 90_000));
     expect(await albumRow(queued.id)).toMatchObject({ status: "in_progress" });
     expect(await db.select().from(jobs).orderBy(asc(jobs.type))).toMatchObject([
       { type: "embed_audio", status: "pending" }, { type: "enrich_album", status: "running" },
     ]);
+  });
+
+  it("runs one daily library scan and starts a fresh cooldown after a manual sync", async () => {
+    const dayMs = 24 * 60 * 60_000;
+    const getSavedAlbums = vi.fn().mockResolvedValue({ items: [], next: null, offset: 0 });
+    const spotify = { getSavedAlbums };
+
+    const results = await Promise.all([
+      runDailySpotifyLibrarySync(db, spotify),
+      runDailySpotifyLibrarySync(db, spotify),
+    ]);
+    expect(results).toContainEqual({ imported: 0 });
+    expect(results).toContain(undefined);
+    expect(getSavedAlbums).toHaveBeenCalledTimes(1);
+
+    now += dayMs - 1;
+    expect(await runDailySpotifyLibrarySync(db, spotify)).toBeUndefined();
+    expect(getSavedAlbums).toHaveBeenCalledTimes(1);
+    expect(await runManualSpotifyLibrarySync(db, spotify)).toEqual({ imported: 0 });
+    now += 1;
+    expect(await runDailySpotifyLibrarySync(db, spotify)).toBeUndefined();
+    expect(getSavedAlbums).toHaveBeenCalledTimes(2);
+
+    now += dayMs - 1;
+    getSavedAlbums.mockRejectedValueOnce(new Error("Spotify unavailable"));
+    await expect(runDailySpotifyLibrarySync(db, spotify)).rejects.toThrow("Spotify unavailable");
+    expect(await runDailySpotifyLibrarySync(db, spotify)).toEqual({ imported: 0 });
+    expect(getSavedAlbums).toHaveBeenCalledTimes(4);
   });
 
   it("backfills missing metadata vectors without duplicating active jobs", async () => {

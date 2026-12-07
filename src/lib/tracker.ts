@@ -14,6 +14,8 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 type Notifier = (notice: PendingReviewNotice) => Promise<void>;
 
 const livePlaybackKey = "live_playback";
+const spotifyLibrarySyncKey = "spotify_library_sync";
+const spotifyLibrarySyncIntervalMs = 24 * 60 * 60_000;
 const trackingAlbumFields = {
   id: albums.id,
   title: albums.title,
@@ -85,7 +87,7 @@ async function importAlbum(tx: Transaction, source: SpotifyAlbumSummary) {
 }
 
 async function queueListeningJobs(tx: Transaction, albumId: string, startListening: boolean) {
-  // The caller holds the album row lock shared with the Admin refresh action.
+  // The caller has inserted or locked the album row, serializing with Admin refresh.
   const types = startListening ? (["embed_audio", "enrich_album"] as const) : (["enrich_album"] as const);
   const active = await tx.select({ type: jobs.type }).from(jobs).where(and(
     inArray(jobs.type, types),
@@ -361,10 +363,45 @@ export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient
         const result = await importAlbum(tx, album);
         if (!result.inserted) return 0;
         await updateAlbumMetadataVector(tx, result.album.id);
+        await queueListeningJobs(tx, result.album.id, false);
         return 1;
       });
     }
     if (!page.next || !page.items.length) return { imported };
     offset = page.offset + page.items.length;
   }
+}
+
+export function runDailySpotifyLibrarySync(db: Database, spotify: Pick<SpotifyClient, "getSavedAlbums">) {
+  return db.transaction(async (tx) => {
+    const lock = await tx.execute<{ acquired: boolean }>(
+      sql`select pg_try_advisory_xact_lock(hashtext('albumlog:spotify-library-sync')) as acquired`,
+    );
+    if (!lock.rows[0]?.acquired) return;
+
+    const [last] = await tx.select({ value: appSettings.value }).from(appSettings)
+      .where(eq(appSettings.key, spotifyLibrarySyncKey));
+    if (typeof last?.value === "number" && Date.now() - last.value < spotifyLibrarySyncIntervalMs) return;
+
+    return syncAndRecordSpotifyLibrary(db, tx, spotify);
+  });
+}
+
+export function runManualSpotifyLibrarySync(db: Database, spotify: Pick<SpotifyClient, "getSavedAlbums">) {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('albumlog:spotify-library-sync'))`);
+    return syncAndRecordSpotifyLibrary(db, tx, spotify);
+  });
+}
+
+async function syncAndRecordSpotifyLibrary(
+  db: Database, tx: Transaction, spotify: Pick<SpotifyClient, "getSavedAlbums">,
+) {
+  // Commit each album independently so its enrichment can start during the scan.
+  const result = await syncSavedLibrary(db, spotify);
+  const value = Date.now();
+  await tx.insert(appSettings).values({ key: spotifyLibrarySyncKey, value }).onConflictDoUpdate({
+    target: appSettings.key, set: { value, updatedAt: new Date(value) },
+  });
+  return result;
 }
