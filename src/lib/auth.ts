@@ -185,7 +185,22 @@ function trustedOrigin(request: Request): string {
   return `${proto}://${host}`;
 }
 
-export function requireSameOrigin(request: Request, allowNavigation = false): Response | null {
+function publicAllowedOrigins(): Set<string> {
+  const raw = process.env.PUBLIC_ALLOWED_ORIGINS ?? "";
+  const origins = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    try {
+      origins.add(new URL(trimmed).origin);
+    } catch {
+      // Ignore malformed entries.
+    }
+  }
+  return origins;
+}
+
+export function requireSameOrigin(request: Request, allowNavigation = false, allowPublicOrigins = false): Response | null {
   const fetchSite = request.headers.get("sec-fetch-site");
   const origin = request.headers.get("origin");
   const expected = trustedOrigin(request);
@@ -195,7 +210,8 @@ export function requireSameOrigin(request: Request, allowNavigation = false): Re
   }
 
   if (origin) {
-    if (origin !== expected) {
+    const allowed = origin === expected || (allowPublicOrigins && publicAllowedOrigins().has(origin));
+    if (!allowed) {
       return adminJson({ error: "Origin is not allowed." }, 403);
     }
     return null;

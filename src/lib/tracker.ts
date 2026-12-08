@@ -306,11 +306,13 @@ async function completedAlbumTail(readTracks: ReadPlaybackTracks, previous: Play
 }
 
 function liveDetails(playback: SpotifyPlayback | null) {
-  const item = playback?.item;
+  const rawItem = playback?.item;
+  const suppressed = Boolean(playback?.device?.is_private_session) || (rawItem?.type === "track" && Boolean(rawItem.is_local));
+  const item = suppressed ? null : rawItem;
   const isTrack = item?.type === "track";
   return {
     isPlaying: Boolean(playback?.is_playing && item),
-    isAlbumListening: qualifiesForAlbumTracking(playback),
+    isAlbumListening: suppressed ? false : qualifiesForAlbumTracking(playback),
     contextType: stripNul(playback?.context?.type),
     shuffleState: Boolean(playback?.shuffle_state),
     itemType: item?.type ?? null,

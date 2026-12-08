@@ -123,6 +123,7 @@ const playbackTrack = playbackItem.extend({
 const playbackResponse = z.object({
   is_playing: z.boolean(),
   shuffle_state: z.boolean().optional(),
+  device: z.object({ is_private_session: z.boolean().optional() }).nullish(),
   context: z.object({ type: z.string().nullish(), uri: z.string().nullish() }).nullish(),
   progress_ms: playbackMilliseconds.nullable().default(null),
   item: z.discriminatedUnion("type", [

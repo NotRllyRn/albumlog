@@ -34,7 +34,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const blocked = requireSameOrigin(request) ?? requireJsonContentType(request);
+  const blocked = requireSameOrigin(request, false, true) ?? requireJsonContentType(request);
   if (blocked) return blocked;
 
   const body = await readBoundedJson(request);

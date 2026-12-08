@@ -153,6 +153,9 @@ export function getPublicAlbum(slug: string, visitorHash: string | null) {
     if (inProgress) {
       if (!(await getLinkedEditions(tx)).linkedLoggedIds.has(rows[0].id)) return null;
       Object.assign(rows[0], { reviewBody: null, notes: null, rating: null, favorite: false });
+    } else if (rows[0].status !== "reviewed") {
+      // Never expose unpublished draft review text or notes before an album is reviewed.
+      Object.assign(rows[0], { reviewBody: null, notes: null });
     }
     const [album] = await withAlbumTaxonomy(tx, rows);
     const tracklist = await tx.select({
