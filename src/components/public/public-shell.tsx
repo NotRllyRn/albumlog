@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { NowPlayingPill } from "@/components/public/now-playing";
+import { SiteMuteButton } from "@/components/public/site-audio";
 import { setTheme, useTheme } from "@/components/public/theme";
 import { VisitorRecap } from "@/components/public/visitor-recap";
 
@@ -93,6 +94,7 @@ export function PublicShell({ children }: { children: ReactNode }) {
           <nav className="site-nav" aria-label="Primary">{links}</nav>
           <div className="site-actions">
             <NowPlayingPill />
+            <SiteMuteButton className="icon-btn" />
             <ThemeToggle />
             <button
               ref={menuButton} type="button" className="icon-btn menu-btn" aria-label="Open menu"

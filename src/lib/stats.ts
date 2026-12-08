@@ -1,10 +1,11 @@
-import { and, asc, avg, count, countDistinct, desc, eq, gt, isNotNull, lte, sql, sum } from "drizzle-orm";
+import { and, asc, avg, count, countDistinct, desc, eq, gt, inArray, isNotNull, lte, sql, sum } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, appSettings, artists, genres, inProgressTracks, listenEvents, playbackState } from "@/db/schema";
+import { albumArtists, albumGenres, albums, appSettings, artists, genres, inProgressTracks, listenEvents, playbackState, tracks } from "@/db/schema";
 import type { Transaction } from "@/lib/enrichment/catalog";
 import { mediaUrl } from "@/lib/media-path";
+import { playablePreviewUrl } from "@/lib/preview-url";
 import {
   albumSummaryFields, publicArtistFields, publicGenreFields, publicListenedAlbum, withAlbumTaxonomy,
 } from "@/lib/public-albums";
@@ -101,6 +102,20 @@ export function getStats(year: z.infer<typeof statsYearInput>) {
   }, readOnly);
 }
 
+async function withRecapPreviews<T extends { id: string }>(tx: Transaction, items: T[]) {
+  const previews = new Map<string, { previewUrl: string; previewTrackTitle: string }>();
+  if (items.length) {
+    const rows = await tx.select({ albumId: tracks.albumId, title: tracks.title, url: tracks.previewUrl }).from(tracks)
+      .where(and(inArray(tracks.albumId, items.map(({ id }) => id)), isNotNull(tracks.previewUrl)))
+      .orderBy(desc(tracks.highlight), asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
+    for (const row of rows) {
+      const previewUrl = playablePreviewUrl(row.url);
+      if (previewUrl && !previews.has(row.albumId)) previews.set(row.albumId, { previewUrl, previewTrackTitle: row.title });
+    }
+  }
+  return items.map((item) => ({ ...item, ...(previews.get(item.id) ?? { previewUrl: null, previewTrackTitle: null }) }));
+}
+
 async function getArchiveSummary(tx: Transaction) {
   const totalAlbums = await tx.$count(albums, publicListenedAlbum);
   const [{ totalArtists }] = await tx.select({ totalArtists: countDistinct(albumArtists.artistId) })
@@ -111,7 +126,7 @@ async function getArchiveSummary(tx: Transaction) {
     .orderBy(desc(count()), asc(genres.name), asc(genres.id)).limit(topLimit);
   const favorites = await tx.select(albumSummaryFields).from(albums).where(and(publicListenedAlbum, eq(albums.favorite, true)))
     .orderBy(sql`${albums.rating} desc nulls last`, sql`${albums.lastListenedAt} desc nulls last`, asc(albums.id));
-  const favoriteAlbums = await withAlbumTaxonomy(tx, favorites);
+  const favoriteAlbums = await withRecapPreviews(tx, await withAlbumTaxonomy(tx, favorites));
 
   return { totalAlbums, totalArtists, topGenres, favoriteAlbums };
 }
@@ -141,7 +156,7 @@ export function getRecap(since: Date | null, now = new Date()) {
       .leftJoin(listenEvents, eq(listenEvents.albumId, albums.id)).where(publicListenedAlbum)
       .groupBy(albums.id).having(and(gt(firstListen, since), lte(firstListen, now)))
       .orderBy(desc(firstListen), asc(albums.id));
-    const newAlbums = await withAlbumTaxonomy(tx, rows);
+    const newAlbums = await withRecapPreviews(tx, await withAlbumTaxonomy(tx, rows));
     return {
       since, daysSince, hasNewActivity: newListenCount > 0 || newAlbums.length > 0,
       newAlbums, newListenCount, topGenre: topGenre ?? null, archiveSummary,
@@ -153,6 +168,7 @@ const playbackDetails = z.object({
   itemType: z.enum(["track", "episode"]).default("track"),
   trackTitle: z.string().min(1),
   trackSpotifyId: z.string().nullable(),
+  linkedTrackSpotifyId: z.string().nullish(),
   artistName: z.string().nullish(),
   albumTitle: z.string().nullish(),
   coverUrl: z.string().nullish(),
@@ -183,7 +199,15 @@ export async function getNowPlaying(now = Date.now()) {
   const { trackSpotifyId, positionMs, durationMs } = row.state;
   if (!live.success || live.data.trackSpotifyId !== trackSpotifyId) return idle;
 
-  const { itemType, trackTitle, artistName, albumTitle, coverUrl, spotifyUrl, previewUrl, isAlbumListening, contextType, shuffleState } = live.data;
+  const { itemType, trackTitle, artistName, albumTitle, coverUrl, spotifyUrl, isAlbumListening, contextType, shuffleState } = live.data;
+  let previewUrl = playablePreviewUrl(live.data.previewUrl);
+  const catalogTrackId = live.data.linkedTrackSpotifyId ?? trackSpotifyId;
+  if (!previewUrl && itemType === "track" && row.state.albumId && catalogTrackId) {
+    const candidates = await db.select({ url: tracks.previewUrl }).from(tracks)
+      .where(and(eq(tracks.albumId, row.state.albumId), eq(tracks.spotifyId, catalogTrackId), isNotNull(tracks.previewUrl)))
+      .orderBy(asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
+    previewUrl = candidates.map(({ url }) => playablePreviewUrl(url)).find(Boolean) ?? null;
+  }
   return {
     isPlaying: true, isAlbumListening, contextType: contextType ?? null, shuffleState, updatedAt,
     track: {
@@ -193,7 +217,7 @@ export async function getNowPlaying(now = Date.now()) {
       coverUrl: mediaUrl(row.album?.coverPath) ?? row.album?.coverUrl ?? coverUrl ?? null,
       spotifyTrackId: trackSpotifyId,
       spotifyUrl: spotifyUrl ?? (trackSpotifyId ? `https://open.spotify.com/${itemType}/${encodeURIComponent(trackSpotifyId)}` : null),
-      positionMs, durationMs, previewUrl: previewUrl ?? null,
+      positionMs, durationMs, previewUrl,
     },
   };
 }

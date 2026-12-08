@@ -103,21 +103,9 @@
   & .np-bar { height: 4px; border-radius: 4px; background: var(--line-strong); overflow: hidden; & i { display: block; height: 100%; background: var(--accent); border-radius: 4px; transition: width 900ms linear; } }
   & .np-times { display: flex; justify-content: space-between; margin-top: 5px; font-size: 0.7rem; color: var(--ink-3); }
   & .np-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 14px; }
-  & .np-tune-btn[aria-pressed="true"]:disabled { opacity: 1; background: var(--ink); color: var(--paper); }
   & .np-notes { margin-left: 4px; }
   & .np-tune-note:empty { display: none; }
   & .np-tune-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; font-size: 0.68rem; color: var(--ink-3); }
-  & .np-source {
-    display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; font-weight: 600;
-    background: var(--queued-soft); color: var(--queued);
-    &[data-mode="preview"] { background: var(--pending-soft); color: var(--pending); }
-    &[data-mode="unavailable"] { background: var(--paper-raised); color: var(--ink-3); }
-  }
-  & .np-embed {
-    margin-top: 10px; max-width: 560px; animation: fade-in 300ms ease;
-    & iframe { display: block; width: 100%; height: 152px; border: 0; border-radius: 12px; background: var(--paper-raised); }
-  }
-  & .np-alt { margin-top: 6px; }
 
   /* ---------- Ledger ---------- */
   & .st-ledger { margin-top: 26px; }
@@ -424,7 +412,7 @@
 @media (prefers-reduced-motion: reduce) {
   .public-theme {
     & .rc-bars i[data-state="run"] { animation-name: none !important; transform: scaleX(0.5); }
-    & .rc-pause { display: none; }
+    & .rc-story:not([data-audio]) .rc-pause { display: none; }
     & .rc-spin, & .np-pill-dot, & .np-dot { animation: none !important; }
   }
 }

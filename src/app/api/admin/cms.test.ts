@@ -10,6 +10,7 @@ import { getDatabase } from "@/db";
 import { albums, artists, externalDiscoveryCache, genres, jobs } from "@/db/schema";
 import { albumPatch, toAlbumDraft } from "@/components/admin/album-draft";
 import type { AlbumDetail } from "@/lib/admin-cms";
+import { patchAlbumInput } from "@/lib/cms-input";
 import { applyProviderUpdate } from "@/lib/field-locks";
 import { maxImageBytes } from "@/lib/media";
 import { normalizeYouTubeUrl } from "@/lib/youtube";
@@ -59,6 +60,15 @@ afterEach(() => {
 });
 
 describe("CMS route guards and input validation", () => {
+  it("accepts local track previews and rejects malformed local paths", () => {
+    const id = randomUUID();
+    const parse = (previewUrl: string) => patchAlbumInput.safeParse({
+      tracks: [{ id, title: "Track", trackNumber: 1, previewUrl }],
+    });
+    expect(parse(`/api/previews/${id}.webm`).success).toBe(true);
+    expect(parse(`/api/previews/../${id}.webm`).success).toBe(false);
+  });
+
   it("guards every CMS route when signed out", async () => {
     const id = context(randomUUID());
     const get = request("GET", "/albums");

@@ -315,6 +315,7 @@ function liveDetails(playback: SpotifyPlayback | null) {
     shuffleState: Boolean(playback?.shuffle_state),
     itemType: item?.type ?? null,
     trackSpotifyId: stripNul(item?.id),
+    linkedTrackSpotifyId: stripNul(isTrack ? item.linked_from?.id : null),
     trackTitle: stripNul(item?.name),
     albumTitle: stripNul(isTrack ? item.album?.name : item?.show?.name),
     artistName: stripNul(isTrack ? item.artists.map((artist) => artist.name).join(", ") : item?.show?.publisher),

@@ -4,6 +4,7 @@ import { albumStatus, releaseType } from "@/db/schema";
 import { isRecordId } from "@/lib/admin-dashboard";
 import { albumProviderFields, artistProviderFields } from "@/lib/field-locks";
 import { isMediaPath } from "@/lib/media-path";
+import { isLocalPreviewUrl } from "@/lib/preview-url";
 
 const text = z.string().refine((value) => !value.includes("\u0000"), "NUL characters are not allowed.");
 const title = text.trim().min(1).max(500);
@@ -41,7 +42,7 @@ const track = z.strictObject({
   durationMs: nonnegative.nullable().optional(),
   explicit: z.boolean().optional(),
   spotifyId: externalId.optional(),
-  previewUrl: url.optional(),
+  previewUrl: z.union([url, text.refine(isLocalPreviewUrl)]).optional(),
   highlight: z.boolean().optional(),
 });
 

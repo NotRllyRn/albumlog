@@ -1,3 +1,5 @@
+import { isLocalPreviewUrl } from "@/lib/preview-url";
+
 export const albumProviderFields = [
   "title", "releaseType", "releaseDate", "releaseYear", "explicit", "totalTracks", "lengthMs",
   "coverUrl", "coverPath", "artists", "genres", "tracks", "spotifyUrl", "lastfmUrl", "lastfmPlaycount", "mbid", "discogsId", "appleMusicId",
@@ -61,6 +63,7 @@ type ProviderTrack = {
   discNumber?: number;
   trackNumber?: number;
   highlight?: boolean;
+  previewUrl?: string | null;
 };
 
 function isTrackList(value: unknown): value is ProviderTrack[] {
@@ -108,7 +111,10 @@ function mergeTracks(existing: ProviderTrack[], incoming: ProviderTrack[]) {
 
   return incoming.map((track, index) => {
     const old = matches.get(index);
-    return { ...track, ...(old?.id && { id: old.id }), highlight: old?.highlight ?? false };
+    return {
+      ...track, ...(old?.id && { id: old.id }), highlight: old?.highlight ?? false,
+      ...(isLocalPreviewUrl(old?.previewUrl) && { previewUrl: old.previewUrl }),
+    };
   });
 }
 

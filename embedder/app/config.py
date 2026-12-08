@@ -33,6 +33,7 @@ class Settings:
     port: int = 8100
     niceness: int = 10
     model_cache_dir: Path = Path("/cache/models")
+    previews_dir: Path = Path("/data/previews")
     enable_ytdlp_fallback: bool = True
     ytdlp_timeout_seconds: int = 90
     ytdlp_max_seconds: int = 240
@@ -52,6 +53,7 @@ class Settings:
             port=_integer("EMBEDDER_PORT", 8100, 65535),
             niceness=_integer("NICENESS", 10, 19),
             model_cache_dir=Path(os.getenv("MODEL_CACHE_DIR", "/cache/models")),
+            previews_dir=Path(os.getenv("PREVIEWS_DIR", "/data/previews")),
             enable_ytdlp_fallback=_boolean("ENABLE_YTDLP_FALLBACK", True),
             ytdlp_timeout_seconds=_integer("YTDLP_TIMEOUT_SECONDS", 90),
             ytdlp_max_seconds=_integer("YTDLP_MAX_SECONDS", 240, 900),

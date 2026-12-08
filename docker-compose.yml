@@ -23,6 +23,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-albumlog}:${POSTGRES_PASSWORD:-albumlog}@postgres:5432/${POSTGRES_DB:-albumlog}}
       MEDIA_DIR: /data/media
+      PREVIEWS_DIR: /data/previews
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-}
@@ -45,6 +46,13 @@ services:
       - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-3000}:3000"
     volumes:
       - media:/data/media
+      - type: volume
+        source: previews
+        target: /data/previews
+        read_only: true
+        volume:
+          # The embedder image supplies ownership when Docker initializes the volume.
+          nocopy: true
     depends_on:
       postgres:
         condition: service_healthy
@@ -58,10 +66,13 @@ services:
       MKL_NUM_THREADS: "2"
       EMBEDDER_PORT: "8100"
       MODEL_CACHE_DIR: /cache/models
+      PREVIEWS_DIR: /data/previews
     volumes:
       - embedder_cache:/cache/models
+      - previews:/data/previews
 
 volumes:
   pgdata:
   media:
+  previews:
   embedder_cache:

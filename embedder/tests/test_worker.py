@@ -22,7 +22,8 @@ def queue(monkeypatch):
     job = {"id": uuid4(), "payload": {"albumId": str(album_id)}, "attempts": 1}
     results = {
         worker.CLAIM_JOB: job,
-        worker.FETCH_ALBUM: {"title": "Album", "artist": "Artist", "audio_source_url": None},
+        worker.FETCH_ALBUM: {"title": "Album", "artist": "Artist", "audio_source_url": None,
+                             "status": "listen_to", "hidden": False},
         worker.LOCK_AUDIO_SOURCE: {"audio_source_url": None},
     }
 
@@ -49,7 +50,7 @@ def test_claim_and_complete_audio_job(queue):
     consumer, conn, statements, _, job, album_id = queue
     assert consumer.process_next()
     statements_by_sql = dict(statements)
-    assert "FOR UPDATE SKIP LOCKED" in worker.CLAIM_JOB
+    assert "FOR UPDATE OF jobs SKIP LOCKED" in worker.CLAIM_JOB
     assert "type = 'embed_audio'" in worker.CLAIM_JOB
     assert "run_after <= now()" in worker.CLAIM_JOB
     assert statements_by_sql[worker.CLAIM_JOB] == (3,)
@@ -58,12 +59,31 @@ def test_claim_and_complete_audio_job(queue):
     assert previews.fetch_previews.call_args.args[1:] == ("Album", "Artist", ["Track 1", "Track 2"], 5)
     assert previews.fetch_previews.call_args.kwargs == {
         "settings": consumer.settings, "provider_cooldown_until": consumer._provider_cooldown_until,
+        "album_catalogs": None,
     }
     assert statements_by_sql[worker.COMPLETE_JOB] == (job["id"], 1)
     saved = statements_by_sql[worker.SAVE_VECTORS]
     assert [vector.count("1.0") for vector in saved[:2]] == [1280, 512]
     assert saved[2] == album_id
     assert conn.transaction.call_count == 2
+
+
+@pytest.mark.parametrize("status,hidden,stores", [
+    ("reviewed", False, True), ("pending_review", False, True), ("in_progress", False, True),
+    ("reviewed", True, False), ("listen_to", False, False),
+])
+def test_only_logged_visible_albums_store_previews(queue, monkeypatch, status, hidden, stores):
+    consumer, conn, _, results, _, album_id = queue
+    results[worker.FETCH_ALBUM].update(status=status, hidden=hidden)
+    save = AsyncMock()
+    monkeypatch.setattr(consumer, "_save_previews", save)
+
+    assert consumer.process_next()
+    consumer.models.embed_album_with_genres.assert_called_once_with([b"clip"])
+    if stores:
+        save.assert_awaited_once_with(conn, album_id, results[worker.FETCH_ALBUM], {})
+    else:
+        save.assert_not_awaited()
 
 
 @pytest.mark.parametrize("attempt,status,delay", [(1, "pending", 30), (2, "pending", 60), (3, "failed", 0)])
@@ -238,6 +258,34 @@ def postgres_url():
     if not url:
         pytest.skip("Requires migrated PostgreSQL")
     return url
+
+
+@pytest.mark.parametrize("tracklist_ready", [True, False])
+def test_claim_waits_for_enrichment_when_a_logged_album_has_no_tracks(postgres_url, tracklist_ready):
+    with psycopg.connect(postgres_url, row_factory=dict_row) as conn, conn.transaction(force_rollback=True):
+        def add_album(status):
+            return conn.execute("INSERT INTO albums (slug, title, status) VALUES (%s, 'Album', %s) RETURNING id",
+                                (str(uuid4()), status)).fetchone()["id"]
+
+        def add_job(album_id, job_type):
+            return conn.execute(
+                "INSERT INTO jobs (type, payload) VALUES (%s, jsonb_build_object('albumId', %s::text)) RETURNING id",
+                (job_type, album_id),
+            ).fetchone()["id"]
+
+        logged, queued = add_album("in_progress"), add_album("listen_to")
+        logged_audio = add_job(logged, "embed_audio")
+        logged_enrichment = add_job(logged, "enrich_album")
+        queued_audio = add_job(queued, "embed_audio")
+        add_job(queued, "enrich_album")
+
+        assert conn.execute(worker.CLAIM_JOB, (3,)).fetchone()["id"] == queued_audio
+        assert conn.execute(worker.CLAIM_JOB, (3,)).fetchone() is None
+        if tracklist_ready:
+            conn.execute("INSERT INTO tracks (album_id, title, track_number) VALUES (%s, 'Track', 1)", (logged,))
+        else:
+            conn.execute("UPDATE jobs SET status = 'failed' WHERE id = %s", (logged_enrichment,))
+        assert conn.execute(worker.CLAIM_JOB, (3,)).fetchone()["id"] == logged_audio
 
 
 def test_fetch_album_prefers_primary_credit(postgres_url):

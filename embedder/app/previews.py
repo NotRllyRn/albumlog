@@ -44,6 +44,16 @@ class Song(NamedTuple):
     url: object
 
 
+class CatalogTrack(NamedTuple):
+    title: str
+    url: str
+    disc_number: int | None
+    track_number: int | None
+
+
+AlbumCatalogs = dict[tuple[str, str | None], list[CatalogTrack]]
+
+
 class PreviewCatalogUnavailable(RuntimeError):
     def __init__(self, retry_after: int, detail: str = ""):
         message = "Preview providers temporarily unavailable"
@@ -341,7 +351,7 @@ def _pick_best_release(results: list[dict], title_field: str, get_artist, title:
     return best
 
 
-async def _itunes_tracks(itunes: _ITunesRequests, title: str, artist: str, country: str) -> list[tuple[str, str]]:
+async def _itunes_tracks(itunes: _ITunesRequests, title: str, artist: str, country: str) -> list[CatalogTrack]:
     seen_releases = set()
     for query in _search_queries(title, artist):
         results = (await itunes.request(
@@ -363,11 +373,12 @@ async def _itunes_tracks(itunes: _ITunesRequests, title: str, artist: str, count
             key=lambda song: (song.get("discNumber", 1), song.get("trackNumber", 0)),
         )
         if usable:
-            return [(song["trackName"], song["previewUrl"]) for song in usable]
+            return [CatalogTrack(song["trackName"], song["previewUrl"], song.get("discNumber", 1),
+                                 song.get("trackNumber")) for song in usable]
     return []
 
 
-async def _deezer_tracks(client: httpx.AsyncClient, title: str, artist: str) -> list[tuple[str, str]]:
+async def _deezer_tracks(client: httpx.AsyncClient, title: str, artist: str) -> list[CatalogTrack]:
     for query in _search_queries(title, artist):
         results = (await _json(
             client, f"{DEEZER}/search/album", q=query, limit=25,
@@ -383,7 +394,8 @@ async def _deezer_tracks(client: httpx.AsyncClient, title: str, artist: str) -> 
                 client, f"{DEEZER}/album/{int(release['id'])}/tracks",
                 limit=100, index=len(tracks),
             )
-            tracks.extend((song["title"], song.get("preview", "")) for song in page["data"])
+            tracks.extend(CatalogTrack(song["title"], song.get("preview", ""), song.get("disk_number", 1),
+                                       song.get("track_position")) for song in page["data"])
             total = page.get("total")
             if not page["data"] or (isinstance(total, int) and len(tracks) >= total):
                 break
@@ -399,6 +411,21 @@ async def _catalog(fetch, *args) -> list:
             raise
         log.warning("Preview provider %s failed: %s", fetch.__name__, exc)
         return []
+
+
+def _album_stages(client: httpx.AsyncClient, itunes: _ITunesRequests, title: str, artist: str):
+    return (
+        (ITUNES, "US", _itunes_tracks, (itunes, title, artist, "US")),
+        (ITUNES, "JP", _itunes_tracks, (itunes, title, artist, "JP")),
+        (DEEZER, None, _deezer_tracks, (client, title, artist)),
+    )
+
+
+async def _album_catalog(catalogs: AlbumCatalogs, provider: str, country: str | None, fetch, args) -> list[CatalogTrack]:
+    key = provider, country
+    if key not in catalogs:
+        catalogs[key] = await _catalog(fetch, *args)
+    return catalogs[key]
 
 
 async def _itunes_songs(itunes: _ITunesRequests, query: str, country: str) -> list[Song]:
@@ -495,9 +522,9 @@ async def _kill_and_reap(spawn: asyncio.Task[asyncio.subprocess.Process]) -> Non
     await process.communicate()
 
 
-async def _run_process(*args: str, stdout: int, stderr: int) -> bytes | None:
+async def _run_process(*args: str, stdout: int, stderr: int, stdin=asyncio.subprocess.DEVNULL) -> bytes | None:
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-        *args, stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True,
+        *args, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True,
     ))
     try:
         process = await asyncio.shield(spawn)
@@ -536,10 +563,10 @@ async def _decode(path: Path, seconds: int = PREVIEW_SECONDS) -> bytes:
 
 
 def _album_candidates(
-    catalog: list[tuple[str, str]], tracks: list[str], sampled: set[str], limit: int,
+    catalog: list[CatalogTrack], tracks: list[str], sampled: set[str], limit: int,
 ) -> list[tuple[str, str]]:
     urls = {}
-    for name, url in catalog:
+    for name, url, *_ in catalog:
         if isinstance(name, str) and _usable_preview_url(url):
             urls.setdefault(_track_key(name), url)
     ordered = dict.fromkeys(_track_key(track) for track in tracks)
@@ -730,6 +757,7 @@ async def _youtube_clip(title: str, artist: str, tracks: list[str], settings: Se
 async def fetch_previews(
     client: httpx.AsyncClient, title: str, artist: str | None, tracks: list[str], limit: int,
     *, settings: Settings | None = None, provider_cooldown_until: dict[str, float] | None = None,
+    album_catalogs: AlbumCatalogs | None = None,
 ) -> list[bytes]:
     if limit <= 0:
         return []
@@ -738,12 +766,9 @@ async def fetch_previews(
     seen_urls = set()
     sampled = set()
     itunes = _ITunesRequests(client)
-    album_stages = (
-        (ITUNES, "US", _itunes_tracks, (itunes, title, artist, "US")),
-        (ITUNES, "JP", _itunes_tracks, (itunes, title, artist, "JP")),
-        (DEEZER, None, _deezer_tracks, (client, title, artist)),
-    )
+    album_stages = _album_stages(client, itunes, title, artist)
     stages = album_stages + ((ITUNES, None, None, ()), (DEEZER, None, None, ()))
+    catalogs = {} if album_catalogs is None else album_catalogs
     cooldowns = {} if provider_cooldown_until is None else provider_cooldown_until
     blocked_providers = set()
     itunes_album_attempts = 0
@@ -801,7 +826,7 @@ async def fetch_previews(
             try:
                 async with asyncio.timeout(timeout):
                     if fetch:
-                        catalog = await _catalog(fetch, *args)
+                        catalog = await _album_catalog(catalogs, provider, country, fetch, args)
                         candidates = _album_candidates(catalog, tracks, sampled, limit - len(clips))
                         for track, url in candidates:
                             # Reserve an attempt for Japan until the US storefront yields audio.

@@ -387,12 +387,14 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     expect(fetch.mock.calls.some(([url]) => new URL(url).hostname === "api.discogs.com")).toBe(discogsCalled);
   });
 
-  it("hydrates Spotify tracks and IDs, preserves highlights and locks, and refreshes metadata vectors", async () => {
+  it("hydrates Spotify tracks and IDs, preserves highlights, previews and locks, and refreshes metadata vectors", async () => {
     const spotifyId = "6jaL3NSaRM2b2shvafGB1w";
     const { db, album, artist } = await seedAlbum({ spotifyId, discogsId: "manual-discogs", appleMusicId: "manual-apple",
       lockedFields: { discogsId: true, releaseDate: true }, releaseDate: "1984" });
+    const trackId = randomUUID();
+    const previewUrl = `/api/previews/${trackId}.webm`;
     const [highlight] = await db.insert(tracks).values({
-      title: "Album track", trackNumber: 1, highlight: true, albumId: album.id,
+      id: trackId, title: "Album track", trackNumber: 1, highlight: true, albumId: album.id, previewUrl,
     }).returning();
     vi.stubEnv("SPOTIFY_ACCESS_TOKEN", "catalog-token");
     vi.stubEnv("DISCOGS_TOKEN", "discogs-test");
@@ -428,7 +430,9 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
       spotifyUrl: `https://open.spotify.com/album/${spotifyId}`, metadataVec: expect.any(Array),
     });
     const storedTrack = () => db.select().from(tracks).where(eq(tracks.albumId, album.id));
-    expect(await storedTrack()).toMatchObject([{ id: highlight.id, highlight: true, spotifyId: "canonical-id", title: trackTitle }]);
+    expect(await storedTrack()).toMatchObject([{
+      id: highlight.id, highlight: true, spotifyId: "canonical-id", title: trackTitle, previewUrl,
+    }]);
 
     await db.update(albums).set({ lockedFields: { tracks: true } }).where(eq(albums.id, album.id));
     trackTitle = "Provider renamed the track";

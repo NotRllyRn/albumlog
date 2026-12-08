@@ -590,6 +590,11 @@ html.has-dialog { overflow: hidden; }
     &:hover { background: var(--paper-sunk); }
   }
   & .track-num { font: 500 0.76rem var(--mono); color: var(--ink-3); text-align: right; font-variant-numeric: tabular-nums; }
+  & .tracklist[data-previews] .track { grid-template-columns: 28px 22px minmax(0, 1fr) 32px 6ch; column-gap: 6px; }
+  & .track-preview {
+    display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; color: var(--ink-2);
+    &:hover, &:focus-visible, &[data-active] { background: var(--paper-raised); color: var(--accent); }
+  }
   & .track-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
   & .track-explicit { margin-left: 6px; padding: 0 4px; border-radius: 3px; background: var(--ink-3); color: var(--paper); font: 600 0.62rem/1.5 var(--mono); vertical-align: 1px; }
   & .track-icons { display: grid; grid-template-columns: repeat(2, 13px); gap: 6px; color: var(--accent); }
@@ -720,6 +725,16 @@ html.has-dialog { overflow: hidden; }
     & .rating-value { font-size: 3.25rem; }
     & .track { grid-template-columns: 20px minmax(0, 1fr) 32px 6ch; gap: 8px; padding: 3px 6px; }
     & .history-item { flex-direction: column; gap: 1px; }
+  }
+}
+
+@media (max-width: 359px) {
+  .public-theme {
+    & .site-header-inner { gap: 6px; padding-inline: 12px; }
+    & .site-header-inner .wordmark { gap: 6px; font-size: 1.3rem; }
+    & .site-header-inner .np-pill { width: 44px; padding: 0; justify-content: center; }
+    & .np-pill-live { display: none; }
+    & .site-actions { gap: 4px; }
   }
 }
 

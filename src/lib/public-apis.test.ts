@@ -406,7 +406,16 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
   });
 
   it("builds a first-visit recap and counts returning-visitor relistens separately from new albums", async () => {
-    await seed();
+    const { pending, reviewed } = await seed();
+    const highlightId = randomUUID();
+    const highlightPreview = `/api/previews/${highlightId}.webm`;
+    await db.insert(tracks).values([
+      { albumId: pending.id, title: "First track", trackNumber: 1, previewUrl: "https://example.test/first.mp3" },
+      { albumId: pending.id, title: "Highlight without audio", trackNumber: 2, highlight: true },
+      { id: highlightId, albumId: pending.id, title: "Highlight", trackNumber: 3, highlight: true, previewUrl: highlightPreview },
+      { albumId: reviewed.id, title: "Airbag", trackNumber: 1, previewUrl: "https://example.test/airbag.mp3" },
+      { albumId: reviewed.id, title: "Highlight with invalid audio", trackNumber: 2, highlight: true, previewUrl: "/api/media/a.mp3" },
+    ]);
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2025-03-04T00:00:00Z"));
     try {
@@ -414,12 +423,13 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
       expect(archive).toMatchObject({
         since: null, daysSince: 0, hasNewActivity: false, newAlbums: [], newListenCount: 0,
         archiveSummary: { totalAlbums: 2, totalArtists: 2, topGenres: [{ slug: "electronic" }, { slug: "alt-rock" }],
-          favoriteAlbums: [{ slug: "ok-computer" }] },
+          favoriteAlbums: [{ slug: "ok-computer", previewUrl: "https://example.test/airbag.mp3", previewTrackTitle: "Airbag" }] },
       });
       const returning = await (await recap(request("/recap?since=2025-02-01T00:00:00Z"))).json();
       expect(returning).toMatchObject({
         since: "2025-02-01T00:00:00.000Z", daysSince: 31, hasNewActivity: true,
-        newAlbums: [{ slug: "new-ep" }], newListenCount: 2, topGenre: { slug: "electronic", listenCount: 2 },
+        newAlbums: [{ slug: "new-ep", previewUrl: highlightPreview, previewTrackTitle: "Highlight" }],
+        newListenCount: 2, topGenre: { slug: "electronic", listenCount: 2 },
       });
       expect(await (await recap(request("/recap?since=2025-03-02T00:00:00Z"))).json()).toMatchObject({
         daysSince: 2, hasNewActivity: false, newAlbums: [], newListenCount: 0, topGenre: null,
@@ -427,6 +437,19 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("falls back to the matched catalog track's local preview for relinked live playback", async () => {
+    const { reviewed } = await seed();
+    const id = randomUUID();
+    const previewUrl = `/api/previews/${id}.webm`;
+    await db.insert(tracks).values({ id, title: "Airbag", albumId: reviewed.id, trackNumber: 1,
+      spotifyId: "canonical-id", previewUrl });
+    await db.insert(playbackState).values({ albumId: reviewed.id, trackSpotifyId: "playing-id", isPlaying: true });
+    await db.insert(appSettings).values({ key: "live_playback", value: {
+      trackSpotifyId: "playing-id", linkedTrackSpotifyId: "canonical-id", trackTitle: "Airbag", previewUrl: null,
+    } });
+    expect(await (await nowPlaying()).json()).toMatchObject({ isPlaying: true, track: { previewUrl } });
   });
 
   it("returns active linked playback and suppresses paused, stale and hidden playback", async () => {

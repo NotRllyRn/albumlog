@@ -1,15 +1,17 @@
 "use client";
 
-import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Star, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Pause, Play, Star, X } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 
 import { CoverArt, VinylDisc } from "@/components/public/cover-art";
 import { LikeButton } from "@/components/public/like-button";
+import { SiteMuteButton, useSiteAudio, useSiteAudioSnapshot } from "@/components/public/site-audio";
 import { useReducedMotion } from "@/components/public/theme";
 import type { AlbumDetailData, CatalogAlbum } from "@/components/public/types";
 import { formatDate, formatDuration, formatRating, releaseTypeLabels } from "@/lib/catalog-filters";
+import { albumPreviewQueue, firstAlbumPreview, isAudioPlaying, type AudioClip } from "@/lib/site-audio";
 
 const restSheen = { x: 32, y: 26 };
 
@@ -148,37 +150,57 @@ function Section({ title, meta, children }: { title: string; meta?: ReactNode; c
   );
 }
 
-function Tracklist({ tracks }: { tracks: AlbumDetailData["tracks"] }) {
+function Tracklist({ tracks, queue, owner }: { tracks: AlbumDetailData["tracks"]; queue: AudioClip[]; owner: string }) {
+  const controller = useSiteAudio();
+  const audio = useSiteAudioSnapshot();
+  const selected = audio.owner === owner ? audio.clip?.id : null;
+  const failed = audio.owner === owner && audio.status === "error";
+  const previews = new Map(queue.map((clip) => [clip.id, clip]));
   const discs = Map.groupBy(tracks, (track) => track.discNumber);
-  return [...discs].map(([disc, discTracks]) => (
+
+  return <>{[...discs].map(([disc, discTracks]) => (
     <div key={disc}>
       {discs.size > 1 && <p className="disc-label">Disc {disc}</p>}
-      <ol className="tracklist">
-        {discTracks.map((track) => (
-          <li key={track.id} className="track">
-            <span className="track-num">{String(track.trackNumber).padStart(2, "0")}</span>
-            <span className="track-name">
-              {track.title}
-              {track.explicit && <span className="track-explicit" title="Explicit">E</span>}
-            </span>
-            <span className="track-icons">
-              {track.spotifyLiked && (
-                <span className="track-heart" role="img" aria-label="Liked on Spotify" title="Liked on Spotify">
-                  <Heart size={13} fill="currentColor" aria-hidden="true" />
-                </span>
-              )}
-              {track.highlight && (
-                <span className="track-star" role="img" aria-label="Highlighted track" title="Highlighted track">
-                  <Star size={13} fill="currentColor" aria-hidden="true" />
-                </span>
-              )}
-            </span>
-            <span className="track-dur">{formatDuration(track.durationMs)}</span>
-          </li>
-        ))}
+      <ol className="tracklist" data-previews={queue.length ? true : undefined}>
+        {discTracks.map((track) => {
+          const clip = previews.get(track.id);
+          const active = selected === track.id;
+          const playing = active && isAudioPlaying(audio.status);
+          return (
+            <li key={track.id} className="track">
+              {queue.length > 0 && (clip ? (
+                <button type="button" className="track-preview" data-active={active || undefined}
+                  onClick={() => playing ? controller.pause(owner) : controller.play(owner, clip, queue)}
+                  aria-label={`${playing ? "Pause" : "Play"} preview of ${track.title}`}>
+                  {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+                </button>
+              ) : <span />)}
+              <span className="track-num">{String(track.trackNumber).padStart(2, "0")}</span>
+              <span className="track-name">
+                {track.title}
+                {track.explicit && <span className="track-explicit" title="Explicit">E</span>}
+              </span>
+              <span className="track-icons">
+                {track.spotifyLiked && (
+                  <span className="track-heart" role="img" aria-label="Liked on Spotify" title="Liked on Spotify">
+                    <Heart size={13} fill="currentColor" aria-hidden="true" />
+                  </span>
+                )}
+                {track.highlight && (
+                  <span className="track-star" role="img" aria-label="Highlighted track" title="Highlighted track">
+                    <Star size={13} fill="currentColor" aria-hidden="true" />
+                  </span>
+                )}
+              </span>
+              <span className="track-dur">{formatDuration(track.durationMs)}</span>
+            </li>
+          );
+        })}
       </ol>
     </div>
-  ));
+  ))}
+    <p className={failed ? "section-meta" : "sr-only"} role="status">{failed && "The preview couldn’t play."}</p>
+  </>;
 }
 
 function History({ events }: { events: AlbumDetailData["listenEvents"] }) {
@@ -236,6 +258,21 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
   // (and with it the dialog's arrow keys) survives the swap.
   const [pulledId, setPulledId] = useState<string | null>(null);
   const pulled = pulledId === album.id;
+  const owner = `${useId()}-${album.id}`;
+  const controller = useSiteAudio();
+  const tracks = detail?.tracks;
+  const queue = useMemo(() => albumPreviewQueue(tracks ?? []), [tracks]);
+
+  useEffect(() => {
+    controller.claim(owner);
+    return () => controller.release(owner);
+  }, [controller, owner]);
+
+  useEffect(() => {
+    const start = firstAlbumPreview(queue);
+    const current = controller.getSnapshot();
+    if (start && current.owner === owner && !current.clip) controller.play(owner, start, queue);
+  }, [controller, owner, queue]);
 
   return (
     <div className="detail-sheet">
@@ -261,6 +298,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
       <div className="detail-card">
         {onClose && (
           <div className="detail-bar">
+            <SiteMuteButton className="bar-btn" />
             <CopyLinkButton key={album.slug} slug={album.slug} />
             <Link className="bar-btn" href={`/albums/${encodeURIComponent(album.slug)}`} aria-label="Open album page">
               <ArrowUpRight aria-hidden="true" />
@@ -339,7 +377,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
                 {detail.tracks.length > 0 && (
                   <div className="detail-col">
                     <Section title="Tracklist" meta={`${detail.tracks.length} tracks, ${formatDuration(totalMs)}`}>
-                      <Tracklist tracks={detail.tracks} />
+                      <Tracklist tracks={detail.tracks} queue={queue} owner={owner} />
                     </Section>
                   </div>
                 )}

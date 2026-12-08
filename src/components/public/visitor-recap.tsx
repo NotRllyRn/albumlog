@@ -1,10 +1,11 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, Pause, Play, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Pause, Play, Volume2, VolumeX, X } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { artistLine, CoverArt } from "@/components/public/cover-art";
+import { useSiteAudio, useSiteAudioSnapshot } from "@/components/public/site-audio";
 import type { RecapData } from "@/components/public/types";
 
 /** Fired by the "Replay recap" button on /stats. */
@@ -43,15 +44,17 @@ function sinceText(days: number) {
   return days <= 0 ? "earlier today" : days === 1 ? "yesterday" : `${days} days ago`;
 }
 
-type Slide = { key: string; tone: string; content: ReactNode };
+type Slide = { key: string; tone: string; content: ReactNode; previewUrl?: string | null; previewTrackTitle?: string | null };
 type Mode = ({ kind: "intro"; data: RecapData | null } | { kind: "recap"; data: RecapData }) & { replay: boolean };
 
 function introSlides(data: RecapData | null, close: () => void): Slide[] {
   const summary = data?.archiveSummary;
   const genres = summary?.topGenres.slice(0, 4) ?? [];
+  const favorite = summary?.favoriteAlbums.find((album) => album.previewUrl);
   return [
     {
       key: "crate", tone: "#a93c26",
+      previewUrl: favorite?.previewUrl, previewTrackTitle: favorite?.previewTrackTitle,
       content: (
         <>
           <p className="rc-kicker mono">Welcome to albumlog</p>
@@ -128,9 +131,13 @@ function introSlides(data: RecapData | null, close: () => void): Slide[] {
 
 function recapSlides(data: RecapData, replay: boolean, close: () => void): Slide[] {
   const top = [...data.newAlbums].sort((a, b) => (b.rating ?? -1) - (a.rating ?? -1)).slice(0, 3);
+  const opening = data.newAlbums.find((album) => album.previewUrl)
+    ?? data.archiveSummary.favoriteAlbums.find((album) => album.previewUrl);
+  const featured = top.find((album) => album.previewUrl);
   const lead = replay ? `In the last ${replayDays} days` : `Since you were last here ${sinceText(data.daysSince)}`;
   const slides: Slide[] = [{
     key: "count", tone: "#a93c26",
+    previewUrl: opening?.previewUrl, previewTrackTitle: opening?.previewTrackTitle,
     content: (
       <>
         <p className="rc-kicker mono">{lead}</p>
@@ -155,6 +162,7 @@ function recapSlides(data: RecapData, replay: boolean, close: () => void): Slide
   });
   if (top.length) slides.push({
     key: "top", tone: "#2b2520",
+    previewUrl: featured?.previewUrl, previewTrackTitle: featured?.previewTrackTitle,
     content: (
       <>
         <p className="rc-kicker mono">Top-rated new spins</p>
@@ -188,11 +196,40 @@ function recapSlides(data: RecapData, replay: boolean, close: () => void): Slide
   return slides;
 }
 
-function Story({ slides, label, onClose }: { slides: Slide[]; label: string; onClose: () => void }) {
+function Story({ slides, label, replay, onClose }: { slides: Slide[]; label: string; replay: boolean; onClose: () => void }) {
   const [index, setIndex] = useState(0);
   // Under reduced motion stats.css removes the progress animation, so cards only advance by hand.
   const [paused, setPaused] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(replay);
   const dialog = useRef<HTMLDivElement>(null);
+  const owner = useId();
+  const controller = useSiteAudio();
+  const audio = useSiteAudioSnapshot();
+  const slide = slides[index];
+  const hasAudio = slides.some((item) => item.previewUrl);
+  const url = slide.previewUrl;
+  const blocked = audio.owner === owner && (audio.status === "blocked" || audio.status === "error");
+  const muted = !audioEnabled || blocked || audio.muted || audio.owner !== owner;
+
+  useEffect(() => {
+    controller.claim(owner);
+    return () => controller.release(owner);
+  }, [controller, owner]);
+  useEffect(() => {
+    if (controller.getSnapshot().owner !== owner) return;
+    if (!url) controller.clear(owner);
+    else if (paused) controller.pause(owner);
+    else if (audioEnabled) controller.play(owner, { id: url, url });
+  }, [controller, owner, url, paused, audioEnabled]);
+
+  function toggleAudio() {
+    controller.setMuted(!muted);
+    if (muted && (!audioEnabled || blocked || audio.owner !== owner)) {
+      setAudioEnabled(true);
+      if (url && !paused) controller.play(owner, { id: url, url });
+    }
+  }
+
   const last = slides.length - 1;
   const go = useCallback((next: number) => {
     if (next > last) onClose();
@@ -223,11 +260,11 @@ function Story({ slides, label, onClose }: { slides: Slide[]; label: string; onC
     }
   };
 
-  const slide = slides[index];
+  const audioLabel = muted ? "Unmute recap audio" : "Mute recap audio";
   return (
     <div className="rc-scrim" onClick={onClose}>
       <div
-        ref={dialog} className="rc-story" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
+        ref={dialog} className="rc-story" data-audio={hasAudio || undefined} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
         style={{ "--rc-bg": slide.tone } as React.CSSProperties} onClick={(event) => event.stopPropagation()} onKeyDown={onKeyDown}
       >
         <div className="rc-bars" aria-hidden="true">
@@ -245,6 +282,12 @@ function Story({ slides, label, onClose }: { slides: Slide[]; label: string; onC
         <div className="rc-top">
           <span className="rc-who mono">albumlog · {index + 1}/{slides.length}</span>
           <div className="rc-top-actions">
+            {hasAudio && (
+              <button type="button" className="rc-icon" onClick={toggleAudio} aria-label={audioLabel}
+                title={slide.previewTrackTitle ? `${audioLabel} · ${slide.previewTrackTitle}` : audioLabel}>
+                {muted ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
+              </button>
+            )}
             <button type="button" className="rc-icon rc-pause" onClick={() => setPaused(!paused)} aria-label={paused ? "Play story" : "Pause story"} aria-pressed={paused}>
               {paused ? <Play aria-hidden="true" /> : <Pause aria-hidden="true" />}
             </button>
@@ -359,8 +402,9 @@ export function VisitorRecap() {
       )}
       {story && (
         <Story
+          key={`${story.kind}-${story.replay}`}
           slides={story.kind === "intro" ? introSlides(story.data, closeStory) : recapSlides(story.data, story.replay, closeStory)}
-          label={story.kind === "intro" ? "Welcome tour" : "Listening recap"} onClose={closeStory}
+          label={story.kind === "intro" ? "Welcome tour" : "Listening recap"} replay={story.replay} onClose={closeStory}
         />
       )}
     </>

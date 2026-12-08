@@ -2,13 +2,16 @@
 
 import { ArrowUpRight, Headphones, Pause, Play } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, type ReactNode } from "react";
 
 import { artistLine, CoverArt } from "@/components/public/cover-art";
 import { NowPlaying3D } from "@/components/public/now-playing-3d";
 import { clockTime, httpsUrl, timeAgo, useClock, useNowPlaying } from "@/components/public/now-playing-store";
+import { useSiteAudio, useSiteAudioSnapshot } from "@/components/public/site-audio";
 import type { NowPlayingData, StatsData } from "@/components/public/types";
 import { formatRating } from "@/lib/catalog-filters";
+import { playablePreviewUrl } from "@/lib/preview-url";
+import { isAudioPlaying } from "@/lib/site-audio";
 
 type Track = NonNullable<NowPlayingData["track"]>;
 export type LastSpun = {
@@ -18,7 +21,6 @@ export type LastSpun = {
 } | null;
 
 const playbackTtlMs = 90_000;
-const spotifyId = /^[A-Za-z0-9]{22}$/;
 
 /** Header pill: shows only while Spotify is actively playing, otherwise renders nothing. */
 export function NowPlayingPill() {
@@ -43,60 +45,27 @@ function trackProgress(track: Track | null, updatedAt: string | null, receivedAt
   return { position, duration: track.durationMs, ratio: position / track.durationMs };
 }
 
-type TuneMode = "embed" | "preview" | "unavailable";
-
 function TuneIn({ track }: { track: Track }) {
-  const trackId = track.spotifyTrackId?.length === 22 && spotifyId.test(track.spotifyTrackId) ? track.spotifyTrackId : null;
-  const preview = httpsUrl(track.previewUrl);
+  const owner = useId();
+  const controller = useSiteAudio();
+  const audio = useSiteAudioSnapshot();
+  const preview = playablePreviewUrl(track.previewUrl);
   const openUrl = httpsUrl(track.spotifyUrl, "open.spotify.com");
-  const mode: TuneMode = trackId ? "embed" : preview ? "preview" : "unavailable";
-  // The parent keys this by track, so a new track resets Tune In and the listener opts in again.
-  const [tuned, setTuned] = useState(false);
-  const [previewPlaying, setPreviewPlaying] = useState(false);
-  const audio = useRef<HTMLAudioElement>(null);
-
-  const [previewFailed, setPreviewFailed] = useState(false);
-  const attachAudio = useCallback((element: HTMLAudioElement | null) => {
-    if (!element) return;
-    audio.current = element;
-    return () => {
-      element.pause();
-      audio.current = null;
-    };
-  }, []);
-
-  const togglePreview = () => {
-    const element = audio.current;
-    if (!element) return;
-    if (element.paused) {
-      setPreviewFailed(false);
-      void element.play().catch((error: unknown) => {
-        if (!(error instanceof DOMException && error.name === "AbortError")) setPreviewFailed(true);
-      });
-    }
-    else element.pause();
-  };
-
-  const tuneIn = () => {
-    setTuned(true);
-    if (mode === "preview") togglePreview();
-  };
-
-  const status = !tuned ? null
-    : mode === "embed" ? "Tuned in. Press play in the Spotify player below."
-      : mode === "preview" ? "Tuned in to a 30-second preview."
-        : "Tune-in isn't available for this track";
+  const tuned = audio.owner === owner;
+  const playing = tuned && isAudioPlaying(audio.status);
+  const failed = tuned && (audio.status === "error" || audio.status === "blocked");
+  useEffect(() => () => controller.release(owner), [controller, owner]);
 
   return (
     <div className="np-tune">
       <div className="np-actions">
-        {mode === "unavailable" && !tuned ? null : (
+        {preview && (
           <button
-            type="button" className="btn-primary np-tune-btn" onClick={tuned && mode === "preview" ? togglePreview : tuneIn}
-            aria-pressed={tuned} disabled={tuned && mode === "embed"}
+            type="button" className="btn-primary"
+            onClick={() => playing ? controller.pause(owner) : controller.play(owner, { id: preview, url: preview })}
           >
-            {tuned && mode === "preview" ? (previewPlaying ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />) : <Headphones aria-hidden="true" />}
-            {tuned ? (mode === "preview" ? (previewPlaying ? "Pause preview" : "Play preview") : "Tuned in") : "Tune in"}
+            {playing ? <Pause aria-hidden="true" /> : tuned ? <Play aria-hidden="true" /> : <Headphones aria-hidden="true" />}
+            {playing ? "Pause preview" : tuned ? "Play preview" : "Tune in"}
           </button>
         )}
         {openUrl && (
@@ -106,31 +75,9 @@ function TuneIn({ track }: { track: Track }) {
         )}
         {track.albumSlug && <Link className="text-btn np-notes" href={`/albums/${track.albumSlug}`}>Album notes</Link>}
       </div>
-      {/* Live region stays mounted so the tune-in result is announced; it is empty until then. */}
       <p className="np-tune-note" role="status">
-        {previewFailed ? "The preview couldn’t play." : status}
-        {tuned && <span className="np-source" data-mode={mode}>{mode === "embed" ? "Spotify embed" : mode === "preview" ? "Preview" : "Unavailable"}</span>}
+        {failed ? "The preview couldn’t play." : tuned ? "30-second preview" : null}
       </p>
-      {preview && (
-        <audio
-          ref={attachAudio} src={preview} preload="none" onPlay={() => setPreviewPlaying(true)}
-          onPause={() => setPreviewPlaying(false)} onEnded={() => setPreviewPlaying(false)}
-          onError={() => setPreviewFailed(true)}
-        />
-      )}
-      {tuned && mode === "embed" && (
-        <div className="np-embed">
-          <iframe
-            title={`Spotify player: ${track.title}`} src={`https://open.spotify.com/embed/${track.type}/${trackId}`}
-            width="100%" height="152" loading="lazy" allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
-          />
-          {preview && (
-            <button type="button" className="text-btn np-alt" onClick={togglePreview}>
-              {previewPlaying ? "Pause" : "No Spotify? Play"} the 30-second preview
-            </button>
-          )}
-        </div>
-      )}
     </div>
   );
 }

@@ -9,7 +9,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 embedder \
     && useradd --uid 10001 --gid embedder --no-create-home --home-dir /cache embedder \
-    && install -d -o embedder -g embedder /cache /cache/models
+    && install -d -o embedder -g embedder /cache /cache/models /data/previews
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.9.1+cpu' \
