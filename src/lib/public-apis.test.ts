@@ -405,6 +405,21 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     });
   });
 
+  it("ranks artists and genres by album count when one other record has more plays", async () => {
+    await seed();
+    const [record] = await db.insert(albums).values({ title: "Replay", slug: "replay", status: "reviewed" }).returning();
+    const [artist] = await db.insert(artists).values({ name: "Repeat artist", slug: "repeat-artist" }).returning();
+    const [genre] = await db.insert(genres).values({ name: "Repeat genre", slug: "repeat-genre" }).returning();
+    await db.insert(albumArtists).values({ albumId: record.id, artistId: artist.id, position: 0 });
+    await db.insert(albumGenres).values({ albumId: record.id, genreId: genre.id });
+    await db.insert(listenEvents).values(Array.from({ length: 6 }, (_, day) => ({
+      albumId: record.id, listenedAt: new Date(Date.UTC(2025, 4, day + 1)), source: "manual" as const,
+    })));
+    const result = await (await stats(request("/stats?year=all"))).json();
+    expect(result.topArtists[0]).toMatchObject({ slug: "broadcast", albumCount: 2 });
+    expect(result.topGenres[0]).toMatchObject({ slug: "electronic", albumCount: 2 });
+  });
+
   it("builds a first-visit recap and counts returning-visitor relistens separately from new albums", async () => {
     const { pending, reviewed } = await seed();
     const highlightId = randomUUID();
@@ -429,10 +444,10 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
       expect(returning).toMatchObject({
         since: "2025-02-01T00:00:00.000Z", daysSince: 31, hasNewActivity: true,
         newAlbums: [{ slug: "new-ep", previewUrl: highlightPreview, previewTrackTitle: "Highlight" }],
-        newListenCount: 2, topGenre: { slug: "electronic", listenCount: 2 },
+        newListenCount: 2, windowAlbumCount: 2, topGenre: { slug: "electronic", listenCount: 2 },
       });
       expect(await (await recap(request("/recap?since=2025-03-02T00:00:00Z"))).json()).toMatchObject({
-        daysSince: 2, hasNewActivity: false, newAlbums: [], newListenCount: 0, topGenre: null,
+        daysSince: 2, hasNewActivity: false, newAlbums: [], newListenCount: 0, windowAlbumCount: 0, topGenre: null,
       });
     } finally {
       vi.useRealTimers();

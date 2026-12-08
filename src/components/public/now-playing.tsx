@@ -73,7 +73,7 @@ function TuneIn({ track }: { track: Track }) {
             Open in Spotify <ArrowUpRight aria-hidden="true" />
           </a>
         )}
-        {track.albumSlug && <Link className="text-btn np-notes" href={`/albums/${track.albumSlug}`}>Album notes</Link>}
+        {track.albumSlug && <Link className="text-btn np-notes" href={`/?album=${encodeURIComponent(track.albumSlug)}`}>Album notes</Link>}
       </div>
       <p className="np-tune-note" role="status">
         {failed ? "The preview couldn’t play." : tuned ? "30-second preview" : null}
@@ -147,14 +147,14 @@ export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun;
           <>
             <span className="np-last-cover"><CoverArt album={last} artists={last.artists} eager sizes="72px" /></span>
             <h2 className="np-title">
-              {lastSpun.inProgress ? last.title : <Link href={`/albums/${last.slug}`}>{last.title}</Link>}
+              {lastSpun.inProgress ? last.title : <Link href={`/?album=${encodeURIComponent(last.slug)}`}>{last.title}</Link>}
             </h2>
             <p className="np-sub">
               <b>{artistLine(last.artists)}</b>
               {lastRating && <><span className="np-sep" aria-hidden="true">/</span><span className="num">{lastRating}<small>/100</small></span></>}
             </p>
             <div className="np-actions">
-              {!lastSpun.inProgress && <Link className="btn-primary" href={`/albums/${last.slug}`}>Read the review</Link>}
+              {!lastSpun.inProgress && <Link className="btn-primary" href={`/?album=${encodeURIComponent(last.slug)}`}>Read the review</Link>}
               {lastSpotify && (
                 <a className="btn-secondary" href={lastSpotify} target="_blank" rel="noopener noreferrer">
                   Open in Spotify <ArrowUpRight aria-hidden="true" />

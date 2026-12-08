@@ -10,10 +10,12 @@ const serverSnapshot = () => initialAudio;
 
 export function SiteAudioProvider({ children }: { children: ReactNode }) {
   const [controller] = useState(createSiteAudio);
-  const attachAudio = useCallback((audio: HTMLAudioElement | null) => controller.attach(audio), [controller]);
+  const attachPrimary = useCallback((audio: HTMLAudioElement | null) => controller.attach(audio), [controller]);
+  const attachSecondary = useCallback((audio: HTMLAudioElement | null) => controller.attachSecondary(audio), [controller]);
   return (
     <AudioContext.Provider value={controller}>
-      <audio ref={attachAudio} preload="none" />
+      <audio ref={attachPrimary} preload="none" />
+      <audio ref={attachSecondary} preload="none" />
       {children}
     </AudioContext.Provider>
   );

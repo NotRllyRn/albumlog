@@ -15,6 +15,8 @@ import {
   type CatalogFilters, type CatalogSort,
 } from "@/lib/catalog-filters";
 
+export const openAlbumEvent = "albumlog:open-album";
+
 type OpenAlbum = { album: CatalogAlbum; detail: AlbumDetailData | null; error: string | null; returnSlug: string | null };
 
 function catalogUrl(key: string, extra: Record<string, string | number>) {
@@ -45,6 +47,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   const [open, setOpen] = useState<OpenAlbum | null>(
     initialAlbum && { album: initialAlbum, detail: initialAlbum, error: null, returnSlug: null },
   );
+  const [syncedInitialId, setSyncedInitialId] = useState<string | null>(initialAlbum?.id ?? null);
   const [shownAlbums, setShownAlbums] = useState(data.albums);
   const searchInput = useRef<HTMLInputElement>(null);
   const pickTimer = useRef<number>(0);
@@ -53,6 +56,14 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   const key = filtersToParams(filters).toString();
   const loading = key !== loadedKey && failure?.key !== key;
   const albums = data.albums;
+
+  // Sync client-side navigation to /?album=<slug> while the catalog is already mounted.
+  if ((initialAlbum?.id ?? null) !== syncedInitialId) {
+    setSyncedInitialId(initialAlbum?.id ?? null);
+    if (initialAlbum) {
+      setOpen({ album: initialAlbum, detail: initialAlbum, error: null, returnSlug: null });
+    }
+  }
 
   // New results invalidate lane positions; reset lift state while rendering (no effect round trip).
   if (shownAlbums !== albums) {
@@ -150,6 +161,27 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
         setOpen((current) => current?.album.slug === album.slug ? { ...current, error: error.message } : current);
       });
   }, []);
+
+  useEffect(() => {
+    const onOpenAlbum = (event: Event) => {
+      const detail = (event as CustomEvent<{ slug?: string; album?: CatalogAlbum }>).detail;
+      if (!detail?.slug) return;
+      const existing = detail.album ?? albums.find((item) => item.slug === detail.slug);
+      if (existing) {
+        openAlbum(existing);
+        return;
+      }
+      fetch(`/api/albums/${encodeURIComponent(detail.slug)}`, { cache: "no-store" })
+        .then(async (response) => {
+          if (!response.ok) return;
+          const loaded: AlbumDetailData = await response.json();
+          setOpen({ album: loaded, detail: loaded, error: null, returnSlug: null });
+        })
+        .catch(() => {});
+    };
+    window.addEventListener(openAlbumEvent, onOpenAlbum);
+    return () => window.removeEventListener(openAlbumEvent, onOpenAlbum);
+  }, [albums, openAlbum]);
 
   const onLift = useCallback((index: number) => setLifted({ index, picked: false }), []);
   const onLeave = useCallback(() => {

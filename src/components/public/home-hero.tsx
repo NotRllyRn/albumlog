@@ -14,11 +14,11 @@ const integer = new Intl.NumberFormat("en");
 /** The trailing 12 calendar months (UTC), ending this month, with empty months kept as zero bars. */
 function lastTwelveMonths(rows: StatsData["monthlyCadence"], now = new Date()): Bar[] {
   const end = now.toISOString().slice(0, 7);
-  return fillMonths(rows, end, end).map(({ month, albums, listens }) => {
+  return fillMonths(rows, end, end).map(({ month, albums }) => {
     const date = new Date(`${month}-01T00:00:00Z`);
     return {
       key: month, value: albums, label: monthLong.format(date),
-      detail: `${integer.format(listens)} ${listens === 1 ? "listen" : "listens"}`,
+      detail: albums === 0 ? "Quiet month" : "Front to back",
       tick: date.getUTCMonth() % 3 === 0 ? monthShort.format(date) : "",
     };
   });
@@ -43,12 +43,10 @@ export function HomeHero({ stats }: { stats: StatsData }) {
   const months = lastTwelveMonths(stats.monthlyCadence);
   const chartHeight = useChartHeight();
   const keys = new Set(months.map((bar) => bar.key));
-  const yearListens = stats.monthlyCadence.reduce((sum, row) => sum + (keys.has(row.month) ? row.listens : 0), 0);
+  const yearAlbums = stats.monthlyCadence.reduce((sum, row) => sum + (keys.has(row.month) ? row.albums : 0), 0);
   const figures = [
     { label: "Albums", value: integer.format(summary.totalAlbums) },
-    { label: "Listens", value: integer.format(summary.totalListens) },
     { label: "Hours", value: integer.format(Math.round(summary.totalHours)) },
-    { label: "Avg score", value: summary.avgRating == null ? "–" : String(Math.round(summary.avgRating)) },
   ];
 
   return (
@@ -69,11 +67,11 @@ export function HomeHero({ stats }: { stats: StatsData }) {
           <div className="hh-cadence-head">
             <h2 id="hh-cadence-title">Albums per month</h2>
             <p>
-              <span><span className="num">{integer.format(yearListens)}</span> listens in the last 12 months</span>
+              <span><span className="num">{integer.format(yearAlbums)}</span> {yearAlbums === 1 ? "album" : "albums"} in the last 12 months</span>
               <PeakKey bars={months} />
             </p>
           </div>
-          <BarChart bars={months} label="Albums listened per month, last 12 months" unit="albums" height={chartHeight} />
+          <BarChart bars={months} label="Albums logged per month, last 12 months" unit="albums" height={chartHeight} />
           <nav className="hh-links" aria-label="More listening data">
             <Link href="/stats">All stats</Link>
             <Link href="/graph">Similarity graph</Link>

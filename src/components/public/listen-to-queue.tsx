@@ -29,7 +29,7 @@ export function PickedRecord({ album, title = "Tonight’s pick", onLocate, comp
         <h2 className="picked-title">{album.title}</h2>
         <p className="picked-artist">{artistLine(album.artists)}{year(album) && <span className="picked-year num"> · {year(album)}</span>}</p>
         <div className="picked-actions">
-          <Link href={`/albums/${album.slug}`} className="btn-secondary"><Disc3 aria-hidden="true" />Inspect record</Link>
+          <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="btn-secondary"><Disc3 aria-hidden="true" />Inspect record</Link>
           {album.spotifyUrl?.startsWith("https://open.spotify.com/") && (
             <a href={album.spotifyUrl} className="btn-secondary external" target="_blank" rel="noreferrer">
               Open in Spotify<ExternalLink aria-hidden="true" />
@@ -47,7 +47,7 @@ function LoggedEditionLink({ edition }: { edition: NonNullable<QueueAlbum["logge
   const many = edition.count > 1;
   return (
     <Link
-      href={`/albums/${edition.slug}`}
+      href={`/?album=${encodeURIComponent(edition.slug)}`}
       className="queue-logged-edition"
       title={many ? `${edition.count} other editions logged. Opens ${label}` : `Other edition: ${label}`}
       aria-label={many ? `${edition.count} other editions already logged, open ${label}` : `Already logged as ${label}`}
@@ -174,7 +174,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
               const plays = formatPlays(album.lastfmPlaycount);
               return (
                 <li key={album.id} data-queue-id={album.id} data-state={state} className="queue-item">
-                  <Link href={`/albums/${album.slug}`} className="queue-card">
+                  <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="queue-card">
                     <span className="queue-cover">
                       <CoverArt album={album} artists={album.artists} sizes="220px" />
                       <span className="queue-stamp" aria-hidden="true">Queued</span>

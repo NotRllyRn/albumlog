@@ -9,7 +9,8 @@ function track(id: string, flags = {}) {
 class TestAudio extends EventTarget {
   paused = true;
   ended = false;
-  error = null;
+  error: MediaError | null = null;
+  duration = 30;
   currentTime = 0;
   muted = false;
   volume = 1;
@@ -141,5 +142,179 @@ describe("album preview playback", () => {
     expect(controller.getSnapshot()).toMatchObject({ clip: first, status: "blocked" });
     controller.play("album", first);
     expect(audio.paused).toBe(false);
+  });
+
+  it("equal-power crossfades between dual decks, syncs mute, and fades out cleanly", () => {
+    const { audio: deckA, controller } = setup();
+    const deckB = new TestAudio();
+    controller.attachSecondary(deckB as unknown as HTMLAudioElement);
+    const [first, second] = albumPreviewQueue([track("first"), track("second")]);
+    const requestFrame = vi.fn<(callback: FrameRequestCallback) => number>(() => 1);
+    vi.stubGlobal("requestAnimationFrame", requestFrame);
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    vi.spyOn(performance, "now").mockReturnValue(1000);
+
+    controller.crossfade("recap", first, { durationMs: 700, preloadUrl: second.url });
+    deckA.dispatchEvent(new Event("playing"));
+    requestFrame.mock.lastCall?.[0](1250);
+    expect(deckA.volume).toBe(0.65);
+    expect(deckB.src).toBe(second.url);
+
+    vi.spyOn(performance, "now").mockReturnValue(2000);
+    controller.crossfade("recap", second, { durationMs: 700 });
+    expect(deckB.paused).toBe(false);
+    expect(deckA.paused).toBe(false);
+    deckB.dispatchEvent(new Event("playing"));
+
+    // Midpoint equal-power gain: sin(pi/4) = cos(pi/4) ~= 0.7071
+    requestFrame.mock.lastCall?.[0](2350);
+    expect(deckB.volume).toBeCloseTo(0.65 * Math.SQRT1_2, 2);
+    expect(deckA.volume).toBeCloseTo(0.65 * Math.SQRT1_2, 2);
+
+    controller.setMuted(true);
+    expect(deckA.muted).toBe(true);
+    expect(deckB.muted).toBe(true);
+
+    requestFrame.mock.lastCall?.[0](2700);
+    expect(deckB.volume).toBe(0.65);
+    expect(deckA.paused).toBe(true);
+    expect(deckA.src).toBe("");
+
+    vi.spyOn(performance, "now").mockReturnValue(3000);
+    controller.fadeOut("recap", 300);
+    requestFrame.mock.lastCall?.[0](3150);
+    expect(deckB.volume).toBeCloseTo(0.65 * Math.SQRT1_2, 2);
+    requestFrame.mock.lastCall?.[0](3300);
+    expect(deckB.paused).toBe(true);
+    expect(controller.getSnapshot().owner).toBeNull();
+  });
+});
+
+function setupMixer() {
+  const { audio: a, controller } = setup();
+  const b = new TestAudio();
+  controller.attachSecondary(b as unknown as HTMLAudioElement);
+  let now = 1000;
+  let frameId = 0;
+  const pending = new Map<number, FrameRequestCallback>();
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+    pending.set(++frameId, cb);
+    return frameId;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => pending.delete(id));
+  const tick = (ms: number) => {
+    now += ms;
+    const frames = [...pending.values()];
+    pending.clear();
+    frames.forEach(cb => cb(now));
+  };
+  const clips = albumPreviewQueue(["a", "b", "c"].map(id => track(id)));
+  const cue = (index: number) => controller.crossfade("room", clips[index], {
+    durationMs: 700, preloadUrl: clips[index + 1]?.url,
+  });
+  const playing = (deck: TestAudio) => deck.dispatchEvent(new Event("playing"));
+  return { controller, a, b, clips, cue, playing, tick };
+}
+
+describe("listening room mixer", () => {
+  it("primes both elements synchronously without changing persisted mute or pausing a newer real clip", async () => {
+    const { controller, a, b, clips, cue } = setupMixer();
+    controller.setMuted(true);
+    controller.unlockDecks("room");
+    for (const deck of [a, b]) {
+      expect(deck.play).toHaveBeenCalledOnce();
+      expect(deck.src).toMatch(/^data:audio\/wav/);
+      expect(deck.volume).toBe(0);
+    }
+    expect(controller.getSnapshot()).toMatchObject({ status: "idle", clip: null, muted: true });
+    cue(0);
+    await Promise.resolve();
+    expect(a.src).toBe(clips[0].url);
+    expect(a.paused).toBe(false);
+    expect(b.paused).toBe(true);
+    expect(a.muted && b.muted).toBe(true);
+  });
+
+  it.each([false, true])("retires the outgoing deck on incoming error (fade started: %s)", started => {
+    const { controller, a, b, cue, playing, tick } = setupMixer();
+    cue(0);
+    playing(a);
+    tick(250);
+    cue(1);
+    if (started) { playing(b); tick(200); }
+    b.error = { code: 3 } as MediaError;
+    b.dispatchEvent(new Event("error"));
+    expect(a.paused).toBe(true);
+    expect(a.src).toBe("");
+    expect(controller.getSnapshot().status).toBe("error");
+    tick(1000);
+    expect(a.volume).toBe(0);
+  });
+
+  it("preserves the standby preload on pause and resumes the active clip in place", () => {
+    const { controller, a, b, clips, cue, playing, tick } = setupMixer();
+    cue(0);
+    playing(a);
+    tick(250);
+    a.currentTime = 12;
+    b.load.mockClear();
+    controller.pause("room");
+    expect(b.src).toBe(clips[1].url);
+    cue(0);
+    playing(a);
+    tick(250);
+    expect(a.currentTime).toBe(12);
+    expect(b.load).not.toHaveBeenCalled();
+    expect(b.src).toBe(clips[1].url);
+  });
+
+  it.each([0, 175, 525])("retargets A→B→C from live gains at %i ms, preserving mute and retiring exactly one deck", elapsed => {
+    const { controller, a, b, clips, cue, playing, tick } = setupMixer();
+    cue(0);
+    playing(a);
+    tick(250);
+    cue(1);
+    playing(b);
+    tick(elapsed);
+    controller.setMuted(true);
+    const gains = [a.volume, b.volume];
+    cue(2);
+    expect([a.volume, b.volume]).toEqual(gains);
+    const keeper = a.volume >= b.volume ? a : b;
+    const incoming = keeper === a ? b : a;
+    tick(70);
+    expect(incoming.src).toBe(clips[2].url);
+    expect(incoming.volume).toBeCloseTo(0);
+    const keepGain = keeper.volume;
+    playing(incoming);
+    tick(350);
+    expect(keeper.volume).toBeCloseTo(keepGain * Math.SQRT1_2);
+    expect(incoming.volume).toBeCloseTo(.65 * Math.SQRT1_2);
+    tick(350);
+    expect(controller.getSnapshot()).toMatchObject({ status: "playing", clip: clips[2], muted: true });
+    expect(keeper.paused).toBe(true);
+    expect(incoming.paused).toBe(false);
+    expect(a.muted && b.muted).toBe(true);
+  });
+
+  it("starts the next preloaded track before the end and handles a late ended event on the standby deck", () => {
+    const { controller, a, b, clips, playing, tick } = setupMixer();
+    controller.play("room", clips[0], clips);
+    playing(a);
+    tick(250);
+    a.currentTime = 29.5;
+    a.dispatchEvent(new Event("timeupdate"));
+    playing(b);
+    tick(250);
+    expect(a.volume).toBeCloseTo(.65 * Math.SQRT1_2);
+    expect(b.volume).toBeCloseTo(.65 * Math.SQRT1_2);
+    a.finish();
+    expect(controller.getSnapshot().clip).toEqual(clips[1]);
+    tick(250);
+    b.finish();
+    expect(a.src).toBe(clips[2].url);
+    expect(a.paused).toBe(false);
+    expect(a.volume).toBe(0);
   });
 });

@@ -32,7 +32,7 @@ function useAlbumFacts(album: GraphAlbum) {
 function AddButton({ release, state, onAdd }: { release: Release; state: AddState | undefined; onAdd: (release: Release) => void }) {
   if (state?.status === "added") {
     return (
-      <Link href={`/albums/${state.slug}`} className="add-btn is-added">
+      <Link href={`/?album=${encodeURIComponent(state.slug)}`} className="add-btn is-added">
         <Check aria-hidden="true" />In Listen-to
       </Link>
     );
@@ -101,7 +101,7 @@ function AlbumPanel({ album, discovery, onDiscover, ...shared }: Shared & {
           </p>
         </div>
       </div>
-      <Link href={`/albums/${album.slug}`} className="btn-secondary inspector-open">Open album page<ArrowUpRight aria-hidden="true" /></Link>
+      <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="btn-secondary inspector-open">Open in crate<ArrowUpRight aria-hidden="true" /></Link>
 
       <section className="inspector-section" aria-labelledby="top-match-label">
         <h3 id="top-match-label" className="section-label">Top match by model</h3>

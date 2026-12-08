@@ -7,7 +7,7 @@ export const catalogSorts = [
   { value: "rating", label: "Highest rated" },
   { value: "release_date", label: "Release date" },
   { value: "title", label: "Title A–Z" },
-  { value: "oldest", label: "Oldest listens" },
+  { value: "oldest", label: "Least recently played" },
 ] as const;
 export type CatalogSort = (typeof catalogSorts)[number]["value"];
 

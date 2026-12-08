@@ -9,7 +9,7 @@ import { artistLine, CoverArt } from "@/components/public/cover-art";
 import { genreHref } from "@/components/public/genres-index";
 import { BarChart, fillMonths, PeakKey, type Bar } from "@/components/public/stats-charts";
 import type { StatsData } from "@/components/public/types";
-import { replayRecapEvent } from "@/components/public/visitor-recap";
+import { replayRecapEvent } from "@/components/public/recap-model";
 
 type Year = "all" | `${number}`;
 
@@ -27,12 +27,12 @@ function monthBars(rows: StatsData["monthlyCadence"], year: Year, now = new Date
   const months = year === "all"
     ? fillMonths(rows, rows[0]?.month ?? current, latest > current ? latest : current)
     : fillMonths(rows, `${year}-01`, `${year}-12`);
-  return months.map(({ month, albums, listens }, index) => {
+  return months.map(({ month, albums }, index) => {
     const date = new Date(`${month}-01T00:00:00Z`);
     const short = monthShort.format(date);
     const quarter = date.getUTCMonth() % 3 === 0;
     return {
-      key: month, value: albums, label: monthLong.format(date), detail: plural(listens, "listen"),
+      key: month, value: albums, label: monthLong.format(date), detail: albums === 0 ? "Quiet month" : "Front to back",
       // Label quarter starts only. All-time spans years, so January (or the first bar) also names its year.
       tick: year === "all" && (index === 0 || month.endsWith("-01")) ? `${short} ’${month.slice(2, 4)}` : quarter ? short : "",
     };
@@ -60,10 +60,10 @@ function decadeBars(rows: StatsData["releaseDecades"]): Bar[] {
 }
 
 function Ranked({ items, emptyText }: {
-  items: { key: string; href: string; name: string; listens: number; albums: number }[]; emptyText: string;
+  items: { key: string; href: string; name: string; albums: number }[]; emptyText: string;
 }) {
   if (!items.length) return <p className="st-empty">{emptyText}</p>;
-  const max = Math.max(1, ...items.map((item) => item.listens));
+  const max = Math.max(1, items[0].albums);
   return (
     <ol className="st-ranked">
       {items.map((item, index) => (
@@ -72,9 +72,9 @@ function Ranked({ items, emptyText }: {
             <span className="st-rank num">{String(index + 1).padStart(2, "0")}</span>
             <span className="st-name">
               <b>{item.name}</b>
-              <span className="st-meter" aria-hidden="true"><i style={{ width: `${(item.listens / max) * 100}%` }} /></span>
+              <span className="st-meter" aria-hidden="true"><i style={{ width: `${(item.albums / max) * 100}%` }} /></span>
             </span>
-            <span className="st-count num">{plural(item.listens, "listen")}<small>{plural(item.albums, "album")}</small></span>
+            <span className="st-count num">{plural(item.albums, "album")}</span>
           </Link>
         </li>
       ))}
@@ -123,15 +123,21 @@ export function StatsView({ initial }: { initial: StatsData }) {
   };
 
   const { summary } = data;
+  const seen = new Set<string>();
+  const recentAlbums = data.recentEvents.filter(({ albumId }) => {
+    if (seen.has(albumId)) return false;
+    seen.add(albumId);
+    return true;
+  }).slice(0, 8);
   const topGenre = data.topGenres[0];
   const peakDecade = data.releaseDecades.reduce<StatsData["releaseDecades"][number] | null>(
     (best, row) => (!best || row.albumCount > best.albumCount ? row : best), null);
   const kpis = [
-    { label: "Listens", value: integer.format(summary.totalListens), note: `${integer.format(Math.round(summary.totalHours))} hours` },
     { label: "Albums", value: integer.format(summary.totalAlbums), note: "unique records" },
+    { label: "Hours", value: integer.format(Math.round(summary.totalHours)), note: "logged runtime" },
     { label: "Avg rating", value: summary.avgRating == null ? "–" : summary.avgRating.toFixed(1), note: "out of 100" },
     { label: "Favorites", value: integer.format(summary.favoritesCount), note: "hearted records" },
-    { label: "Top genre", value: topGenre?.name ?? "–", note: topGenre ? plural(topGenre.listenCount, "listen") : "no genres yet", text: true },
+    { label: "Top genre", value: topGenre?.name ?? "–", note: topGenre ? plural(topGenre.albumCount, "album") : "no genres yet", text: true },
     { label: "Peak decade", value: peakDecade ? `${peakDecade.decade}s` : "–", note: peakDecade ? plural(peakDecade.albumCount, "album") : "no years yet" },
   ];
   const years: Year[] = ["all", ...initial.availableYears.map((value) => String(value) as Year)];
@@ -145,7 +151,7 @@ export function StatsView({ initial }: { initial: StatsData }) {
     <div className="stats-page">
       <header className="st-head">
         <h1 className="st-title">What I’ve been playing</h1>
-        <button type="button" className="btn-secondary st-replay" onClick={() => window.dispatchEvent(new Event(replayRecapEvent))}>
+        <button type="button" className="btn-secondary st-replay" onClick={event => event.currentTarget.dispatchEvent(new Event(replayRecapEvent, { bubbles: true }))}>
           <Play aria-hidden="true" /> Replay recap
         </button>
       </header>
@@ -186,8 +192,8 @@ export function StatsView({ initial }: { initial: StatsData }) {
               </span>
             </div>
             {monthly.some((bar) => bar.value > 0)
-              ? <BarChart bars={monthly} label={`Albums listened per month, ${scope}`} unit="albums" />
-              : <p className="st-empty">No listens logged for this range.</p>}
+              ? <BarChart bars={monthly} label={`Albums logged per month, ${scope}`} unit="albums" />
+              : <p className="st-empty">No albums logged for this range.</p>}
           </section>
 
           <section className="st-card st-span-4" aria-labelledby="ratings-title">
@@ -204,21 +210,21 @@ export function StatsView({ initial }: { initial: StatsData }) {
           </section>
 
           <section className="st-card st-span-6" aria-labelledby="artists-title">
-            <div className="st-card-head"><h3 id="artists-title">Top artists</h3><span className="mono">by listens</span></div>
+            <div className="st-card-head"><h3 id="artists-title">Top artists</h3><span className="mono">by albums</span></div>
             <Ranked
               emptyText="No artists for this range."
               items={data.topArtists.map((artist) => ({
-                key: artist.id, href: artistHref(artist.slug), name: artist.name, listens: artist.listenCount, albums: artist.albumCount,
+                key: artist.id, href: artistHref(artist.slug), name: artist.name, albums: artist.albumCount,
               }))}
             />
           </section>
 
           <section className="st-card st-span-6" aria-labelledby="genres-title">
-            <div className="st-card-head"><h3 id="genres-title">Top genres</h3><span className="mono">by listens</span></div>
+            <div className="st-card-head"><h3 id="genres-title">Top genres</h3><span className="mono">by albums</span></div>
             <Ranked
               emptyText="No genres for this range."
               items={data.topGenres.map((genre) => ({
-                key: genre.id, href: genreHref(genre.slug), name: genre.name, listens: genre.listenCount,
+                key: genre.id, href: genreHref(genre.slug), name: genre.name,
                 albums: genre.albumCount,
               }))}
             />
@@ -231,12 +237,12 @@ export function StatsView({ initial }: { initial: StatsData }) {
           </section>
 
           <section className="st-card st-span-7" id="recent-spins" aria-labelledby="recent-title">
-            <div className="st-card-head"><h3 id="recent-title">Recent spins</h3><span className="mono">latest first</span></div>
-            {data.recentEvents.length ? (
+            <div className="st-card-head"><h3 id="recent-title">Recent albums</h3><span className="mono">latest first</span></div>
+            {recentAlbums.length ? (
               <ol className="st-recent">
-                {data.recentEvents.slice(0, 8).map((event) => event.album && (
+                {recentAlbums.map((event) => event.album && (
                   <li key={event.id}>
-                    <Link href={`/albums/${event.album.slug}`}>
+                    <Link href={`/?album=${encodeURIComponent(event.album.slug)}`}>
                       <span className="st-recent-cover"><CoverArt album={event.album} artists={event.album.artists} sizes="44px" /></span>
                       <span className="st-recent-text">
                         <b>{event.album.title}</b>
@@ -250,7 +256,7 @@ export function StatsView({ initial }: { initial: StatsData }) {
                   </li>
                 ))}
               </ol>
-            ) : <p className="st-empty">Nothing spun in this range.</p>}
+            ) : <p className="st-empty">No albums in this range.</p>}
           </section>
         </div>
       </section>

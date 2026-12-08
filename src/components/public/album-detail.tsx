@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Pause, Play, Star, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Pause, Play, Star, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
@@ -121,7 +121,7 @@ function CopyLinkButton({ slug }: { slug: string }) {
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
   async function copyLink() {
-    const url = new URL(`/albums/${encodeURIComponent(slug)}`, window.location.origin).toString();
+    const url = new URL(`/?album=${encodeURIComponent(slug)}`, window.location.origin).toString();
     try {
       await navigator.clipboard.writeText(url);
       setMessage("Link copied");
@@ -300,10 +300,6 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
           <div className="detail-bar">
             <SiteMuteButton className="bar-btn" />
             <CopyLinkButton key={album.slug} slug={album.slug} />
-            <Link className="bar-btn" href={`/albums/${encodeURIComponent(album.slug)}`} aria-label="Open album page">
-              <ArrowUpRight aria-hidden="true" />
-              <span className="bar-btn-label" aria-hidden="true">Open page</span>
-            </Link>
             <button type="button" className="bar-btn close-btn" onClick={onClose} aria-label="Close album">
               <X aria-hidden="true" />
             </button>

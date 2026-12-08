@@ -15,7 +15,7 @@ export type EditorialAlbum = {
 
 export function EditorialAlbumCard({ album }: { album: EditorialAlbum }) {
   return (
-    <Link className="editorial-album-card" href={`/albums/${encodeURIComponent(album.slug)}`}>
+    <Link className="editorial-album-card" href={`/?album=${encodeURIComponent(album.slug)}`}>
       <span className="editorial-cover"><CoverArt album={album} artists={album.artists} /></span>
       <span className="editorial-album-copy">
         <strong>{album.title}</strong>

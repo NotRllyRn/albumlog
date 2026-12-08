@@ -1,8 +1,8 @@
-import { and, asc, avg, count, countDistinct, desc, eq, gt, inArray, isNotNull, lte, sql, sum } from "drizzle-orm";
+import { and, asc, avg, count, countDistinct, desc, eq, gt, inArray, isNotNull, lte, ne, or, sql, sum } from "drizzle-orm";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, appSettings, artists, genres, inProgressTracks, listenEvents, playbackState, tracks } from "@/db/schema";
+import { albumArtists, albumGenres, albumSimilarityEdges, albums, appSettings, artists, genres, inProgressTracks, listenEvents, playbackState, tracks } from "@/db/schema";
 import type { Transaction } from "@/lib/enrichment/catalog";
 import { mediaUrl } from "@/lib/media-path";
 import { playablePreviewUrl } from "@/lib/preview-url";
@@ -63,12 +63,12 @@ export function getStats(year: z.infer<typeof statsYearInput>) {
       ...publicArtistFields, albumCount: count(), listenCount: albumListens,
     }).from(scoped).innerJoin(albumArtists, eq(albumArtists.albumId, scoped.id))
       .innerJoin(artists, eq(albumArtists.artistId, artists.id)).groupBy(artists.id)
-      .orderBy(desc(albumListens), desc(count()), asc(artists.name), asc(artists.id)).limit(topLimit);
+      .orderBy(desc(count()), asc(artists.name), asc(artists.id)).limit(topLimit);
     const topGenres = await tx.with(scoped).select({
       ...publicGenreFields, albumCount: count(), listenCount: albumListens,
     }).from(scoped).innerJoin(albumGenres, eq(albumGenres.albumId, scoped.id))
       .innerJoin(genres, eq(albumGenres.genreId, genres.id)).groupBy(genres.id)
-      .orderBy(desc(albumListens), desc(count()), asc(genres.name), asc(genres.id)).limit(topLimit);
+      .orderBy(desc(count()), asc(genres.name), asc(genres.id)).limit(topLimit);
 
     const decade = sql<number>`(${scoped.releaseYear} / 10) * 10`;
     const releaseDecades = await tx.with(scoped).select({ decade, albumCount: count() }).from(scoped)
@@ -102,12 +102,15 @@ export function getStats(year: z.infer<typeof statsYearInput>) {
   }, readOnly);
 }
 
+const backdropLimit = 16;
+
 async function withRecapPreviews<T extends { id: string }>(tx: Transaction, items: T[]) {
   const previews = new Map<string, { previewUrl: string; previewTrackTitle: string }>();
   if (items.length) {
+    const ids = [...new Set(items.map(({ id }) => id))];
     const rows = await tx.select({ albumId: tracks.albumId, title: tracks.title, url: tracks.previewUrl }).from(tracks)
-      .where(and(inArray(tracks.albumId, items.map(({ id }) => id)), isNotNull(tracks.previewUrl)))
-      .orderBy(desc(tracks.highlight), asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
+      .where(and(inArray(tracks.albumId, ids), isNotNull(tracks.previewUrl)))
+      .orderBy(desc(tracks.highlight), desc(tracks.spotifyLiked), asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
     for (const row of rows) {
       const previewUrl = playablePreviewUrl(row.url);
       if (previewUrl && !previews.has(row.albumId)) previews.set(row.albumId, { previewUrl, previewTrackTitle: row.title });
@@ -116,10 +119,110 @@ async function withRecapPreviews<T extends { id: string }>(tx: Transaction, item
   return items.map((item) => ({ ...item, ...(previews.get(item.id) ?? { previewUrl: null, previewTrackTitle: null }) }));
 }
 
+async function findSonicBridge(tx: Transaction, preferredIds: string[]) {
+  const fetchEdge = async (sourceFilter?: ReturnType<typeof inArray>) => {
+    const modePriority = sql<number>`case ${albumSimilarityEdges.mode} when 'hybrid' then 0 when 'audio' then 1 else 2 end`;
+    const edges = await tx.select({
+      sourceAlbumId: albumSimilarityEdges.sourceAlbumId,
+      targetAlbumId: albumSimilarityEdges.targetAlbumId,
+      score: albumSimilarityEdges.score,
+      mode: albumSimilarityEdges.mode,
+    }).from(albumSimilarityEdges)
+      .where(and(
+        eq(albumSimilarityEdges.includeHidden, false),
+        ne(albumSimilarityEdges.sourceAlbumId, albumSimilarityEdges.targetAlbumId),
+        lte(albumSimilarityEdges.rank, 5),
+        sourceFilter,
+      ))
+      .orderBy(modePriority, asc(albumSimilarityEdges.rank), desc(albumSimilarityEdges.score))
+      .limit(12);
+
+    if (!edges.length) return null;
+    const candidateIds = [...new Set(edges.flatMap((edge) => [edge.sourceAlbumId, edge.targetAlbumId]))];
+    const visibleRows = await tx.select(albumSummaryFields).from(albums)
+      .where(and(publicListenedAlbum, inArray(albums.id, candidateIds)));
+    const visibleById = new Map(visibleRows.map((row) => [row.id, row]));
+
+    for (const edge of edges) {
+      const fromRow = visibleById.get(edge.sourceAlbumId);
+      const toRow = visibleById.get(edge.targetAlbumId);
+      if (fromRow && toRow) {
+        const [from, to] = await withRecapPreviews(tx, await withAlbumTaxonomy(tx, [fromRow, toRow]));
+        if (from && to) return { from, to, score: edge.score, mode: edge.mode };
+      }
+    }
+    return null;
+  };
+
+  if (preferredIds.length) {
+    const targeted = await fetchEdge(inArray(albumSimilarityEdges.sourceAlbumId, preferredIds));
+    if (targeted) return targeted;
+  }
+  return fetchEdge();
+}
+
+async function buildBackdropCovers<T extends { id: string }>(
+  tx: Transaction,
+  priorityRows: T[],
+  hydrateIds: string[],
+) {
+  const seen = new Set<string>();
+  const orderedIds: string[] = [];
+  for (const row of priorityRows) {
+    if (!seen.has(row.id)) {
+      seen.add(row.id);
+      orderedIds.push(row.id);
+    }
+  }
+  for (const id of hydrateIds) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      orderedIds.push(id);
+    }
+  }
+
+  const needed = Math.max(0, backdropLimit - orderedIds.length);
+  if (needed > 0) {
+    const filler = await tx.select({ id: albums.id }).from(albums)
+      .where(and(
+        publicListenedAlbum,
+        or(isNotNull(albums.coverPath), isNotNull(albums.coverUrl)),
+      ))
+      .orderBy(
+        desc(albums.favorite),
+        sql`${albums.rating} desc nulls last`,
+        sql`${albums.lastListenedAt} desc nulls last`,
+        asc(albums.id),
+      )
+      .limit(backdropLimit + orderedIds.length);
+    for (const row of filler) {
+      if (orderedIds.length >= backdropLimit) break;
+      if (!seen.has(row.id)) {
+        seen.add(row.id);
+        orderedIds.push(row.id);
+      }
+    }
+  }
+
+  const finalIds = orderedIds.slice(0, backdropLimit);
+  if (!finalIds.length) return [];
+  const rows = await tx.select(albumSummaryFields).from(albums)
+    .where(and(publicListenedAlbum, inArray(albums.id, finalIds)));
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const orderedRows = finalIds.flatMap((id) => {
+    const row = byId.get(id);
+    return row ? [row] : [];
+  });
+  return withRecapPreviews(tx, await withAlbumTaxonomy(tx, orderedRows));
+}
+
 async function getArchiveSummary(tx: Transaction) {
   const totalAlbums = await tx.$count(albums, publicListenedAlbum);
   const [{ totalArtists }] = await tx.select({ totalArtists: countDistinct(albumArtists.artistId) })
     .from(albumArtists).innerJoin(albums, eq(albumArtists.albumId, albums.id)).where(publicListenedAlbum);
+  const [{ totalHours }] = await tx.select({
+    totalHours: sql<number>`coalesce(sum(${albums.lengthMs}), 0) / 3600000.0`.mapWith(Number),
+  }).from(listenEvents).innerJoin(albums, eq(listenEvents.albumId, albums.id)).where(publicListenedAlbum);
   const topGenres = await tx.select({ ...publicGenreFields, albumCount: count() }).from(genres)
     .innerJoin(albumGenres, eq(albumGenres.genreId, genres.id))
     .innerJoin(albums, eq(albumGenres.albumId, albums.id)).where(publicListenedAlbum).groupBy(genres.id)
@@ -128,7 +231,7 @@ async function getArchiveSummary(tx: Transaction) {
     .orderBy(sql`${albums.rating} desc nulls last`, sql`${albums.lastListenedAt} desc nulls last`, asc(albums.id));
   const favoriteAlbums = await withRecapPreviews(tx, await withAlbumTaxonomy(tx, favorites));
 
-  return { totalAlbums, totalArtists, topGenres, favoriteAlbums };
+  return { totalAlbums, totalArtists, totalHours, topGenres, favoriteAlbums };
 }
 
 export function getRecap(since: Date | null, now = new Date()) {
@@ -136,30 +239,97 @@ export function getRecap(since: Date | null, now = new Date()) {
   return db.transaction(async (tx) => {
     const archiveSummary = await getArchiveSummary(tx);
     const daysSince = since ? Math.max(0, Math.floor((now.getTime() - since.getTime()) / dayMs)) : 0;
-    if (!since || since >= now) {
-      return { since, daysSince, hasNewActivity: false, newAlbums: [], newListenCount: 0, topGenre: null, archiveSummary };
+
+    type RecapAlbum = typeof archiveSummary.favoriteAlbums[number];
+    type RecapTopGenre = { id: string; slug: string; name: string; colorToken: string | null; listenCount: number; albumCount: number };
+    type RecapTopArtist = { id: string; slug: string; name: string; imageUrl: string | null; imagePath: string | null; listenCount: number; albumCount: number };
+    type RecapMostSpun = RecapAlbum & { playCount: number };
+
+    let newAlbums: RecapAlbum[] = [];
+    let newListenCount = 0;
+    let windowHours = 0;
+    let windowAlbumCount = 0;
+    let topGenre: RecapTopGenre | null = null;
+    let topArtist: RecapTopArtist | null = null;
+    let mostSpunAlbum: RecapMostSpun | null = null;
+    let windowAlbumIds: string[] = [];
+    let windowSpinAlbums: { id: string }[] = [];
+
+    if (since && since < now) {
+      const newListens = and(
+        publicListenedAlbum, gt(listenEvents.listenedAt, since), lte(listenEvents.listenedAt, now),
+      );
+      const [totals] = await tx.select({
+        newListenCount: count(),
+        windowAlbumCount: countDistinct(albums.id),
+        windowHours: sql<number>`coalesce(sum(${albums.lengthMs}), 0) / 3600000.0`.mapWith(Number),
+      }).from(listenEvents).innerJoin(albums, eq(listenEvents.albumId, albums.id)).where(newListens);
+      newListenCount = totals.newListenCount;
+      windowHours = totals.windowHours;
+      windowAlbumCount = totals.windowAlbumCount;
+
+      const [genreRow] = await tx.select({ ...publicGenreFields, listenCount: count(), albumCount: countDistinct(albums.id) }).from(listenEvents)
+        .innerJoin(albums, eq(listenEvents.albumId, albums.id))
+        .innerJoin(albumGenres, eq(albumGenres.albumId, albums.id))
+        .innerJoin(genres, eq(albumGenres.genreId, genres.id)).where(newListens).groupBy(genres.id)
+        .orderBy(desc(count()), asc(genres.name), asc(genres.id)).limit(1);
+      topGenre = genreRow ?? null;
+
+      const [artistRow] = await tx.select({ ...publicArtistFields, listenCount: count(), albumCount: countDistinct(albums.id) }).from(listenEvents)
+        .innerJoin(albums, eq(listenEvents.albumId, albums.id))
+        .innerJoin(albumArtists, eq(albumArtists.albumId, albums.id))
+        .innerJoin(artists, eq(albumArtists.artistId, artists.id)).where(newListens).groupBy(artists.id)
+        .orderBy(desc(count()), desc(countDistinct(albums.id)), asc(artists.name), asc(artists.id)).limit(1);
+      topArtist = artistRow ?? null;
+
+      const windowSpins = await tx.select({
+        album: albumSummaryFields,
+        playCount: count(listenEvents.id).mapWith(Number),
+        latestAt: sql<Date>`max(${listenEvents.listenedAt})`,
+      }).from(listenEvents).innerJoin(albums, eq(listenEvents.albumId, albums.id))
+        .where(newListens).groupBy(albums.id)
+        .orderBy(desc(count(listenEvents.id)), desc(sql`max(${listenEvents.listenedAt})`), sql`${albums.rating} desc nulls last`, asc(albums.id))
+        .limit(backdropLimit);
+
+      if (windowSpins[0]) {
+        const [hydrated] = await withRecapPreviews(tx, await withAlbumTaxonomy(tx, [windowSpins[0].album]));
+        if (hydrated) mostSpunAlbum = { ...hydrated, playCount: windowSpins[0].playCount };
+      }
+
+      const firstListen = sql`least(${albums.firstListenedAt}, min(${listenEvents.listenedAt}))`;
+      const rows = await tx.select(albumSummaryFields).from(albums)
+        .leftJoin(listenEvents, eq(listenEvents.albumId, albums.id)).where(publicListenedAlbum)
+        .groupBy(albums.id).having(and(gt(firstListen, since), lte(firstListen, now)))
+        .orderBy(desc(firstListen), asc(albums.id));
+      newAlbums = await withRecapPreviews(tx, await withAlbumTaxonomy(tx, rows));
+
+      windowSpinAlbums = windowSpins.map(({ album }) => album);
+      windowAlbumIds = [...new Set([...newAlbums.map(({ id }) => id), ...windowSpinAlbums.map(({ id }) => id)])];
     }
 
-    const newListens = and(
-      publicListenedAlbum, gt(listenEvents.listenedAt, since), lte(listenEvents.listenedAt, now),
+    const preferredBridgeIds = windowAlbumIds.length ? windowAlbumIds : archiveSummary.favoriteAlbums.map(({ id }) => id);
+    const sonicBridge = await findSonicBridge(tx, preferredBridgeIds);
+    const bridgeIds = sonicBridge ? [sonicBridge.from.id, sonicBridge.to.id] : [];
+    const backdropCovers = await buildBackdropCovers(
+      tx,
+      [...newAlbums, ...(mostSpunAlbum ? [mostSpunAlbum] : []), ...archiveSummary.favoriteAlbums],
+      [...bridgeIds, ...windowSpinAlbums.map(({ id }) => id)],
     );
-    const [{ newListenCount }] = await tx.select({ newListenCount: count() }).from(listenEvents)
-      .innerJoin(albums, eq(listenEvents.albumId, albums.id)).where(newListens);
-    const [topGenre] = await tx.select({ ...publicGenreFields, listenCount: count() }).from(listenEvents)
-      .innerJoin(albums, eq(listenEvents.albumId, albums.id))
-      .innerJoin(albumGenres, eq(albumGenres.albumId, albums.id))
-      .innerJoin(genres, eq(albumGenres.genreId, genres.id)).where(newListens).groupBy(genres.id)
-      .orderBy(desc(count()), asc(genres.name), asc(genres.id)).limit(1);
 
-    const firstListen = sql`least(${albums.firstListenedAt}, min(${listenEvents.listenedAt}))`;
-    const rows = await tx.select(albumSummaryFields).from(albums)
-      .leftJoin(listenEvents, eq(listenEvents.albumId, albums.id)).where(publicListenedAlbum)
-      .groupBy(albums.id).having(and(gt(firstListen, since), lte(firstListen, now)))
-      .orderBy(desc(firstListen), asc(albums.id));
-    const newAlbums = await withRecapPreviews(tx, await withAlbumTaxonomy(tx, rows));
     return {
-      since, daysSince, hasNewActivity: newListenCount > 0 || newAlbums.length > 0,
-      newAlbums, newListenCount, topGenre: topGenre ?? null, archiveSummary,
+      since,
+      daysSince,
+      hasNewActivity: newListenCount > 0 || newAlbums.length > 0,
+      newAlbums,
+      newListenCount,
+      windowHours,
+      windowAlbumCount,
+      topGenre,
+      topArtist,
+      mostSpunAlbum,
+      sonicBridge,
+      backdropCovers,
+      archiveSummary,
     };
   }, readOnly);
 }
