@@ -33,10 +33,10 @@ type ScanProgress = { cursor?: ScanCursor };
 type BackfillOptions = { batchSize?: number; requestDelayMs?: number; missCooldownDays?: number; progress?: ScanProgress };
 
 function artistBackfillCandidates(
-  db: Database, batchSize: number, missCooldownDays: number, missPrefix: string, resumeArtistId?: string,
+  db: Database, batchSize: number | undefined, missCooldownDays: number, missPrefix: string, resumeArtistId?: string,
 ) {
   const spotifyIdOnly = missPrefix === spotifyIdMissPrefix;
-  return db.select({
+  const query = db.select({
     id: artists.id, name: artists.name, spotifyId: artists.spotifyId,
     revision: sql<string>`${artists.updatedAt}::text`,
   }).from(artists)
@@ -58,7 +58,8 @@ function artistBackfillCandidates(
       sql`max(${albums.lastListenedAt}) desc nulls last`,
       sql`max(${albums.updatedAt}) desc nulls last`,
       artists.id,
-    ).limit(batchSize);
+    );
+  return batchSize === undefined ? query : query.limit(batchSize);
 }
 
 async function linkedSpotifyAlbums(db: Database, artistId: string) {
@@ -124,8 +125,8 @@ function pacedSpotifyLookup(requestDelayMs: number) {
 }
 
 export async function backfillMissingArtistArtwork(db: Database, {
-  batchSize = 30,
-  requestDelayMs = 1_500,
+  batchSize,
+  requestDelayMs = 2_500,
   missCooldownDays = 14,
   progress,
   resolveArtwork = resolveSpotifyArtistArtwork,
@@ -199,8 +200,8 @@ export async function backfillMissingArtistArtwork(db: Database, {
 }
 
 export async function backfillMissingArtistSpotifyIds(db: Database, {
-  batchSize = 50,
-  requestDelayMs = 1_500,
+  batchSize,
+  requestDelayMs = 2_500,
   missCooldownDays = 14,
   progress,
   spotify,
