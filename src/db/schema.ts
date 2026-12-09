@@ -151,6 +151,8 @@ export const tracks = pgTable(
     explicit: boolean().notNull().default(false),
     spotifyId: text("spotify_id"),
     previewUrl: text("preview_url"),
+    effnetVec: vector("effnet_vec", { dimensions: 1280 }),
+    clapVec: vector("clap_vec", { dimensions: 512 }),
     highlight: boolean().notNull().default(false),
     spotifyLiked: boolean("spotify_liked").notNull().default(false),
     createdAt: createdAt(),

@@ -42,6 +42,7 @@ MAX_AUDIO_GENRES = 3
 class AlbumEmbedding:
     vectors: tuple[list[float], ...]
     genres: list[tuple[str, float]]
+    track_vectors: tuple[tuple[list[float], list[float]], ...] = ()
 
 
 def genre_key(name: str) -> str:
@@ -234,6 +235,7 @@ def _run_album(connection: Connection, settings: Settings, pcm_clips: list[bytes
 
             clips = [np.frombuffer(pcm, dtype="<f4") for pcm in pcm_clips]
             vectors = []
+            clip_vectors = []
             genres = []
             for embedder in (EffNetEmbedder, ClapEmbedder):
                 model = embedder(settings)
@@ -245,11 +247,16 @@ def _run_album(connection: Connection, settings: Settings, pcm_clips: list[bytes
                     else:
                         embeddings = [model.embed_audio(clip) for clip in clips]
                     vectors.append(mean_pool(embeddings, embedder.dimensions).tolist())
+                    clip_vectors.append([
+                        mean_pool([vector], embedder.dimensions).tolist() for vector in embeddings
+                    ])
                 finally:
                     del model
                     gc.collect()
                 connection.send(("loaded", ()))
-            connection.send(("result", AlbumEmbedding(tuple(vectors), genres)))
+            effnet_tracks, clap_tracks = clip_vectors
+            track_vectors = tuple(zip(effnet_tracks, clap_tracks, strict=True))
+            connection.send(("result", AlbumEmbedding(tuple(vectors), genres, track_vectors)))
         except Exception as exc:
             connection.send(("error", f"{type(exc).__name__}: {exc}"))
 

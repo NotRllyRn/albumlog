@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,19 @@ def _valid_file(path: Path) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
 
+async def load_stored_clips(directory: Path, tracks: list[Track]) -> dict[Track, bytes]:
+    clips = {}
+    for track in tracks:
+        path = directory / track.filename
+        try:
+            if _valid_file(path):
+                async with asyncio.timeout(30):
+                    clips[track] = await previews.decode_audio(path)
+        except (TimeoutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            log.warning("Could not read stored preview for track %s (%s)", track.id, previews._error_detail(exc))
+    return clips
+
+
 @asynccontextmanager
 async def _transcode(source: Path, directory: Path):
     fd, name = mkstemp(prefix=".preview-", suffix=".webm", dir=directory)
@@ -100,6 +114,15 @@ def _publish(conn, album_id: UUID, track: Track, target: Path, temporary: Path |
         return True
 
 
+async def publish_preview(conn, album_id: UUID, track: Track, directory: Path, source: Path | None = None) -> bool:
+    target = directory / track.filename
+    if source is None:
+        return _publish(conn, album_id, track, target)
+    directory.mkdir(parents=True, exist_ok=True)
+    async with _transcode(source, directory) as temporary:
+        return _publish(conn, album_id, track, target, temporary)
+
+
 def _track_url(track: Track, names: Counter, by_title: dict[str, list[previews.CatalogTrack]]) -> str | None:
     key = previews._track_key(track.title)
     matches = by_title.get(key, [])
@@ -110,6 +133,53 @@ def _track_url(track: Track, names: Counter, by_title: dict[str, list[previews.C
     if len(matches) == 1 and names[key] == 1:
         return matches[0].url
     return None
+
+
+async def download_track_previews(
+    client: httpx.AsyncClient, title: str, artist: str, tracks: list[Track], missing_tracks: list[Track],
+    catalogs: previews.AlbumCatalogs, cooldowns: dict[str, float],
+    consume: Callable[[Track, Path], Awaitable[None]],
+) -> None:
+    if not missing_tracks:
+        return
+    missing = {track.id: track for track in missing_tracks}
+    names = Counter(previews._track_key(track.title) for track in tracks)
+    tried = set()
+    itunes = previews._ITunesRequests(client)
+    artist = previews._clean_query(artist or "")
+    with TemporaryDirectory(prefix="albumlog-preview-source-") as workdir:
+        source = Path(workdir) / "source"
+        for provider, country, fetch, args in previews._album_stages(client, itunes, title, artist):
+            if not missing:
+                break
+            if cooldowns.get(provider, 0) > monotonic():
+                continue
+            try:
+                async with asyncio.timeout(previews.ALBUM_LOOKUP_SECONDS):
+                    catalog = await previews._album_catalog(catalogs, provider, country, fetch, args)
+                by_title = defaultdict(list)
+                for song in catalog:
+                    if isinstance(song.title, str) and previews._usable_preview_url(song.url):
+                        by_title[previews._track_key(song.title)].append(song)
+                for track in list(missing.values()):
+                    url = _track_url(track, names, by_title)
+                    if url is None or (track.id, url) in tried:
+                        continue
+                    tried.add((track.id, url))
+                    try:
+                        async with asyncio.timeout(30):
+                            await previews._download(client, url, source)
+                            await consume(track, source)
+                        del missing[track.id]
+                    except (TimeoutError, httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                        if previews._limits_provider(exc):
+                            raise
+                        log.warning("Could not process preview for track %s (%s)", track.id, previews._error_detail(exc))
+            except (TimeoutError, httpx.HTTPError) as exc:
+                if previews._limits_provider(exc):
+                    delay = max(BACKFILL_ALBUM_DELAY_SECONDS, previews._retry_after(exc))
+                    cooldowns[provider] = monotonic() + delay
+                log.warning("Preview lookup at %s failed for %r (%s)", provider, title, previews._error_detail(exc))
 
 
 async def save_album_previews(
@@ -123,56 +193,20 @@ async def save_album_previews(
     try:
         tracks = [Track(**row) for row in conn.execute(FETCH_TRACKS, (album_id,))]
         directory = settings.previews_dir
-        missing = {}
+        missing = []
         published = 0
         for track in tracks:
             target = directory / track.filename
             if not _valid_file(target):
-                missing[track.id] = track
+                missing.append(track)
             elif track.preview_url != track.local_url:
                 published += _publish(conn, album_id, track, target)
-        if not missing:
-            return published or None
 
-        directory.mkdir(parents=True, exist_ok=True)
-        names = Counter(previews._track_key(track.title) for track in tracks)
-        tried = set()
-        itunes = previews._ITunesRequests(client)
-        artist = previews._clean_query(artist or "")
-        with TemporaryDirectory(prefix="albumlog-preview-source-") as workdir:
-            source = Path(workdir) / "source"
-            for provider, country, fetch, args in previews._album_stages(client, itunes, title, artist):
-                if not missing:
-                    break
-                if cooldowns.get(provider, 0) > monotonic():
-                    continue
-                try:
-                    async with asyncio.timeout(previews.ALBUM_LOOKUP_SECONDS):
-                        catalog = await previews._album_catalog(catalogs, provider, country, fetch, args)
-                    by_title = defaultdict(list)
-                    for song in catalog:
-                        if isinstance(song.title, str) and previews._usable_preview_url(song.url):
-                            by_title[previews._track_key(song.title)].append(song)
-                    for track in list(missing.values()):
-                        url = _track_url(track, names, by_title)
-                        if url is None or (track.id, url) in tried:
-                            continue
-                        tried.add((track.id, url))
-                        try:
-                            async with asyncio.timeout(30):
-                                await previews._download(client, url, source)
-                                async with _transcode(source, directory) as temporary:
-                                    published += _publish(conn, album_id, track, directory / track.filename, temporary)
-                            del missing[track.id]
-                        except (TimeoutError, httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError) as exc:
-                            if previews._limits_provider(exc):
-                                raise
-                            log.warning("Could not store preview for track %s (%s)", track.id, previews._error_detail(exc))
-                except (TimeoutError, httpx.HTTPError) as exc:
-                    if previews._limits_provider(exc):
-                        delay = max(BACKFILL_ALBUM_DELAY_SECONDS, previews._retry_after(exc))
-                        cooldowns[provider] = monotonic() + delay
-                    log.warning("Preview lookup at %s failed for album %s (%s)", provider, album_id, previews._error_detail(exc))
-        return published
+        async def store(track: Track, source: Path) -> None:
+            nonlocal published
+            published += await publish_preview(conn, album_id, track, directory, source)
+
+        await download_track_previews(client, title, artist, tracks, missing, catalogs, cooldowns, store)
+        return published if missing else published or None
     finally:
         conn.execute(f"SELECT pg_advisory_unlock({LOCK_KEY})", (str(album_id),))

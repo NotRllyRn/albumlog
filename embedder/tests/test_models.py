@@ -66,6 +66,9 @@ class FakeEffNet(FakeModel):
 class FakeClap(FakeModel):
     name = "clap"
 
+    def embed_audio(self, clip):
+        return super().embed_audio(clip)[::-1]
+
 
 def configure_fake_inference(settings):
     settings.configure_process()
@@ -127,6 +130,10 @@ def test_album_models_load_one_at_a_time_in_a_reaped_child(model_runtime):
     assert result.genres[0][0] == "synth-pop"
     assert result.genres[0][1] == pytest.approx(0.3)
     np.testing.assert_allclose(result.vectors, [[2 ** -0.5, 2 ** -0.5]] * 2)
+    np.testing.assert_allclose(result.track_vectors, [
+        [[1, 0], [0, 1]],
+        [[5 ** -0.5, 2 * 5 ** -0.5], [2 * 5 ** -0.5, 5 ** -0.5]],
+    ])
     history = events()
     assert [tuple(event[1:]) for event in history] == [
         (operation, name)

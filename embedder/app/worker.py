@@ -1,8 +1,11 @@
 import argparse
 import asyncio
 import logging
+import signal
+import subprocess
 from itertools import count
 from math import isfinite
+from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -11,12 +14,13 @@ import httpx
 import psycopg
 from psycopg.rows import dict_row
 
+from . import previews, stored_previews
 from .config import Settings
 from .previews import AlbumCatalogs, PreviewCatalogUnavailable
-from .stored_previews import BACKFILL_ALBUM_DELAY_SECONDS, BACKFILL_ALBUMS, LOGGED_ALBUM, LOGGED_STATUSES, save_album_previews
+from .stored_previews import BACKFILL_ALBUM_DELAY_SECONDS, BACKFILL_ALBUMS, LOGGED_ALBUM, LOGGED_STATUSES, Track
 
 if TYPE_CHECKING:
-    from .models import Models
+    from .models import AlbumEmbedding, Models
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +46,7 @@ UPDATE jobs SET
 FROM abandoned WHERE jobs.id = abandoned.id
 """
 
-# A newly imported logged album can be queued before enrichment has written its tracks.
+# Enrichment can still be writing the track IDs needed by the audio job.
 CLAIM_JOB = f"""
 WITH next_job AS (
     SELECT jobs.id FROM jobs
@@ -53,7 +57,7 @@ WITH next_job AS (
     WHERE jobs.type = 'embed_audio' AND jobs.status = 'pending'
       AND jobs.run_after <= now() AND jobs.attempts < %s
       AND NOT (
-        COALESCE({LOGGED_ALBUM}, false)
+        COALESCE(({LOGGED_ALBUM}) OR albums.status = 'listen_to', false)
         AND NOT EXISTS (SELECT 1 FROM tracks WHERE tracks.album_id = albums.id)
         AND EXISTS (
             SELECT 1 FROM jobs AS enrichment WHERE enrichment.type = 'enrich_album'
@@ -81,7 +85,15 @@ FROM albums WHERE albums.id = %s
 """
 
 FETCH_TRACKS = """
-SELECT title FROM tracks WHERE album_id = %s ORDER BY disc_number, track_number, id
+SELECT id, title, disc_number, track_number, preview_url
+FROM tracks WHERE album_id = %s ORDER BY disc_number, track_number, id
+"""
+
+MISSING_TRACK_VECTORS = "SELECT id FROM tracks WHERE album_id = %s AND effnet_vec IS NULL"
+BACKFILL_TRACK_ALBUMS = f"""
+SELECT id FROM albums WHERE {LOGGED_ALBUM}
+AND EXISTS (SELECT 1 FROM tracks WHERE tracks.album_id = albums.id AND tracks.effnet_vec IS NULL)
+ORDER BY id
 """
 
 LOCK_AUDIO_SOURCE = """
@@ -99,6 +111,13 @@ UPDATE albums SET effnet_vec = %s::vector, clap_vec = %s::vector,
                   updated_at = now()
 WHERE id = %s
 """
+
+SAVE_TRACK_VECTORS = """
+UPDATE tracks SET effnet_vec = %s::vector, clap_vec = %s::vector
+WHERE id = %s AND album_id = %s AND title = %s AND disc_number = %s AND track_number = %s
+"""
+
+SAVE_MISSING_TRACK_VECTORS = SAVE_TRACK_VECTORS + "AND effnet_vec IS NULL"
 
 GENRE_STATE = """
 SELECT NOT COALESCE((locked_fields->>'genres')::boolean, false) AS unlocked,
@@ -179,6 +198,18 @@ def save_audio_genres(conn, album_id: UUID, predictions: list[tuple[str, float]]
         conn.execute(QUEUE_METADATA_VECTOR, {"album_id": album_id})
 
 
+def save_track_vectors(
+    conn, album_id: UUID, tracks: list[Track], embedding: "AlbumEmbedding", *, only_missing: bool = False,
+) -> int:
+    sql = SAVE_MISSING_TRACK_VECTORS if only_missing else SAVE_TRACK_VECTORS
+    saved = 0
+    for track, (effnet, clap) in zip(tracks, embedding.track_vectors, strict=True):
+        saved += conn.execute(sql, (
+            str(effnet), str(clap), track.id, album_id, track.title, track.disc_number, track.track_number,
+        )).rowcount
+    return saved
+
+
 class Worker:
     def __init__(self, settings: Settings, models: "Models"):
         self.settings = settings
@@ -253,10 +284,44 @@ class Worker:
 
     async def _save_previews(self, conn, album_id: UUID, album, catalogs: AlbumCatalogs) -> None:
         async with httpx.AsyncClient(timeout=15) as client:
-            saved = await save_album_previews(conn, client, self.settings, album_id, album["title"], album["artist"],
-                                              catalogs, self._provider_cooldown_until)
+            saved = await stored_previews.save_album_previews(
+                conn, client, self.settings, album_id, album["title"], album["artist"],
+                catalogs, self._provider_cooldown_until,
+            )
             if saved:
                 log.info("Saved %s previews for album %s", saved, album_id)
+
+    async def _fetch_track_clips(
+        self, conn, album_id: UUID, album, tracks: list[Track], catalogs: AlbumCatalogs,
+    ) -> dict[Track, bytes]:
+        directory = self.settings.previews_dir
+        clips = await stored_previews.load_stored_clips(directory, tracks)
+        store = album["status"] in LOGGED_STATUSES and not album["hidden"]
+
+        async def publish(track: Track, source: Path | None = None) -> None:
+            try:
+                await stored_previews.publish_preview(conn, album_id, track, directory, source)
+            except (OSError, psycopg.Error, subprocess.SubprocessError, ValueError):
+                log.exception("Could not store preview for track %s", track.id)
+
+        if store:
+            for track in clips:
+                if track.preview_url != track.local_url:
+                    await publish(track)
+
+        async def decode(track: Track, source: Path) -> None:
+            clips[track] = await previews.decode_audio(source)
+            if store:
+                await publish(track, source)
+
+        missing = [track for track in tracks if track not in clips]
+        if missing:
+            async with httpx.AsyncClient(timeout=15) as client:
+                await stored_previews.download_track_previews(
+                    client, album["title"], album["artist"], tracks, missing,
+                    catalogs, self._provider_cooldown_until, decode,
+                )
+        return clips
 
     def _embed(self, conn, job) -> None:
         payload = job["payload"]
@@ -268,29 +333,34 @@ class Worker:
         album = conn.execute(FETCH_ALBUM, (album_id,)).fetchone()
         if album is None:
             raise ValueError(f"Album {album_id} no longer exists")
-        catalogs = {} if album["status"] in LOGGED_STATUSES and not album["hidden"] else None
         try:
-            self._embed_album(conn, job, album_id, album, catalogs)
+            self._embed_album(conn, job, album_id, album)
         finally:
-            if catalogs is not None:
+            if album["audio_source_url"] and album["status"] in LOGGED_STATUSES and not album["hidden"]:
                 try:
-                    asyncio.run(self._save_previews(conn, album_id, album, catalogs))
+                    asyncio.run(self._save_previews(conn, album_id, album, {}))
                 except (OSError, psycopg.Error):
                     log.exception("Could not store previews for album %s", album_id)
 
-    def _embed_album(self, conn, job, album_id: UUID, album, catalogs: AlbumCatalogs | None) -> None:
+    def _embed_album(self, conn, job, album_id: UUID, album) -> None:
         audio_source_url = album["audio_source_url"]
+        matched = []
         if audio_source_url:
-            from .previews import fetch_youtube_url
-
-            clips = [asyncio.run(fetch_youtube_url(audio_source_url, self.settings))]
+            clips = [asyncio.run(previews.fetch_youtube_url(audio_source_url, self.settings))]
         else:
-            tracks = [row["title"] for row in conn.execute(FETCH_TRACKS, (album_id,))]
-            clips = asyncio.run(self._fetch_previews(album["title"], album["artist"], tracks, catalogs=catalogs))
-            if not clips:
-                raise ValueError("No usable audio was available from the configured providers")
+            tracks = [Track(**row) for row in conn.execute(FETCH_TRACKS, (album_id,))]
+            catalogs: AlbumCatalogs = {}
+            if tracks:
+                track_clips = asyncio.run(self._fetch_track_clips(conn, album_id, album, tracks, catalogs))
+                matched = [track for track in tracks if track in track_clips]
+                clips = [track_clips[track] for track in matched]
+            if not matched:
+                clips = asyncio.run(self._fetch_previews(
+                    album["title"], album["artist"], [track.title for track in tracks], catalogs=catalogs if tracks else None,
+                ))
+                if not clips:
+                    raise ValueError("No usable audio was available from the configured providers")
         embedding = self.models.embed_album_with_genres(clips)
-        vectors = [str(vector) for vector in embedding.vectors]
 
         with conn.transaction():
             current = conn.execute(LOCK_AUDIO_SOURCE, (album_id,)).fetchone()
@@ -302,8 +372,37 @@ class Worker:
             # CMS may have queued a follow-up with a different source while this job ran.
             if current["audio_source_url"] != audio_source_url:
                 return
-            conn.execute(SAVE_VECTORS, (*vectors, album_id))
+            conn.execute(SAVE_VECTORS, (*map(str, embedding.vectors), album_id))
+            if matched:
+                save_track_vectors(conn, album_id, matched, embedding)
             save_audio_genres(conn, album_id, embedding.genres)
+
+    def backfill_track_embeddings(self) -> None:
+        with psycopg.connect(
+            self.settings.database_url, autocommit=True, row_factory=dict_row, connect_timeout=5,
+        ) as conn:
+            ids = [row["id"] for row in conn.execute(BACKFILL_TRACK_ALBUMS)]
+            for index, album_id in enumerate(ids, start=1):
+                saved = self._backfill_album_tracks(conn, album_id)
+                log.info("Album %s/%s: saved %s track embeddings (%s)", index, len(ids), saved, album_id)
+
+    def _backfill_album_tracks(self, conn, album_id: UUID) -> int:
+        tracks = [Track(**row) for row in conn.execute(stored_previews.FETCH_TRACKS, (album_id,))]
+        missing = {row["id"] for row in conn.execute(MISSING_TRACK_VECTORS, (album_id,))}
+        if not any(track.id in missing for track in tracks):
+            return 0
+        clips = asyncio.run(stored_previews.load_stored_clips(self.settings.previews_dir, tracks))
+        if not any(track.id in missing for track in clips):
+            return 0
+
+        embedding = self.models.embed_album_with_genres(list(clips.values()))
+        with conn.transaction():
+            if conn.execute(stored_previews.LOCK_ALBUM, (album_id,)).fetchone() is None:
+                return 0
+            saved = save_track_vectors(conn, album_id, list(clips), embedding, only_missing=True)
+            if saved:
+                conn.execute(SAVE_VECTORS, (*map(str, embedding.vectors), album_id))
+            return saved
 
 
 async def backfill_previews(settings: Settings) -> None:
@@ -316,8 +415,9 @@ async def backfill_previews(settings: Settings) -> None:
                 album = conn.execute(FETCH_ALBUM, (album_id,)).fetchone()
                 if album is None:
                     continue
-                saved = await save_album_previews(conn, client, settings, album_id, album["title"], album["artist"],
-                                                  {}, cooldowns)
+                saved = await stored_previews.save_album_previews(
+                    conn, client, settings, album_id, album["title"], album["artist"], {}, cooldowns,
+                )
                 if saved is not None:
                     total += saved
                     log.info("Album %s/%s (%s): saved %s previews", index, len(ids), album_id, saved)
@@ -326,11 +426,19 @@ async def backfill_previews(settings: Settings) -> None:
             log.info("Preview backfill complete: saved %s previews", total)
 
 
+def _interrupt_backfill(_signum, _frame) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compute audio embeddings for albumlog")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="Process all due jobs and exit")
     mode.add_argument("--backfill-previews", action="store_true", help="Save missing previews for logged albums and exit")
+    mode.add_argument(
+        "--backfill-track-embeddings", action="store_true",
+        help="Embed stored track previews for logged albums and exit",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
@@ -347,7 +455,16 @@ def main() -> None:
 
     models = Models(settings)
     worker = Worker(settings, models)
-    if args.once:
+    if args.backfill_track_embeddings:
+        previous_sigterm = signal.signal(signal.SIGTERM, _interrupt_backfill)
+        try:
+            worker.backfill_track_embeddings()
+        except KeyboardInterrupt:
+            log.info("Track embedding backfill stopped")
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            models.close()
+    elif args.once:
         try:
             worker.drain()
         finally:

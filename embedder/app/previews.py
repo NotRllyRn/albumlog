@@ -545,7 +545,7 @@ async def _run_process(*args: str, stdout: int, stderr: int, stdin=asyncio.subpr
     return output
 
 
-async def _decode(path: Path, seconds: int = PREVIEW_SECONDS) -> bytes:
+async def decode_audio(path: Path, seconds: int = PREVIEW_SECONDS) -> bytes:
     stdout = await _run_process(
         "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-filter_threads", "1",
         "-protocol_whitelist", "file,pipe", "-format_whitelist", "ogg,matroska,webm,mov,mp3,aac,wav",
@@ -714,7 +714,7 @@ async def _download_youtube_audio(url: str, settings: Settings, *, preview: bool
         files = [path for path in Path(directory).glob("yt-*") if path.is_file()]
         if len(files) != 1 or files[0].name.endswith((".part", ".ytdl")) or files[0].stat().st_size > max_bytes:
             raise ValueError("YouTube did not return a complete audio file within the size limit")
-        return await _decode(files[0], settings.ytdlp_max_seconds)
+        return await decode_audio(files[0], settings.ytdlp_max_seconds)
 
 
 async def fetch_youtube_url(video_url: str, settings: Settings) -> bytes:
@@ -795,7 +795,7 @@ async def fetch_previews(
             attempts += 1
             try:
                 await _download(client, url, path)
-                clips.append(await _decode(path))
+                clips.append(await decode_audio(path))
                 sampled.add(track)
                 return True
             except (httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError) as exc:

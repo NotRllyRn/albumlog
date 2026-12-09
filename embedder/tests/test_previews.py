@@ -84,7 +84,7 @@ def test_itunes_then_deezer_and_temp_cleanup(monkeypatch, apple_status):
         assert path.read_bytes() == b"deezer"
         return b"deezer clip"
 
-    monkeypatch.setattr(previews, "_decode", decode)
+    monkeypatch.setattr(previews, "decode_audio", decode)
     spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     clips = fetch(handler, ["TRACK"], settings=Settings("unused"))
@@ -100,7 +100,7 @@ def test_itunes_then_deezer_and_temp_cleanup(monkeypatch, apple_status):
 def test_deezer_catalog_supplies_track_names_without_local_tracks(monkeypatch):
     monkeypatch.setattr(previews, "_itunes_tracks", AsyncMock(return_value=[]))
     monkeypatch.setattr(previews, "_deezer_tracks", AsyncMock(return_value=[("Track", DEEZER_CLIP)]))
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     assert len(fetch(lambda _: httpx.Response(200), [], 5)) == 1
 
 
@@ -158,7 +158,7 @@ def test_sparse_album_samples_only_usable_urls(monkeypatch):
     monkeypatch.setattr(previews, "_itunes_tracks", AsyncMock(return_value=catalog))
     deezer = AsyncMock()
     monkeypatch.setattr(previews, "_deezer_tracks", deezer)
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     requested = []
 
     def handler(request):
@@ -187,7 +187,7 @@ def test_replaces_failed_download_and_decode(monkeypatch):
             raise CalledProcessError(1, "ffmpeg")
         return str(number).encode()
 
-    monkeypatch.setattr(previews, "_decode", decode)
+    monkeypatch.setattr(previews, "decode_audio", decode)
     assert fetch(handler, tracks, 2) == [b"1", b"2"]
     assert requested == [0, 4, 1, 2]
 
@@ -199,7 +199,7 @@ def test_limits_attempts_even_when_both_catalogs_have_more_tracks(monkeypatch):
         catalog = [(track, f"{url}/{i}") for i, track in enumerate(tracks)]
         monkeypatch.setattr(previews, provider, AsyncMock(return_value=catalog))
     requests = []
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"song clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"song clip"))
 
     def handler(request):
         host = request.url.host
@@ -225,7 +225,7 @@ def test_catalog_rejects_oversize_bodies_and_falls_back(monkeypatch, declares_le
     monkeypatch.setattr(previews, "MAX_CATALOG_BYTES", 1024)
     deezer = AsyncMock(return_value=[("Track", DEEZER_CLIP)])
     monkeypatch.setattr(previews, "_deezer_tracks", deezer)
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     headers = {"Content-Length": "2048"} if declares_length else {}
 
     def handler(request):
@@ -244,7 +244,7 @@ def test_catalog_rejects_oversize_bodies_and_falls_back(monkeypatch, declares_le
 
 def test_deezer_stops_paging_and_keeps_previews_from_capped_pages(monkeypatch):
     monkeypatch.setattr(previews, "_itunes_tracks", AsyncMock(return_value=[]))
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     indices = []
 
     def handler(request):
@@ -280,7 +280,7 @@ def test_album_deadline_interrupts_stream_and_returns_partial_clips(monkeypatch)
     ]))
     deezer = AsyncMock(return_value=[])
     monkeypatch.setattr(previews, "_deezer_tracks", deezer)
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
 
     def handler(request):
         if str(request.url) == APPLE_CLIP:
@@ -319,7 +319,7 @@ def test_decode_cancellation_kills_and_reaps_ffmpeg(monkeypatch, tmp_path):
 
         monkeypatch.setattr(previews.os, "killpg", kill)
         monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=decoder))
-        task = asyncio.create_task(previews._decode(tmp_path / "preview"))
+        task = asyncio.create_task(previews.decode_audio(tmp_path / "preview"))
         await asyncio.wait_for(started.wait(), timeout=1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -350,7 +350,7 @@ def test_matches_curly_apostrophes_punctuation_editions_and_cobilled_artists(mon
                 return httpx.Response(200, content=b"apple")
         pytest.fail(f"Unexpected request {request.url}")
 
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -412,7 +412,7 @@ def test_format_characters_and_single_editions(suffix):
 
 
 def test_itunes_looks_up_japanese_release_in_matching_storefront(monkeypatch):
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     requests = []
 
     def handler(request):
@@ -444,7 +444,7 @@ def test_itunes_looks_up_japanese_release_in_matching_storefront(monkeypatch):
 def test_song_fallback_matches_track_and_artist_or_release(
     monkeypatch, provider, artist, expected_artist, album, collection, fallback_query,
 ):
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     requests = []
 
     def result(track, performer, collection, url):
@@ -494,7 +494,7 @@ def empty_catalog(request):
 
 
 def test_song_fallback_uses_title_when_album_has_no_tracks(monkeypatch):
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     storefronts = []
 
     def handler(request):
@@ -547,7 +547,7 @@ def test_ytdlp_only_after_both_providers_exhaust_album_and_song_lookups(monkeypa
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     decode = AsyncMock(return_value=b"full song")
-    monkeypatch.setattr(previews, "_decode", decode)
+    monkeypatch.setattr(previews, "decode_audio", decode)
     options = {} if size is None else {"ytdlp_max_filesize_bytes": size}
     settings = Settings("unused", ytdlp_max_seconds=150, **options)
     assert fetch(handler, [], title="-flag", artist=None, settings=settings) == [b"full song"]
@@ -578,7 +578,7 @@ def test_direct_youtube_audio_normalizes_url_and_cleans_up(monkeypatch):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     decode = AsyncMock(return_value=b"clip")
-    monkeypatch.setattr(previews, "_decode", decode)
+    monkeypatch.setattr(previews, "decode_audio", decode)
     settings = Settings("unused", enable_ytdlp_fallback=False, ytdlp_max_seconds=150)
     assert asyncio.run(previews.fetch_youtube_url(f"https://youtu.be/{YOUTUBE_ID}", settings)) == b"clip"
     path, seconds = decode.call_args.args
@@ -611,7 +611,7 @@ def test_ytdlp_rejects_oversize_or_partial_download(monkeypatch, name, size):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     decode = AsyncMock()
-    monkeypatch.setattr(previews, "_decode", decode)
+    monkeypatch.setattr(previews, "decode_audio", decode)
     assert fetch(empty_catalog, [], settings=Settings("unused", ytdlp_max_filesize_bytes=3)) == []
     decode.assert_not_awaited()
     assert output_paths and all(not directory.exists() for directory in output_paths)
@@ -696,7 +696,7 @@ def test_stalled_album_provider_leaves_time_for_song_lookup(monkeypatch):
 
     monkeypatch.setattr(previews, "_itunes_tracks", stall)
     monkeypatch.setattr(previews, "ALBUM_LOOKUP_SECONDS", 0.08)
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     spawn = AsyncMock(side_effect=AssertionError("Unexpected yt-dlp"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
 
@@ -771,7 +771,7 @@ def test_key_preserves_kana_voicing_and_non_latin_marks():
 
 @pytest.mark.parametrize("us_previews", [[], ["", "https://outside.example/untrusted"]])
 def test_itunes_tries_japan_when_us_release_has_no_usable_urls(monkeypatch, us_previews):
-    monkeypatch.setattr(previews, "_decode", AsyncMock(return_value=b"clip"))
+    monkeypatch.setattr(previews, "decode_audio", AsyncMock(return_value=b"clip"))
     lookups = []
 
     def handler(request):
@@ -983,7 +983,7 @@ def test_itunes_reserves_japan_attempt_after_us_preview_failures(monkeypatch, us
             raise CalledProcessError(1, "ffmpeg")
         return b"Japanese clip"
 
-    monkeypatch.setattr(previews, "_decode", decode)
+    monkeypatch.setattr(previews, "decode_audio", decode)
     assert fetch(handler, tracks) == [b"Japanese clip"]
     assert lookups == ["US", "JP"]
     assert len(downloads) == limit and downloads[-1] == japan_url
