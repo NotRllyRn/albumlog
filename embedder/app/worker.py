@@ -77,10 +77,10 @@ RETURNING jobs.id, jobs.payload, jobs.attempts
 
 FETCH_ALBUM = """
 SELECT albums.title, albums.status, albums.hidden, coalesce(
-    (SELECT artists.name FROM album_artists
+    (SELECT string_agg(artists.name, ', ' ORDER BY (album_artists.role = 'primary') DESC, album_artists.position, artists.id)
+     FROM album_artists
      JOIN artists ON artists.id = album_artists.artist_id
-     WHERE album_artists.album_id = albums.id
-     ORDER BY (album_artists.role = 'primary') DESC, album_artists.position, artists.id LIMIT 1),
+     WHERE album_artists.album_id = albums.id),
     ''
 ) AS artist, nullif(albums.provider_meta->>'audioSourceUrl', '') AS audio_source_url
 FROM albums WHERE albums.id = %s

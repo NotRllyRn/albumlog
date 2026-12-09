@@ -1025,3 +1025,43 @@ def test_youtube_album_named_cover_does_not_allow_cover_videos(variant):
 def test_youtube_allows_cover_phrase_explicitly_requested():
     video = youtube_entry(title="Song (Guitar Cover)")
     assert previews._youtube_video({"entries": [video]}, "Album", "Artist", "Song (Guitar Cover)") == YOUTUBE_URL
+
+
+def test_multi_artist_comma_queries_and_matching():
+    queries = previews._search_queries("Carolina Confessions", "Marcus King, The Marcus King Band")
+    assert "Marcus King Carolina Confessions" in queries
+    assert "The Marcus King Band Carolina Confessions" in queries
+    assert previews._artist_matches("The Marcus King Band", "Marcus King, The Marcus King Band")
+
+
+def test_edition_commentary_ost_and_album_suffixes_match():
+    assert previews._title_match_rank("Vessel", "Vessel (with commentary)") == 1
+    assert previews._title_match_rank("ionlyfitinyourarms (album)", "ionlyfitinyourarms") == 1
+    assert previews._title_match_rank("CONCRETE JUNGLE", "CONCRETE JUNGLE [THE OST]") == 1
+
+
+def test_one_edit_artist_and_various_artists_and_cross_script_release_matching():
+    assert previews._artist_matches("Garnett Silk", "Garnet Silk")
+    assert not previews._artist_matches("Abc", "Abd")
+
+    various = [{"title": "Anjunadeep The Yearbook 2025", "artist": {"name": "Various Artists"}}]
+    assert previews._pick_best_release(
+        various, "title", lambda r: r["artist"]["name"], "Anjunadeep The Yearbook 2025", "Anjunadeep",
+    ) is various[0]
+
+    generic = [{"title": "Greatest Hits", "artist": {"name": "Various Artists"}}]
+    assert previews._pick_best_release(
+        generic, "title", lambda r: r["artist"]["name"], "Greatest Hits", "Anjunadeep",
+    ) is None
+
+    cyrillic = [{"title": "Настоящее", "artist": {"name": "Валерий Меладзе"}}]
+    assert previews._pick_best_release(
+        cyrillic, "title", lambda r: r["artist"]["name"], "Настоящее", "Valery Meladze",
+    ) is cyrillic[0]
+    assert "Настоящее" in previews._search_queries("Настоящее", "Valery Meladze")
+
+    midori = [{"title": "Shinsekai", "artist": {"name": "Midori"}}]
+    assert previews._pick_best_release(
+        midori, "title", lambda r: r["artist"]["name"], "shinsekai", "ミドリ",
+    ) is midori[0]
+

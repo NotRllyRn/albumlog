@@ -4,10 +4,12 @@ import { and, desc, eq, gte, isNotNull, isNull, or, sql } from "drizzle-orm";
 
 import { albumArtists, albums, appSettings, artists, jobs } from "@/db/schema";
 import { CmsError } from "@/lib/cms-api";
+import { readImage, storeImage } from "@/lib/media";
 import { getSpotifyClient, isSpotifyError, spotifyCatalogConfigured, type SpotifyClient } from "@/lib/spotify";
 
 import type { Database, Transaction } from "./catalog";
-import { downloadImage } from "./media-download";
+import { isHigherResSameImage } from "./image-similarity";
+import { downloadImage, fetchRemoteImage } from "./media-download";
 import { httpsUrl } from "./provider-utils";
 import { fetchSpotifyArtistImage, linkedSpotifyArtistMatches, resolveSpotifyArtistArtwork } from "./spotify-artwork";
 
@@ -250,6 +252,74 @@ export class ArtistNotFound extends Error {
   }
 }
 
+async function loadCurrentArtistImage(imagePath: string | null, imageUrl: string | null) {
+  if (imagePath) {
+    const local = await readImage(imagePath).catch(() => null);
+    if (local) return local.bytes;
+  }
+  if (imageUrl) {
+    return fetchRemoteImage(imageUrl).catch(() => null);
+  }
+  return null;
+}
+
+async function tryStoreHdUpgrade(
+  currentPath: string | null,
+  currentUrl: string | null,
+  candidateUrl: string,
+): Promise<string | null> {
+  const currentBytes = await loadCurrentArtistImage(currentPath, currentUrl);
+  if (!currentBytes) return null;
+  const candidateBytes = await fetchRemoteImage(candidateUrl).catch(() => null);
+  if (!candidateBytes) return null;
+  if (!(await isHigherResSameImage(currentBytes, candidateBytes))) return null;
+  const stored = await storeImage(candidateBytes).catch(() => null);
+  return stored?.path ?? null;
+}
+
+export async function autoApprovePendingArtistArtwork(db: Database) {
+  const pending = await db.select({
+    id: artists.id,
+    imagePath: artists.imagePath,
+    imageUrl: artists.imageUrl,
+    pendingImageUrl: artists.pendingImageUrl,
+    revision: sql<string>`${artists.updatedAt}::text`,
+  }).from(artists)
+    .where(and(isNotNull(artists.pendingImageUrl), imageUnlocked))
+    .orderBy(artists.id);
+
+  const result = { checked: pending.length, autoApproved: 0, keptPending: 0 };
+  for (const artist of pending) {
+    if (!artist.pendingImageUrl) continue;
+    const upgradedPath = await tryStoreHdUpgrade(artist.imagePath, artist.imageUrl, artist.pendingImageUrl);
+    if (!upgradedPath) {
+      result.keptPending++;
+      continue;
+    }
+    const approved = await db.transaction(async (tx) => {
+      const now = new Date();
+      const [updated] = await tx.update(artists).set({
+        imagePath: upgradedPath,
+        imageUrl: artist.pendingImageUrl,
+        pendingImageUrl: null,
+        pendingImageDetectedAt: null,
+        updatedAt: now,
+      }).where(and(
+        eq(artists.id, artist.id),
+        imageUnlocked,
+        sql`${artists.updatedAt} = ${artist.revision}::timestamptz`,
+        eq(artists.pendingImageUrl, artist.pendingImageUrl!),
+      )).returning({ id: artists.id });
+      if (!updated) return false;
+      await tx.delete(appSettings).where(eq(appSettings.key, artworkSettingPrefix + artist.id));
+      return true;
+    });
+    if (approved) result.autoApproved++;
+    else result.keptPending++;
+  }
+  return result;
+}
+
 type ArtworkCheckOptions = { artistId?: string; skipMissingImages?: boolean };
 
 export function checkArtistArtworkUpdates(db: Database, fetchImage: FetchArtistImage, options?: ArtworkCheckOptions) {
@@ -264,8 +334,8 @@ async function runArtistArtworkCheck(
   const resume = scheduled?.cursor;
   const progress: ScanProgress = {};
   const catalog = resume && resume.stage !== "scan" ? [] : await db.select({
-    id: artists.id, spotifyId: artists.spotifyId, imageUrl: artists.imageUrl, lockedFields: artists.lockedFields,
-    pendingImageUrl: artists.pendingImageUrl,
+    id: artists.id, spotifyId: artists.spotifyId, imagePath: artists.imagePath, imageUrl: artists.imageUrl,
+    lockedFields: artists.lockedFields, pendingImageUrl: artists.pendingImageUrl,
     revision: sql<string>`${artists.updatedAt}::text`,
     observedUrl: sql<string | null>`case when ${appSettings.value}->>'spotifyId' = ${artists.spotifyId}
       then ${appSettings.value}->>'url' end`,
@@ -279,7 +349,7 @@ async function runArtistArtworkCheck(
     .orderBy(artists.id);
   if (artistId && !catalog.length) throw new ArtistNotFound();
 
-  const result = { checked: 0, queued: 0, skippedLocked: 0, failed: 0 };
+  const result = { checked: 0, queued: 0, autoApproved: 0, skippedLocked: 0, failed: 0 };
   const payload = () => ({ ...result, ...(artistId && { artistId }), ...(scheduled && { scheduled: true }) });
   try {
     for (const artist of catalog) {
@@ -307,13 +377,27 @@ async function runArtistArtworkCheck(
       const observed = { spotifyId: artist.spotifyId, url: image };
       if (latest ? !artist.pendingImageUrl && !artist.observedUrl : artist.observedUrl === image) continue;
 
-      const queued = await db.transaction(async (tx) => {
+      const upgradedPath = !latest && (artist.imagePath || artist.imageUrl)
+        ? await tryStoreHdUpgrade(artist.imagePath, artist.imageUrl, image)
+        : null;
+
+      const outcome = await db.transaction(async (tx) => {
         const now = new Date();
-        const [updated] = await tx.update(artists).set({
-          pendingImageUrl: latest ? null : image,
-          pendingImageDetectedAt: latest ? null : now,
-          updatedAt: now,
-        }).where(and(
+        const [updated] = await tx.update(artists).set(
+          upgradedPath
+            ? {
+                imagePath: upgradedPath,
+                imageUrl: image,
+                pendingImageUrl: null,
+                pendingImageDetectedAt: null,
+                updatedAt: now,
+              }
+            : {
+                pendingImageUrl: latest ? null : image,
+                pendingImageDetectedAt: latest ? null : now,
+                updatedAt: now,
+              },
+        ).where(and(
           eq(artists.id, artist.id),
           eq(artists.spotifyId, artist.spotifyId!),
           imageUnlocked,
@@ -321,19 +405,20 @@ async function runArtistArtworkCheck(
           sql`${artists.imageUrl} is not distinct from ${artist.imageUrl}`,
           sql`${artists.pendingImageUrl} is not distinct from ${artist.pendingImageUrl}`,
         )).returning({ id: artists.id });
-        if (!updated) return false;
+        if (!updated) return "none" as const;
 
         const key = artworkSettingPrefix + artist.id;
-        if (latest) {
+        if (latest || upgradedPath) {
           await tx.delete(appSettings).where(eq(appSettings.key, key));
-          return false;
+          return upgradedPath ? ("approved" as const) : ("cleared" as const);
         }
         await tx.insert(appSettings).values({ key, value: observed }).onConflictDoUpdate({
           target: appSettings.key, set: { value: observed, updatedAt: now },
         });
-        return true;
+        return "queued" as const;
       });
-      if (queued) result.queued++;
+      if (outcome === "queued") result.queued++;
+      else if (outcome === "approved") result.autoApproved++;
     }
     if (scheduled?.backfill) {
       progress.cursor = resume;

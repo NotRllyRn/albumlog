@@ -64,7 +64,8 @@ _EDITION_KEYWORDS = (
     r"deluxe|super\s+deluxe|expanded|extended|remaster(?:ed)?|anniversary|"
     r"collector'?s?|special|bonus(?:\s+tracks?)?|explicit|clean|standard|"
     r"edition|version|complete|legacy|reissue|mono|stereo|explicit\s+version|"
-    r"original\s+motion\s+picture\s+soundtrack|soundtrack"
+    r"original\s+motion\s+picture\s+soundtrack|soundtrack|the\s+ost|ost|"
+    r"with\s+commentary|commentary|album"
 )
 _TRAILING_BRACKET_EDITION_RE = re.compile(
     rf"\s*[\(\[]\s*(?:(?:\d{{4}}\s+)?(?:{_EDITION_KEYWORDS})[^\)\]]*|single|ep)\s*[\)\]]\s*$",
@@ -75,7 +76,7 @@ _TRAILING_DASH_EDITION_RE = re.compile(
     re.IGNORECASE,
 )
 _FEAT_RE = re.compile(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+([^\)\]]+)[\)\]]", re.IGNORECASE)
-_ARTIST_SPLIT_RE = re.compile(r"\s*(?:&|/|;|\band\b(?!\s+the\b)|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*", re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(r"\s*(?:,|&|/|;|\band\b(?!\s+the\b)|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*", re.IGNORECASE)
 _APOSTROPHE_RE = re.compile(r"['’‘`´]")
 _GENERIC_RELEASE_RE = re.compile(
     r"\b(?:collection|ultimate|anthology|essentials|greatest|best of|complete|gold|platinum|definitive|hits|"
@@ -230,6 +231,31 @@ def _artist_parts(name: str) -> set[str]:
     return {part for part in expanded if part}
 
 
+def _within_one_edit(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 6 or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    short, long = (a, b) if len(a) < len(b) else (b, a)
+    i = j = diffs = 0
+    while i < len(short) and j < len(long):
+        if short[i] == long[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
+def _scripts(text: str) -> set[str]:
+    return {script for ch in text if (script := _letter_script(ch))}
+
+
 def _artist_matches(candidate: str, expected: str) -> bool:
     if not expected:
         return True
@@ -239,7 +265,9 @@ def _artist_matches(candidate: str, expected: str) -> bool:
         return True
     cand_parts = _artist_parts(candidate)
     exp_parts = _artist_parts(expected)
-    return bool(cand_parts & exp_parts)
+    if cand_parts & exp_parts:
+        return True
+    return any(_within_one_edit(cp, ep) for cp in cand_parts for ep in exp_parts)
 
 
 def _distinctive_track(key: str) -> bool:
@@ -323,11 +351,51 @@ def _search_queries(title: str, artist: str) -> list[str]:
     clean_artist = _clean_query(artist)
     clean_title = _clean_query(title)
     base = _base_title(title)
-    queries = [f"{clean_artist} {clean_title}".strip()]
-    if base and _key(base) != _key(clean_title):
-        queries.append(f"{clean_artist} {base}".strip())
-    queries.extend(f"{clean_artist} {part}".strip() for part in _bilingual_parts(base))
+    artist_chunks = [part.strip() for part in clean_artist.split(",") if part.strip()]
+    prefixes = [artist_chunks[0]] if artist_chunks else [""]
+    if len(artist_chunks) > 1:
+        prefixes.extend(artist_chunks[1:3])
+    queries: list[str] = []
+    for prefix in prefixes:
+        queries.append(f"{prefix} {clean_title}".strip())
+        if base and _key(base) != _key(clean_title):
+            queries.append(f"{prefix} {base}".strip())
+        queries.extend(f"{prefix} {part}".strip() for part in _bilingual_parts(base))
+    title_scripts = _scripts(base or clean_title)
+    artist_scripts = _scripts(clean_artist)
+    # Cross-script releases (e.g. Latin artist + Cyrillic/CJK title) often index under native-script artist.
+    if base and title_scripts and artist_scripts and not (title_scripts & artist_scripts):
+        queries.append(base)
     return list(dict.fromkeys(q for q in queries if q))
+
+
+def _release_artist_compatible(credit: object, title: str, artist: str, rank: int) -> bool:
+    if not artist:
+        return True
+    if not isinstance(credit, str) or not credit.strip():
+        return False
+    if _artist_matches(credit, artist):
+        return True
+    title_key = _key(_base_title(title))
+    if not title_key or _GENERIC_RELEASE_RE.search(title_key):
+        return False
+    # Compilations (e.g. label-credited on Spotify, "Various Artists" on Deezer/iTunes) on exact distinctive title.
+    if _key(credit) == "various artists" and rank >= 2 and len(title_key) >= 8:
+        return True
+    # Cross-script artist transliteration (e.g. Valery Meladze <-> Валерий Меладзе, Kino <-> Кино, Masiwei <-> 马思唯)
+    # on an exact non-Latin or long distinctive album title.
+    cand_scripts = _scripts(credit)
+    exp_scripts = _scripts(artist)
+    title_scripts = _scripts(title)
+    if (
+        rank >= 2
+        and cand_scripts
+        and exp_scripts
+        and not (cand_scripts & exp_scripts)
+        and (("latin" not in title_scripts and len(title_key) >= 4) or len(title_key) >= 8)
+    ):
+        return True
+    return False
 
 
 def _pick_best_release(results: list[dict], title_field: str, get_artist, title: str, artist: str) -> dict | None:
@@ -341,7 +409,7 @@ def _pick_best_release(results: list[dict], title_field: str, get_artist, title:
         if not rank:
             continue
         credit = get_artist(release)
-        if artist and (not isinstance(credit, str) or not _artist_matches(credit, artist)):
+        if not _release_artist_compatible(credit, title, artist, rank):
             continue
         if rank > best_rank:
             best = release
@@ -702,12 +770,14 @@ async def _download_youtube_audio(url: str, settings: Settings, *, preview: bool
     max_bytes = settings.ytdlp_max_filesize_bytes
     max_filesize = "25M" if max_bytes == 25 * 1024 * 1024 else str(max_bytes)
     direct = "[protocol^=http][protocol!=http_dash_segments]"
-    audio_format = f"bestaudio[filesize<={max_filesize}]{direct}/bestaudio[filesize_approx<={max_filesize}]{direct}"
+    audio_format = f"bestaudio[filesize<={max_filesize}]{direct}/bestaudio[filesize_approx<={max_filesize}]{direct}/bestaudio{direct}"
     duration_filter = ("--match-filter", "duration >= 30 & duration < 900") if preview else ()
+    section_args = () if preview else ("--download-sections", f"*0:00-{settings.ytdlp_max_seconds}")
+    filesize_args = ("--max-filesize", max_filesize) if preview else ()
     with TemporaryDirectory(prefix="albumlog-youtube-") as directory:
         await _run_process(
             *_YOUTUBE_COMMAND, "--no-playlist", "--no-exec", "--format", audio_format,
-            "--max-filesize", max_filesize, *duration_filter, "--retries", "1",
+            *filesize_args, *duration_filter, *section_args, "--retries", "1",
             "--output", str(Path(directory) / "yt-%(id)s.%(ext)s"), "--", url,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
