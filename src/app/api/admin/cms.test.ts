@@ -281,8 +281,18 @@ describe("Admin YouTube audio routes", () => {
     }));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
-      results: [{ ...result, url: videoUrl, thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` }],
+      results: [{
+        ...result,
+        kind: "video",
+        playlistId: null,
+        trackCount: null,
+        url: videoUrl,
+        thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      }],
     });
+    expect(normalizeYouTubeUrl("https://music.youtube.com/playlist?list=OLAK5uy_k1234567890")).toBe(
+      "https://www.youtube.com/playlist?list=OLAK5uy_k1234567890",
+    );
   });
 
   it("reports an offline embedder and malformed upstream results", async () => {

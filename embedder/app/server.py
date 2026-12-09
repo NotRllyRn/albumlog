@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
-from .previews import search_youtube
+from .previews import inspect_youtube, search_youtube
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -22,6 +22,10 @@ class TextRequest(BaseModel):
 class YouTubeSearchRequest(BaseModel):
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]+$")]
     limit: Annotated[int, Field(strict=True)] = 6
+
+
+class YouTubeInspectRequest(BaseModel):
+    url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048, pattern=r"^[^\x00]+$")]
 
 
 def create_app(settings: "Settings", models: "Models", worker: "Worker") -> FastAPI:
@@ -89,5 +93,17 @@ def create_app(settings: "Settings", models: "Models", worker: "Worker") -> Fast
                 raise HTTPException(status_code=504, detail="YouTube search timed out. Try again.") from exc
             except (OSError, SubprocessError, ValueError) as exc:
                 raise HTTPException(status_code=502, detail="YouTube search failed. Try again.") from exc
+
+    @app.post("/inspect-youtube")
+    async def youtube_inspect(request: YouTubeInspectRequest):
+        if search_slot.locked():
+            raise HTTPException(status_code=503, detail="YouTube inspect is busy. Try again.")
+        async with search_slot:
+            try:
+                return await inspect_youtube(request.url)
+            except TimeoutError as exc:
+                raise HTTPException(status_code=504, detail="YouTube inspect timed out. Try again.") from exc
+            except (OSError, SubprocessError, ValueError) as exc:
+                raise HTTPException(status_code=502, detail="Could not inspect YouTube URL.") from exc
 
     return app

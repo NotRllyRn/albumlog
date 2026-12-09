@@ -99,7 +99,13 @@ _YOUTUBE_LABEL_RE = re.compile(
     r"\s*[\])]?\s*$", re.IGNORECASE,
 )
 _YOUTUBE_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+_YOUTUBE_PLAYLIST_ID_RE = re.compile(r"[A-Za-z0-9_-]{12,64}")
 _YOUTUBE_URL_RE = re.compile(r"https://(?:www\.youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11})")
+_YOUTUBE_PLAYLIST_URL_RE = re.compile(r"https://(?:(?:www|music)\.)?youtube\.com/playlist\?list=([A-Za-z0-9_-]{12,64})")
+YOUTUBE_SINGLE_MAX_SECONDS = 360  # 6 minutes
+YOUTUBE_SLICE_COUNT = 5
+YOUTUBE_PLAYLIST_SEARCH_LIMIT = 3
+YOUTUBE_MAX_PLAYLIST_ITEMS = 40
 _YOUTUBE_TITLE_SEPARATOR_RE = re.compile(r"\s+[-|]\s+|:\s+")
 _BILINGUAL_TITLE_RE = re.compile(r"(.+?)\s*\(([^()]+)\)")
 _CJK_PREFIXES = ("CJK ", "HIRAGANA ", "KATAKANA ", "HANGUL ", "BOPOMOFO ", "IDEOGRAPHIC ")
@@ -730,18 +736,72 @@ def _youtube_watch_url(video_id: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+def _youtube_playlist_url(playlist_id: str) -> str:
+    return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+
+async def _search_youtube_playlists(query: str, limit: int) -> list[dict]:
+    if limit <= 0:
+        return []
+    from urllib.parse import quote_plus
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}&sp=EgIQAw%253D%253D"
+    try:
+        async with asyncio.timeout(12):
+            output = await _run_process(
+                *_YOUTUBE_COMMAND, "--dump-single-json", "--flat-playlist", "--skip-download",
+                "--playlist-end", str(limit * 2), "--", search_url,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+    except (TimeoutError, OSError, subprocess.SubprocessError):
+        return []
+    metadata = json.loads(output or b"null")
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), list):
+        return []
+    results = []
+    seen = set()
+    for entry in metadata["entries"]:
+        if not isinstance(entry, dict):
+            continue
+        playlist_id = entry.get("id")
+        if not isinstance(playlist_id, str) or not _YOUTUBE_PLAYLIST_ID_RE.fullmatch(playlist_id) or playlist_id in seen:
+            continue
+        seen.add(playlist_id)
+        title = entry.get("title")
+        channel = entry.get("channel") or entry.get("uploader")
+        track_count = entry.get("playlist_count")
+        thumbnails = entry.get("thumbnails")
+        thumb = thumbnails[-1].get("url") if isinstance(thumbnails, list) and thumbnails and isinstance(thumbnails[-1], dict) else None
+        results.append({
+            "kind": "playlist",
+            "videoId": None,
+            "playlistId": playlist_id,
+            "title": title if isinstance(title, str) and title else playlist_id,
+            "channel": channel if isinstance(channel, str) and channel else None,
+            "durationSeconds": None,
+            "trackCount": track_count if isinstance(track_count, int) and track_count > 0 else None,
+            "url": _youtube_playlist_url(playlist_id),
+            "thumbnailUrl": thumb if isinstance(thumb, str) and thumb.startswith("https://") else None,
+        })
+        if len(results) == limit:
+            break
+    return results
+
+
 async def search_youtube(query: str, limit: int) -> list[dict]:
+    playlist_limit = min(YOUTUBE_PLAYLIST_SEARCH_LIMIT, max(1, limit // 2)) if limit >= 3 else 0
+    playlists = await _search_youtube_playlists(query, playlist_limit)
+    video_limit = max(1, limit - len(playlists))
     async with asyncio.timeout(20):
         output = await _run_process(
             *_YOUTUBE_COMMAND, "--dump-single-json", "--flat-playlist", "--skip-download",
-            "--", f"ytsearch{limit}:{query}",
+            "--", f"ytsearch{video_limit}:{query}",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
     metadata = json.loads(output or b"null")
     if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), list):
         raise ValueError("Invalid YouTube search response")
 
-    results = []
+    videos = []
     seen = set()
     for entry in metadata["entries"]:
         if not isinstance(entry, dict):
@@ -753,17 +813,270 @@ async def search_youtube(query: str, limit: int) -> list[dict]:
         title = entry.get("title")
         channel = entry.get("channel") or entry.get("uploader")
         duration = entry.get("duration")
-        results.append({
+        videos.append({
+            "kind": "video",
             "videoId": video_id,
+            "playlistId": None,
             "title": title if isinstance(title, str) and title else video_id,
             "channel": channel if isinstance(channel, str) and channel else None,
             "durationSeconds": duration if type(duration) in (int, float) and 0 <= duration < float("inf") else None,
+            "trackCount": None,
             "url": _youtube_watch_url(video_id),
             "thumbnailUrl": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
         })
-        if len(results) == limit:
+        if len(videos) == video_limit:
             break
-    return results
+    return (playlists + videos)[:limit]
+
+
+async def inspect_youtube(url: str) -> dict:
+    playlist_match = _YOUTUBE_PLAYLIST_URL_RE.fullmatch(url)
+    if playlist_match:
+        playlist_id = playlist_match[1]
+        async with asyncio.timeout(20):
+            output = await _run_process(
+                *_YOUTUBE_COMMAND, "--dump-single-json", "--flat-playlist", "--skip-download",
+                "--playlist-end", str(YOUTUBE_MAX_PLAYLIST_ITEMS), "--", _youtube_playlist_url(playlist_id),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+        metadata = json.loads(output or b"null")
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("entries"), list):
+            raise ValueError("Could not read YouTube playlist.")
+        items = []
+        for entry in metadata["entries"]:
+            if not isinstance(entry, dict):
+                continue
+            vid = entry.get("id")
+            if not isinstance(vid, str) or not _YOUTUBE_ID_RE.fullmatch(vid):
+                continue
+            dur = entry.get("duration")
+            items.append({
+                "videoId": vid,
+                "title": entry.get("title") if isinstance(entry.get("title"), str) and entry.get("title") else vid,
+                "durationSeconds": dur if type(dur) in (int, float) and 0 <= dur < float("inf") else None,
+                "url": _youtube_watch_url(vid),
+            })
+        return {
+            "kind": "playlist",
+            "playlistId": playlist_id,
+            "title": metadata.get("title") if isinstance(metadata.get("title"), str) else playlist_id,
+            "channel": metadata.get("channel") or metadata.get("uploader") or None,
+            "url": _youtube_playlist_url(playlist_id),
+            "items": items,
+        }
+
+    video_match = _YOUTUBE_URL_RE.fullmatch(url)
+    if not video_match:
+        raise ValueError("Invalid YouTube URL.")
+    video_id = video_match[1]
+    async with asyncio.timeout(20):
+        output = await _run_process(
+            *_YOUTUBE_COMMAND, "--no-playlist", "--dump-single-json", "--skip-download",
+            "--", _youtube_watch_url(video_id),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+    metadata = json.loads(output or b"null")
+    if not isinstance(metadata, dict):
+        raise ValueError("Could not read YouTube video metadata.")
+    duration = metadata.get("duration")
+    dur_val = duration if type(duration) in (int, float) and 0 <= duration < float("inf") else None
+    raw_chapters = metadata.get("chapters")
+    chapters = []
+    if isinstance(raw_chapters, list):
+        for ch in raw_chapters:
+            if not isinstance(ch, dict):
+                continue
+            start = ch.get("start_time")
+            end = ch.get("end_time")
+            ch_title = ch.get("title")
+            if (
+                isinstance(ch_title, str) and ch_title.strip()
+                and type(start) in (int, float) and type(end) in (int, float)
+                and 0 <= start < end
+            ):
+                chapters.append({
+                    "title": ch_title.strip(),
+                    "startSeconds": round(float(start), 2),
+                    "endSeconds": round(float(end), 2),
+                })
+    return {
+        "kind": "video",
+        "videoId": video_id,
+        "title": metadata.get("title") if isinstance(metadata.get("title"), str) else video_id,
+        "channel": metadata.get("channel") or metadata.get("uploader") or None,
+        "durationSeconds": dur_val,
+        "url": _youtube_watch_url(video_id),
+        "chapters": chapters,
+    }
+
+
+async def _download_youtube_section(
+    url: str, settings: Settings, start_sec: float, end_sec: float,
+    *, consume_file=None,
+) -> bytes:
+    max_bytes = settings.ytdlp_max_filesize_bytes
+    max_filesize = "25M" if max_bytes == 25 * 1024 * 1024 else str(max_bytes)
+    direct = "[protocol^=http][protocol!=http_dash_segments]"
+    audio_format = f"bestaudio[filesize<={max_filesize}]{direct}/bestaudio[filesize_approx<={max_filesize}]{direct}/bestaudio{direct}"
+    span = max(5, int(end_sec - start_sec))
+    with TemporaryDirectory(prefix="albumlog-youtube-") as directory:
+        await _run_process(
+            *_YOUTUBE_COMMAND, "--no-playlist", "--no-exec", "--format", audio_format,
+            "--download-sections", f"*{int(start_sec)}-{int(end_sec)}", "--retries", "1",
+            "--output", str(Path(directory) / "yt-%(id)s.%(ext)s"), "--", url,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        files = [path for path in Path(directory).glob("yt-*") if path.is_file()]
+        if len(files) != 1 or files[0].name.endswith((".part", ".ytdl")) or files[0].stat().st_size > max_bytes:
+            raise ValueError("YouTube did not return a complete audio file within the size limit")
+        if consume_file is not None:
+            await consume_file(files[0])
+        return await decode_audio(files[0], min(span, settings.ytdlp_max_seconds))
+
+
+def _match_youtube_segments(segments: list[tuple[str, object]], tracks: list) -> dict:
+    """Match playlist items or video chapters to DB tracks by title, falling back to 1:1 position if counts match."""
+    if not tracks or not segments:
+        return {}
+    by_key = {}
+    for seg_title, payload in segments:
+        k = _track_key(seg_title)
+        if k:
+            by_key.setdefault(k, payload)
+    matched = {}
+    for track in tracks:
+        k = _track_key(track.title)
+        if k in by_key:
+            matched[track] = by_key[k]
+    if len(matched) == len(tracks):
+        return matched
+    if len(segments) == len(tracks) and len(matched) < len(tracks):
+        for track, (_, payload) in zip(tracks, segments):
+            matched.setdefault(track, payload)
+    return matched
+
+
+async def fetch_youtube_source(
+    source_url: str, tracks: list, settings: Settings, *, on_track_file=None,
+) -> tuple[list[bytes], dict]:
+    """Fetch audio clips from a YouTube video or playlist URL.
+
+    Returns (album_clips, track_clips_dict).
+    - Playlist URL: 30s clip per matched track (or up to max_preview_tracks if no DB tracks).
+    - Chaptered video (>= 2 chapters): 30s clip per matched chapter (or up to max_preview_tracks).
+    - Short unchaptered video (< 6 min): 1 clip (and maps to single track if len(tracks) == 1).
+    - Long unchaptered video (>= 6 min): 5 evenly spaced 30s slices across the duration.
+    """
+    info = await inspect_youtube(source_url)
+    album_clips: list[bytes] = []
+    track_clips: dict = {}
+
+    if info["kind"] == "playlist":
+        items = info["items"]
+        if not items:
+            raise ValueError("YouTube playlist has no playable videos.")
+        matched = _match_youtube_segments([(item["title"], item) for item in items], tracks)
+        if matched:
+            for track in tracks:
+                item = matched.get(track)
+                if not item:
+                    continue
+                try:
+                    async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+                        pcm = await _download_youtube_section(
+                            item["url"], settings, 0, PREVIEW_SECONDS,
+                            consume_file=(lambda path, t=track: on_track_file(t, path)) if on_track_file else None,
+                        )
+                    track_clips[track] = pcm
+                    album_clips.append(pcm)
+                except (TimeoutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                    log.warning("Could not download playlist track %r (%s)", track.title, type(exc).__name__)
+        else:
+            chosen = select_tracks([item["url"] for item in items], settings.max_preview_tracks)
+            for item_url in chosen:
+                try:
+                    async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+                        pcm = await _download_youtube_section(item_url, settings, 0, PREVIEW_SECONDS)
+                    album_clips.append(pcm)
+                except (TimeoutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                    log.warning("Could not download playlist item %r (%s)", item_url, type(exc).__name__)
+        if not album_clips:
+            raise ValueError("Could not download audio from the saved YouTube playlist.")
+        return album_clips, track_clips
+
+    # Video URL
+    video_url = info["url"]
+    chapters = info["chapters"]
+    duration = info["durationSeconds"] or 0
+
+    if len(chapters) >= 2:
+        matched = _match_youtube_segments([(ch["title"], ch) for ch in chapters], tracks)
+        if matched:
+            for track in tracks:
+                ch = matched.get(track)
+                if not ch:
+                    continue
+                start = ch["startSeconds"]
+                end = min(ch["endSeconds"], start + PREVIEW_SECONDS)
+                try:
+                    async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+                        pcm = await _download_youtube_section(
+                            video_url, settings, start, end,
+                            consume_file=(lambda path, t=track: on_track_file(t, path)) if on_track_file else None,
+                        )
+                    track_clips[track] = pcm
+                    album_clips.append(pcm)
+                except (TimeoutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                    log.warning("Could not download chapter %r (%s)", track.title, type(exc).__name__)
+        else:
+            indices = [round(i * (len(chapters) - 1) / (min(len(chapters), settings.max_preview_tracks) - 1))
+                       for i in range(min(len(chapters), settings.max_preview_tracks))]
+            for idx in dict.fromkeys(indices):
+                ch = chapters[idx]
+                start = ch["startSeconds"]
+                end = min(ch["endSeconds"], start + PREVIEW_SECONDS)
+                try:
+                    async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+                        pcm = await _download_youtube_section(video_url, settings, start, end)
+                    album_clips.append(pcm)
+                except (TimeoutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                    log.warning("Could not download chapter %r (%s)", ch["title"], type(exc).__name__)
+        if album_clips:
+            return album_clips, track_clips
+
+    # Unchaptered video
+    if duration >= YOUTUBE_SINGLE_MAX_SECONDS:
+        # Long unchaptered album video (>= 6 min): sample 5 evenly spaced 30s slices.
+        offsets = [
+            min(30, duration * 0.05),
+            duration * 0.25,
+            duration * 0.50,
+            duration * 0.75,
+            max(0, min(duration - PREVIEW_SECONDS, duration * 0.90)),
+        ]
+        for start in offsets:
+            end = min(duration, start + PREVIEW_SECONDS)
+            if end - start < 5:
+                continue
+            try:
+                async with asyncio.timeout(settings.ytdlp_timeout_seconds):
+                    pcm = await _download_youtube_section(video_url, settings, start, end)
+                album_clips.append(pcm)
+            except (TimeoutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                log.warning("Could not download slice at %ss (%s)", int(start), type(exc).__name__)
+        if album_clips:
+            return album_clips, track_clips
+
+    # Short video (< 6 min) or fallback
+    single_track = tracks[0] if len(tracks) == 1 else None
+    pcm = await _download_youtube_section(
+        video_url, settings, 0, min(duration or settings.ytdlp_max_seconds, settings.ytdlp_max_seconds),
+        consume_file=(lambda path: on_track_file(single_track, path)) if (single_track and on_track_file) else None,
+    )
+    album_clips.append(pcm)
+    if single_track:
+        track_clips[single_track] = pcm
+    return album_clips, track_clips
 
 
 async def _download_youtube_audio(url: str, settings: Settings, *, preview: bool = False) -> bytes:

@@ -113,7 +113,12 @@ export function getAlbum(id: string) {
   });
 }
 
-export async function saveAlbumAudioSource(id: string, audioSourceUrl: string | null, reembed: boolean) {
+export async function saveAlbumAudioSource(
+  id: string,
+  audioSourceUrl: string | null,
+  reembed: boolean,
+  importTracks?: ReadonlyArray<{ title: string; durationMs: number | null }>,
+) {
   const { db } = getDatabase();
   return db.transaction(async (tx) => {
     const now = new Date();
@@ -123,9 +128,31 @@ export async function saveAlbumAudioSource(id: string, audioSourceUrl: string | 
         ? sql`jsonb_set(${albums.providerMeta}, '{audioSourceUrl}', to_jsonb(${audioSourceUrl}::text))`
         : sql`${albums.providerMeta} - 'audioSourceUrl'`,
       updatedAt: now,
-    }).where(eq(albums.id, id)).returning({ id: albums.id });
+    }).where(eq(albums.id, id)).returning({ id: albums.id, lengthMs: albums.lengthMs });
     if (!album) throw new CmsError("Album not found.", 404);
-    if (!reembed || !audioSourceUrl) return { audioSourceUrl, queued: false };
+
+    let importedTracks = 0;
+    if (audioSourceUrl && importTracks?.length) {
+      const existing = await tx.select({ id: tracks.id }).from(tracks).where(eq(tracks.albumId, album.id)).limit(1);
+      if (existing.length === 0) {
+        await tx.insert(tracks).values(
+          importTracks.map((track, idx) => ({
+            albumId: album.id,
+            discNumber: 1,
+            trackNumber: idx + 1,
+            title: track.title,
+            durationMs: track.durationMs,
+          })),
+        );
+        importedTracks = importTracks.length;
+        const totalMs = importTracks.reduce((sum, track) => sum + (track.durationMs ?? 0), 0);
+        if (album.lengthMs === null && totalMs > 0) {
+          await tx.update(albums).set({ lengthMs: totalMs }).where(eq(albums.id, album.id));
+        }
+      }
+    }
+
+    if (!reembed || !audioSourceUrl) return { audioSourceUrl, queued: false, ...(importedTracks ? { importedTracks } : {}) };
 
     // A running job may have read the old source. Reuse a job that has yet to run again.
     const [job] = await tx.select({ id: jobs.id }).from(jobs).where(and(
@@ -140,7 +167,7 @@ export async function saveAlbumAudioSource(id: string, audioSourceUrl: string | 
     } else {
       await tx.insert(jobs).values({ type: "embed_audio", payload: { albumId: album.id } });
     }
-    return { audioSourceUrl, queued: true };
+    return { audioSourceUrl, queued: true, ...(importedTracks ? { importedTracks } : {}) };
   });
 }
 

@@ -347,10 +347,25 @@ class Worker:
     def _embed_album(self, conn, job, album_id: UUID, album) -> None:
         audio_source_url = album["audio_source_url"]
         matched = []
+        tracks = [Track(**row) for row in conn.execute(FETCH_TRACKS, (album_id,))]
         if audio_source_url:
-            clips = [asyncio.run(previews.fetch_youtube_url(audio_source_url, self.settings))]
+            store = album["status"] in PREVIEW_STATUSES and not album["hidden"]
+            directory = self.settings.previews_dir
+
+            async def on_track_file(track: Track, source: Path) -> None:
+                if store:
+                    try:
+                        await stored_previews.publish_preview(conn, album_id, track, directory, source)
+                    except (OSError, psycopg.Error, subprocess.SubprocessError, ValueError):
+                        log.exception("Could not store YouTube preview for track %s", track.id)
+
+            clips, track_clips = asyncio.run(previews.fetch_youtube_source(
+                audio_source_url, tracks, self.settings, on_track_file=on_track_file if store else None,
+            ))
+            if track_clips:
+                matched = [track for track in tracks if track in track_clips]
+                clips = [track_clips[track] for track in matched]
         else:
-            tracks = [Track(**row) for row in conn.execute(FETCH_TRACKS, (album_id,))]
             catalogs: AlbumCatalogs = {}
             if tracks:
                 track_clips = asyncio.run(self._fetch_track_clips(conn, album_id, album, tracks, catalogs))

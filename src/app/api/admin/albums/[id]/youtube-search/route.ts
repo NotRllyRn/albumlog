@@ -4,19 +4,35 @@ import { isRecordId } from "@/lib/admin-dashboard";
 import { adminJson } from "@/lib/auth";
 import { guardCms, invalidId, readCmsInput, type IdContext } from "@/lib/cms-api";
 import { embedderUrl } from "@/lib/embedder";
-import { isYouTubeVideoId, youtubeWatchUrl, type YouTubeSearchResult } from "@/lib/youtube";
+import {
+  isYouTubePlaylistId,
+  isYouTubeVideoId,
+  youtubePlaylistUrl,
+  youtubeWatchUrl,
+  type YouTubeSearchResult,
+} from "@/lib/youtube";
 
 const input = z.strictObject({
   query: z.string().trim().min(1).max(200).refine((value) => !value.includes("\0"), "Enter a search query."),
 });
 
+const itemSchema = z.object({
+  kind: z.enum(["video", "playlist"]).optional().default("video"),
+  videoId: z.string().nullable().optional().default(null),
+  playlistId: z.string().nullable().optional().default(null),
+  title: z.string(),
+  channel: z.string().nullable(),
+  durationSeconds: z.number().nonnegative().nullable().optional().default(null),
+  trackCount: z.number().int().positive().nullable().optional().default(null),
+  thumbnailUrl: z.string().nullable().optional().default(null),
+}).refine((item) => (
+  item.kind === "playlist"
+    ? typeof item.playlistId === "string" && isYouTubePlaylistId(item.playlistId)
+    : typeof item.videoId === "string" && isYouTubeVideoId(item.videoId)
+));
+
 const output = z.object({
-  results: z.array(z.object({
-    videoId: z.string().refine(isYouTubeVideoId),
-    title: z.string(),
-    channel: z.string().nullable(),
-    durationSeconds: z.number().nonnegative().nullable(),
-  })).max(8),
+  results: z.array(itemSchema).max(8),
 });
 
 export async function POST(request: Request, { params }: IdContext) {
@@ -34,7 +50,7 @@ export async function POST(request: Request, { params }: IdContext) {
   const baseUrl = embedderUrl();
   if (!baseUrl) return offline();
 
-  const signal = AbortSignal.timeout(25_000);
+  const signal = AbortSignal.timeout(30_000);
   let response: Response;
   try {
     response = await fetch(`${baseUrl}/search-youtube`, {
@@ -55,11 +71,33 @@ export async function POST(request: Request, { params }: IdContext) {
   try {
     const result = output.safeParse(await response.json());
     if (!result.success) return failed();
-    const results: YouTubeSearchResult[] = result.data.results.map((video) => ({
-      ...video,
-      url: youtubeWatchUrl(video.videoId),
-      thumbnailUrl: `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`,
-    }));
+    const results: YouTubeSearchResult[] = result.data.results.map((item) => {
+      if (item.kind === "playlist" && item.playlistId) {
+        return {
+          kind: "playlist",
+          videoId: null,
+          playlistId: item.playlistId,
+          title: item.title,
+          channel: item.channel,
+          durationSeconds: null,
+          trackCount: item.trackCount,
+          url: youtubePlaylistUrl(item.playlistId),
+          thumbnailUrl: item.thumbnailUrl && item.thumbnailUrl.startsWith("https://") ? item.thumbnailUrl : null,
+        };
+      }
+      const videoId = item.videoId!;
+      return {
+        kind: "video",
+        videoId,
+        playlistId: null,
+        title: item.title,
+        channel: item.channel,
+        durationSeconds: item.durationSeconds,
+        trackCount: null,
+        url: youtubeWatchUrl(videoId),
+        thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      };
+    });
     return adminJson({ results });
   } catch {
     return signal.aborted ? timedOut() : failed();
