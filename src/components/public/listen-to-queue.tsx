@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { CoverArt, VinylDisc, artistLine } from "@/components/public/cover-art";
-import { PopularityFocus, PopularityMeter, formatPlays, popularityLevels } from "@/components/public/popularity";
+import { PopularityFocus, PopularityMeter, formatPopularitySummary, popularityLevels } from "@/components/public/popularity";
 import type { Json, QueueAlbum } from "@/components/public/types";
 import type { getListenToPage, getRandomListenTo } from "@/lib/public-discovery";
 
@@ -171,7 +171,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
           <ul className="queue-grid" aria-label="Queued records">
             {albums.map((album) => {
               const state = pick?.album.id === album.id ? "picked" : undefined;
-              const plays = formatPlays(album.lastfmPlaycount);
+              const summary = formatPopularitySummary(album);
               return (
                 <li key={album.id} data-queue-id={album.id} data-state={state} className="queue-item">
                   <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="queue-card">
@@ -183,7 +183,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
                     <span className="queue-artist">{artistLine(album.artists)}</span>
                     <span className="queue-meta">
                       <span className="num">{year(album) ?? "—"}</span>
-                      <PopularityMeter level={levels.get(album.id) ?? 0} plays={plays} />
+                      <PopularityMeter level={levels.get(album.id) ?? 0} plays={summary} />
                     </span>
                   </Link>
                   {album.loggedEdition && <LoggedEditionLink edition={album.loggedEdition} />}

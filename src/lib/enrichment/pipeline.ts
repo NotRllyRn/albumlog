@@ -10,6 +10,7 @@ import { getSpotifyClient, isSpotifyAlbumId, spotifyCatalogConfigured } from "@/
 import * as apple from "./apple-music";
 import { canonicalizeGenre, getCanonicalGenreAllowlist, normalizeGenreKey } from "./canonical-genres";
 import { AlbumNotFound, albumCredits, type Database, primaryArtist, spotifyTrackFields, type Transaction } from "./catalog";
+import * as deezer from "./deezer";
 import * as discogs from "./discogs";
 import * as lastfm from "./lastfm";
 import { fetchRemoteImage } from "./media-download";
@@ -34,12 +35,14 @@ const albumFields = {
   coverUrl: albums.coverUrl,
   mbid: albums.mbid,
   lastfmUrl: albums.lastfmUrl,
+  lastfmListeners: albums.lastfmListeners,
   lastfmPlaycount: albums.lastfmPlaycount,
+  deezerFans: albums.deezerFans,
   discogsId: albums.discogsId,
   appleMusicId: albums.appleMusicId,
 };
 
-type Provider = "spotify" | "lastfm" | "musicbrainz" | "discogs" | "apple_music";
+type Provider = "spotify" | "lastfm" | "deezer" | "musicbrainz" | "discogs" | "apple_music";
 type Genre = WeightedTag & { source: Provider };
 
 export const MAX_AUTO_GENRES = 5;
@@ -172,8 +175,9 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
   }
 
   let spotifyError: unknown;
-  const [lastfmInfo, musicBrainzInfo, spotifyAlbum] = await Promise.all([
+  const [lastfmInfo, deezerInfo, musicBrainzInfo, spotifyAlbum] = await Promise.all([
     artist ? lookup("lastfm", () => lastfm.getAlbumInfo(artist.name, album.title, allowlist)) : null,
+    artist ? lookup("deezer", () => deezer.getAlbumPopularity(artist.name, album.title)) : null,
     lookupMusicBrainz(),
     isSpotifyAlbumId(album.spotifyId) && await spotifyCatalogConfigured(db) ? lookup("spotify", async () => {
       try {
@@ -281,12 +285,26 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
     }
 
     const playcount = lastfmInfo?.lastfmPlaycount;
-    if (playcount !== undefined) {
-      if (current.lockedFields.lastfmPlaycount === true) result.skippedLockedFields.push("lastfmPlaycount");
-      else if (playcount !== current.lastfmPlaycount) {
-        changes.lastfmPlaycount = playcount;
-        result.appliedFields.push("lastfmPlaycount");
+    const listeners = lastfmInfo?.lastfmListeners;
+    if (playcount !== undefined || listeners !== undefined) {
+      if (current.lockedFields.lastfmPlaycount === true) {
+        result.skippedLockedFields.push("lastfmPlaycount");
+      } else {
+        if (playcount !== undefined && playcount !== current.lastfmPlaycount) {
+          changes.lastfmPlaycount = playcount;
+          result.appliedFields.push("lastfmPlaycount");
+        }
+        if (listeners !== undefined && listeners !== current.lastfmListeners) {
+          changes.lastfmListeners = listeners;
+          result.appliedFields.push("lastfmListeners");
+        }
       }
+    }
+
+    const deezerFans = deezerInfo?.deezerFans;
+    if (deezerFans !== undefined && deezerFans !== current.deezerFans) {
+      changes.deezerFans = deezerFans;
+      result.appliedFields.push("deezerFans");
     }
 
     if (storedCover) {
@@ -303,6 +321,26 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
       await saveAlbumTracks(tx, current.id, updated.tracks);
       result.appliedFields.push("tracks");
     }
+    if (deezerInfo?.tracks.length) {
+      const savedTracks = edits.appliedFields.includes("tracks")
+        ? await tx.select({
+          id: tracks.id, title: tracks.title, discNumber: tracks.discNumber,
+          trackNumber: tracks.trackNumber, deezerRank: tracks.deezerRank,
+        }).from(tracks).where(eq(tracks.albumId, current.id))
+        : tracklist;
+      const ranks = deezer.matchDeezerTrackRanks(savedTracks, deezerInfo.tracks);
+      let updatedTracks = 0;
+      for (const track of savedTracks) {
+        const rank = ranks.get(track.id);
+        if (rank !== undefined && rank !== track.deezerRank) {
+          await tx.update(tracks).set({ deezerRank: rank }).where(eq(tracks.id, track.id));
+          updatedTracks++;
+        }
+      }
+      if (updatedTracks > 0 && !result.appliedFields.includes("tracks")) {
+        result.appliedFields.push("tracks");
+      }
+    }
     if (result.appliedFields.length) {
       await tx.update(albums).set({ ...changes, updatedAt: new Date() })
         .where(eq(albums.id, current.id));
@@ -311,6 +349,28 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
     await updateAlbumMetadataVector(tx, album.id);
     return result;
   });
+
+  // Populate per-track Last.fm stats outside the transaction lock when configured.
+  if (artist && process.env.LASTFM_API_KEY) {
+    const missingLastfmTracks = await db.select({ id: tracks.id, title: tracks.title }).from(tracks)
+      .where(and(eq(tracks.albumId, album.id), sql`(${tracks.lastfmListeners} is null or ${tracks.lastfmPlaycount} is null)`))
+      .orderBy(tracks.discNumber, tracks.trackNumber);
+    for (const track of missingLastfmTracks) {
+      try {
+        const info = await lastfm.getTrackInfo(artist.name, track.title);
+        if (info && (info.lastfmListeners !== undefined || info.lastfmPlaycount !== undefined)) {
+          await db.update(tracks).set({
+            ...(info.lastfmListeners !== undefined ? { lastfmListeners: info.lastfmListeners } : {}),
+            ...(info.lastfmPlaycount !== undefined ? { lastfmPlaycount: info.lastfmPlaycount } : {}),
+          }).where(eq(tracks.id, track.id));
+        }
+      } catch {
+        // Best-effort per-track stats; don't fail album enrichment on rate limits or transient errors.
+        break;
+      }
+    }
+  }
+
   if (spotifyError && options.retrySpotifyFailures) throw spotifyError;
   return result;
 }

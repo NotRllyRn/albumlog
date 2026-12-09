@@ -233,7 +233,10 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     expect(await db.select().from(tracks).where(eq(tracks.albumId, album.id))).toMatchObject([{ title: "Highlight", highlight: true }]);
     expect(await db.select().from(albumGenres).where(eq(albumGenres.albumId, album.id))).toEqual([]);
     expect(fetchRemoteImage).not.toHaveBeenCalled();
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch.mock.calls.filter(([url]) => {
+      const parsed = new URL(url);
+      return parsed.hostname !== "api.deezer.com" && parsed.searchParams.get("method") !== "track.getInfo";
+    })).toHaveLength(3);
   });
 
   it("fills missing fields from fallbacks, stores artwork, and refreshes providers explicitly", { timeout: 10_000 }, async () => {
@@ -273,7 +276,8 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
         .toMatchObject([{ weight: 1, source: "discogs" }]);
       fetch.mockClear();
       expect((await enrichAlbum(db, album.id)).providersUsed).toEqual(["discogs"]);
-      expect(fetch.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(["musicbrainz.org", "api.discogs.com"]);
+      expect(fetch.mock.calls.map(([url]) => new URL(url).hostname).filter((host) => host !== "api.deezer.com"))
+        .toEqual(["musicbrainz.org", "api.discogs.com"]);
       expect((await enrichAlbum(db, album.id, { includeFallbacks: true })).providersUsed).toEqual(["apple_music", "discogs"]);
     } finally {
       await rm(media, { recursive: true, force: true });

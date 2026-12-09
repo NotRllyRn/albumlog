@@ -53,6 +53,8 @@ export async function getAlbumInfo(artist: string, album: string, allowlist = bu
   if (!result || !matchesName(result.name, album) || !matchesName(artistName, artist)) return null;
 
   const tags = Array.isArray(result.tags?.tag) ? result.tags.tag : [];
+  const listeners = playcount(result.listeners);
+  const totalPlays = playcount(result.playcount);
   return {
     tags: weightedTags(tags.flatMap((tag) => {
       const raw = providerText(tag?.name);
@@ -60,10 +62,23 @@ export async function getAlbumInfo(artist: string, album: string, allowlist = bu
       return name ? [{ ...tag, name }] : [];
     })),
     coverUrl: cover(result.image),
-    lastfmPlaycount: playcount(result.listeners) ?? playcount(result.playcount),
+    lastfmListeners: listeners,
+    lastfmPlaycount: totalPlays ?? listeners,
     lastfmUrl: httpsUrl(result.url),
     mbid: musicBrainzId(result.mbid),
   };
+}
+
+export async function getTrackInfo(artist: string, track: string) {
+  const result = (await request<{ track?: { name?: string; artist?: { name?: string } | string; listeners?: string | number; playcount?: string | number } }>(
+    "track.getInfo",
+    { artist, track, autocorrect: "1" },
+  ))?.track;
+  if (!result) return null;
+  const lastfmListeners = playcount(result.listeners);
+  const lastfmPlaycount = playcount(result.playcount);
+  if (lastfmListeners === undefined && lastfmPlaycount === undefined) return null;
+  return { lastfmListeners, lastfmPlaycount };
 }
 
 function discoveryAlbums(items: Album[] | undefined, fallbackArtist?: string): DiscoveryRelease[] {

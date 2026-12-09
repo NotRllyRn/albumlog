@@ -43,6 +43,13 @@
       "when": 1796777764003,
       "tag": "0005_track_embeddings",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796779480948,
+      "tag": "0006_popularity_metrics",
+      "breakpoints": true
     }
   ]
 }

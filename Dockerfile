@@ -11,6 +11,7 @@ ARG NEXT_PUBLIC_SITE_URL
 RUN pnpm build
 RUN pnpm exec esbuild src/db/migrate.ts --bundle --platform=node --external:pg-native --outfile=migrate.cjs
 RUN pnpm exec esbuild scripts/import-legacy.ts --bundle --platform=node --external:pg-native --external:node:sqlite --outfile=import-legacy.cjs
+RUN pnpm exec esbuild scripts/backfill-popularity.ts --bundle --platform=node --external:pg-native --outfile=backfill-popularity.cjs
 
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
@@ -23,6 +24,7 @@ COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/drizzle ./drizzle
 COPY --from=build --chown=node:node /app/migrate.cjs ./
 COPY --from=build --chown=node:node /app/import-legacy.cjs ./
+COPY --from=build --chown=node:node /app/backfill-popularity.cjs ./
 
 USER node
 EXPOSE 3000
