@@ -2,7 +2,7 @@
 
 import { ArrowRight, Shuffle } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { artistLine, CoverArt } from "@/components/public/cover-art";
 import { isTouchPrimary } from "@/components/public/theme";
@@ -161,7 +161,7 @@ function SonicBridgeChapter({
 }: {
   kicker: string;
   title: string;
-  lede: string;
+  lede: ReactNode;
   genres: { id: string; slug: string; name: string }[];
   bridge: RecapData["sonicBridge"];
   linkHref: string;

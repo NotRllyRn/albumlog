@@ -271,7 +271,7 @@ export function ListeningRoom({
 
   const openInCrate = useCallback((album: RecapAlbum) => {
     if (closing) return;
-    const clipTimeSec = controller.getCurrentTime(owner);
+    const clipTimeSec = controller.getCurrentTime(owner) ?? 0;
     controller.setPlaybackRate(owner, 1);
     controller.fadeOut(owner, 250);
     const resumeIndex = nextResumeIndex(index, beats.length, beat.interactive);
