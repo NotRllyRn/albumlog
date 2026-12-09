@@ -1,17 +1,23 @@
 "use client";
 
-import { Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Pause, Play, Star, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Pause, Play, Star, X } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 
 import { CoverArt, VinylDisc } from "@/components/public/cover-art";
 import { LikeButton } from "@/components/public/like-button";
+import { SimilarShelf } from "@/components/public/similar-shelf";
 import { SiteMuteButton, useSiteAudio, useSiteAudioSnapshot } from "@/components/public/site-audio";
 import { useReducedMotion } from "@/components/public/theme";
-import type { AlbumDetailData, CatalogAlbum } from "@/components/public/types";
+import type { AlbumDetailData, CatalogAlbum, SimilarAlbumMatch } from "@/components/public/types";
 import { formatDate, formatDuration, formatRating, releaseTypeLabels } from "@/lib/catalog-filters";
 import { albumPreviewQueue, firstAlbumPreview, isAudioPlaying, type AudioClip } from "@/lib/site-audio";
+
+const auditionPrefix = "similar:";
+const hoverIntentMs = 130;
+const switchIntentMs = 30;
+const restoreGraceMs = 240;
 
 const restSheen = { x: 32, y: 26 };
 
@@ -19,7 +25,11 @@ const restSheen = { x: 32, y: 26 };
 function SleeveStage({ album, pulled }: { album: CatalogAlbum; pulled: boolean }) {
   const scene = useRef<HTMLDivElement>(null);
   const rig = useRef<HTMLDivElement>(null);
-  const motion = useRef({ tx: 0, ty: 0, x: 0, y: 0, gx: restSheen.x, gy: restSheen.y, frame: 0 });
+  const motion = useRef({
+    tx: 0, ty: 0, x: 0, y: 0,
+    tgx: restSheen.x, tgy: restSheen.y, gx: restSheen.x, gy: restSheen.y,
+    frame: 0,
+  });
   const reduced = useReducedMotion();
 
   useEffect(() => {
@@ -38,10 +48,18 @@ function SleeveStage({ album, pulled }: { album: CatalogAlbum; pulled: boolean }
     const m = motion.current;
     m.x += (m.tx - m.x) * 0.14;
     m.y += (m.ty - m.y) * 0.14;
-    const settled = Math.abs(m.tx - m.x) < 0.05 && Math.abs(m.ty - m.y) < 0.05;
+    m.gx += (m.tgx - m.gx) * 0.14;
+    m.gy += (m.tgy - m.gy) * 0.14;
+    const settled =
+      Math.abs(m.tx - m.x) < 0.05 &&
+      Math.abs(m.ty - m.y) < 0.05 &&
+      Math.abs(m.tgx - m.gx) < 0.2 &&
+      Math.abs(m.tgy - m.gy) < 0.2;
     if (settled) {
       m.x = m.tx;
       m.y = m.ty;
+      m.gx = m.tgx;
+      m.gy = m.tgy;
     }
     paint();
     m.frame = settled ? 0 : requestAnimationFrame(step);
@@ -52,12 +70,12 @@ function SleeveStage({ album, pulled }: { album: CatalogAlbum; pulled: boolean }
     const rect = scene.current.getBoundingClientRect();
     const nx = Math.max(-1, Math.min(1, ((clientX - rect.left) / rect.width) * 2 - 1));
     const ny = Math.max(-1, Math.min(1, ((clientY - rect.top) / rect.height) * 2 - 1));
-    Object.assign(motion.current, { tx: -ny * 14, ty: nx * 16, gx: 50 + nx * 35, gy: 50 + ny * 35 });
+    Object.assign(motion.current, { tx: -ny * 14, ty: nx * 16, tgx: 50 + nx * 35, tgy: 50 + ny * 35 });
     if (!motion.current.frame) motion.current.frame = requestAnimationFrame(step);
   }
 
   function rest() {
-    Object.assign(motion.current, { tx: 0, ty: 0, gx: restSheen.x, gy: restSheen.y });
+    Object.assign(motion.current, { tx: 0, ty: 0, tgx: restSheen.x, tgy: restSheen.y });
     if (!reduced && !motion.current.frame) motion.current.frame = requestAnimationFrame(step);
   }
 
@@ -99,7 +117,6 @@ function Facts({ album, totalMs }: { album: CatalogAlbum; totalMs: number | null
   ].filter(([, value]) => value);
   const badges = [
     album.status === "pending_review" && <span key="pending" className="meta-badge pending">Pending review</span>,
-    album.status === "listen_to" && <span key="queued" className="meta-badge queued">Queued</span>,
     album.unreleased && <span key="unreleased" className="meta-badge">Unreleased</span>,
     album.explicit && <span key="explicit" className="meta-badge explicit">Explicit</span>,
   ].filter(Boolean);
@@ -244,13 +261,15 @@ function FilterLink({ slug, kind, onPick, children, className }: {
   return <Link className={className} href={`/?${kind}=${encodeURIComponent(slug)}`}>{children}</Link>;
 }
 
-export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }: {
+export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onClose, onSelectAlbum }: {
   album: CatalogAlbum;
   detail: AlbumDetailData | null;
   titleId: string;
   links?: DetailLinks;
   nav?: { prev?: () => void; next?: () => void };
+  back?: { label: string; onClick: () => void };
   onClose?: () => void;
+  onSelectAlbum?: (album: SimilarAlbumMatch) => void;
 }) {
   const rating = formatRating(album.rating);
   const totalMs = detail?.tracks.reduce((sum, track) => sum + (track.durationMs ?? 0), 0) || album.lengthMs;
@@ -258,135 +277,403 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, onClose }
   // (and with it the dialog's arrow keys) survives the swap.
   const [pulledId, setPulledId] = useState<string | null>(null);
   const pulled = pulledId === album.id;
-  const owner = `${useId()}-${album.id}`;
+  const fallbackOwner = useId();
+  const owner = onClose ? "album-modal" : fallbackOwner;
   const controller = useSiteAudio();
+  const audio = useSiteAudioSnapshot();
   const tracks = detail?.tracks;
   const queue = useMemo(() => albumPreviewQueue(tracks ?? []), [tracks]);
+  const queueRef = useRef(queue);
+  const prevAlbumIdRef = useRef<string | null>(null);
+  const autoplayedIdRef = useRef<string | null>(null);
+  const hoveredPlayableIdRef = useRef<string | null>(null);
+  const resumeMainRef = useRef<{ clip: AudioClip | null; shouldResume: boolean; time: number } | null>(null);
+  const intentTimer = useRef<number>(0);
+  const restoreTimer = useRef<number>(0);
+  const pointerArmedRef = useRef(true);
+  const armOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  const showSimilar = Boolean(onClose || onSelectAlbum);
+  const [similarRetry, setSimilarRetry] = useState(0);
+  const [similarState, setSimilarState] = useState<{
+    albumId: string;
+    retry: number;
+    matches: SimilarAlbumMatch[];
+    error: boolean;
+  } | null>(null);
+  const similarLoading = showSimilar && (similarState?.albumId !== album.id || similarState.retry !== similarRetry);
+  const similarError = showSimilar && similarState?.albumId === album.id && similarState.retry === similarRetry && similarState.error;
+  const similarMatches = showSimilar && similarState?.albumId === album.id && similarState.retry === similarRetry ? similarState.matches : [];
+  const hasSimilarSection = similarLoading || similarError || similarMatches.length > 0;
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
 
   useEffect(() => {
     controller.claim(owner);
-    return () => controller.release(owner);
+    return () => {
+      window.clearTimeout(intentTimer.current);
+      window.clearTimeout(restoreTimer.current);
+      intentTimer.current = 0;
+      restoreTimer.current = 0;
+      hoveredPlayableIdRef.current = null;
+      resumeMainRef.current = null;
+      controller.release(owner);
+    };
   }, [controller, owner]);
 
   useEffect(() => {
+    if (prevAlbumIdRef.current === null) {
+      prevAlbumIdRef.current = album.id;
+      return;
+    }
+    if (prevAlbumIdRef.current === album.id) return;
+    prevAlbumIdRef.current = album.id;
+    autoplayedIdRef.current = null;
+    window.clearTimeout(intentTimer.current);
+    window.clearTimeout(restoreTimer.current);
+    intentTimer.current = 0;
+    restoreTimer.current = 0;
+    hoveredPlayableIdRef.current = null;
+    resumeMainRef.current = null;
+    pointerArmedRef.current = false;
+    armOriginRef.current = null;
+
+    // Keep an already-auditioning clip for this exact album playing uninterrupted; otherwise fade out the old record.
+    const snap = controller.getSnapshot();
+    const isHandover = snap.owner === owner && snap.clip?.id === `${auditionPrefix}${album.id}`;
+    if (!isHandover && snap.owner === owner && snap.clip) {
+      controller.fadeOut(owner, 180, { keepOwner: true });
+    }
+  }, [album.id, controller, owner]);
+
+  useEffect(() => {
+    if (!detail || detail.id !== album.id || autoplayedIdRef.current === album.id) return;
+    autoplayedIdRef.current = album.id;
     const start = firstAlbumPreview(queue);
     const current = controller.getSnapshot();
-    if (start && current.owner === owner && !current.clip) controller.play(owner, start, queue);
-  }, [controller, owner, queue]);
+    if (current.owner !== owner) return;
+
+    if (current.clip?.id === `${auditionPrefix}${album.id}`) {
+      const matched = queue.find((clip) => clip.url === current.clip?.url);
+      if (matched && controller.adopt(owner, matched, queue)) return;
+      if (start) controller.crossfade(owner, start, { durationMs: 300, playlist: queue });
+      else controller.fadeOut(owner, 220, { keepOwner: true });
+      return;
+    }
+
+    if (current.clip?.id.startsWith(auditionPrefix) && !controller.isFadingOut(owner)) {
+      if (start && !resumeMainRef.current?.clip) {
+        resumeMainRef.current = { clip: start, shouldResume: true, time: 0 };
+      }
+      return;
+    }
+
+    if (start) {
+      if (controller.isFadingOut(owner)) controller.crossfade(owner, start, { durationMs: 260, playlist: queue });
+      else controller.play(owner, start, queue);
+    }
+  }, [album.id, controller, detail, owner, queue]);
+
+  useEffect(() => {
+    if (!showSimilar) return;
+    const abort = new AbortController();
+    fetch(`/api/similarity/${encodeURIComponent(album.id)}?limit=4`, { signal: abort.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const body = (await response.json()) as { matches?: SimilarAlbumMatch[] };
+        return Array.isArray(body.matches) ? body.matches.slice(0, 4) : [];
+      })
+      .then((matches) => {
+        if (!abort.signal.aborted) setSimilarState({ albumId: album.id, retry: similarRetry, matches, error: false });
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setSimilarState({ albumId: album.id, retry: similarRetry, matches: [], error: true });
+      });
+    return () => abort.abort();
+  }, [album.id, showSimilar, similarRetry]);
+
+  const restoreMainOrFade = useCallback(() => {
+    const saved = resumeMainRef.current;
+    resumeMainRef.current = null;
+    const snap = controller.getSnapshot();
+    if (snap.owner !== owner || !snap.clip?.id.startsWith(auditionPrefix)) return;
+    if (saved?.shouldResume && saved.clip) {
+      controller.crossfade(owner, saved.clip, { durationMs: 400, playlist: queueRef.current, startTime: saved.time });
+    } else {
+      controller.fadeOut(owner, 260, { keepOwner: true });
+    }
+  }, [controller, owner]);
+
+  const scheduleRestore = useCallback(() => {
+    window.clearTimeout(restoreTimer.current);
+    restoreTimer.current = window.setTimeout(() => {
+      restoreTimer.current = 0;
+      if (hoveredPlayableIdRef.current !== null) return;
+      restoreMainOrFade();
+    }, restoreGraceMs);
+  }, [restoreMainOrFade]);
+
+  const startAudition = useCallback((
+    match: SimilarAlbumMatch,
+    options?: { immediate?: boolean; source?: "pointer" | "keyboard" | "touch" },
+  ) => {
+    window.clearTimeout(intentTimer.current);
+    intentTimer.current = 0;
+
+    if (!match.previewUrl) {
+      // Moving onto a silent card must never cancel a pending restore timer from the previous playable card.
+      hoveredPlayableIdRef.current = null;
+      const snap = controller.getSnapshot();
+      if (!restoreTimer.current && snap.owner === owner && snap.clip?.id.startsWith(auditionPrefix)) {
+        scheduleRestore();
+      }
+      return;
+    }
+
+    window.clearTimeout(restoreTimer.current);
+    restoreTimer.current = 0;
+    hoveredPlayableIdRef.current = options?.source === "touch" ? null : match.id;
+
+    const snap = controller.getSnapshot();
+    const alreadyAuditioning = snap.owner === owner && Boolean(snap.clip?.id.startsWith(auditionPrefix));
+    if (alreadyAuditioning && snap.clip?.id === `${auditionPrefix}${match.id}` && isAudioPlaying(snap.status)) {
+      return;
+    }
+
+    const previewUrl = match.previewUrl;
+    const run = () => {
+      if (options?.source !== "touch" && hoveredPlayableIdRef.current !== match.id) return;
+      const current = controller.getSnapshot();
+      const auditioningNow = current.owner === owner && Boolean(current.clip?.id.startsWith(auditionPrefix));
+      if (!auditioningNow) {
+        const isMain = current.owner === owner && Boolean(current.clip);
+        const time = isMain ? (controller.getCurrentTime(owner) ?? 0) : 0;
+        resumeMainRef.current = {
+          clip: isMain ? current.clip : null,
+          shouldResume: Boolean(isMain && isAudioPlaying(current.status)),
+          time,
+        };
+      }
+      const clip: AudioClip = { id: `${auditionPrefix}${match.id}`, url: previewUrl };
+      controller.crossfade(owner, clip, {
+        durationMs: options?.source === "touch" ? 260 : 320,
+        playlist: [clip],
+        preloadUrl: null,
+      });
+    };
+
+    const delay = options?.immediate ? 0 : alreadyAuditioning ? switchIntentMs : hoverIntentMs;
+    if (delay === 0) {
+      run();
+    } else {
+      intentTimer.current = window.setTimeout(() => {
+        intentTimer.current = 0;
+        run();
+      }, delay);
+    }
+  }, [controller, owner, scheduleRestore]);
+
+  const stopAudition = useCallback((matchId: string) => {
+    if (hoveredPlayableIdRef.current === matchId) {
+      hoveredPlayableIdRef.current = null;
+      window.clearTimeout(intentTimer.current);
+      intentTimer.current = 0;
+    }
+    scheduleRestore();
+  }, [scheduleRestore]);
+
+  const toggleTouchAudition = useCallback((match: SimilarAlbumMatch) => {
+    window.clearTimeout(intentTimer.current);
+    window.clearTimeout(restoreTimer.current);
+    intentTimer.current = 0;
+    restoreTimer.current = 0;
+    hoveredPlayableIdRef.current = null;
+
+    const snap = controller.getSnapshot();
+    if (snap.owner === owner && snap.clip?.id === `${auditionPrefix}${match.id}` && isAudioPlaying(snap.status)) {
+      restoreMainOrFade();
+      return;
+    }
+    startAudition(match, { immediate: true, source: "touch" });
+  }, [controller, owner, restoreMainOrFade, startAudition]);
+
+  const enableBlockedAudio = useCallback(() => {
+    const snap = controller.getSnapshot();
+    if (snap.owner !== owner || !snap.clip) return;
+    const playlist = snap.clip.id.startsWith(auditionPrefix) ? [snap.clip] : queueRef.current;
+    controller.play(owner, snap.clip, playlist);
+  }, [controller, owner]);
+
+  const selectSimilar = useCallback((match: SimilarAlbumMatch) => {
+    window.clearTimeout(intentTimer.current);
+    window.clearTimeout(restoreTimer.current);
+    intentTimer.current = 0;
+    restoreTimer.current = 0;
+    hoveredPlayableIdRef.current = null;
+    resumeMainRef.current = null;
+    pointerArmedRef.current = false;
+    armOriginRef.current = null;
+    onSelectAlbum?.(match);
+  }, [onSelectAlbum]);
+
+  const retrySimilar = useCallback(() => {
+    setSimilarRetry((count) => count + 1);
+  }, []);
+
+  const activeAuditionId = audio.owner === owner && audio.clip?.id.startsWith(auditionPrefix)
+    ? audio.clip.id.slice(auditionPrefix.length)
+    : null;
+  const auditionStatus = activeAuditionId ? audio.status : null;
 
   return (
-    <div className="detail-sheet">
-      <div className="detail-stage">
-        <SleeveStage key={album.id} album={album} pulled={pulled} />
-        <div className="stage-controls">
-          {nav && (
-            <button type="button" className="stage-btn" onClick={nav.prev} disabled={!nav.prev} aria-label="Previous album">
-              <ChevronLeft aria-hidden="true" />
+    <div className="detail-stack" data-has-similar={hasSimilarSection || undefined}>
+      <div className="detail-sheet">
+        <div className="detail-stage">
+          <SleeveStage key={album.id} album={album} pulled={pulled} />
+          <div className="stage-controls">
+            {nav && (
+              <button type="button" className="stage-btn" onClick={nav.prev} disabled={!nav.prev} aria-label="Previous album">
+                <ChevronLeft aria-hidden="true" />
+              </button>
+            )}
+            <button type="button" className="stage-btn pull-btn" aria-pressed={pulled} onClick={() => setPulledId(pulled ? null : album.id)}>
+              <Disc3 aria-hidden="true" /> {pulled ? "Tuck vinyl" : "Pull vinyl"}
             </button>
-          )}
-          <button type="button" className="stage-btn pull-btn" aria-pressed={pulled} onClick={() => setPulledId(pulled ? null : album.id)}>
-            <Disc3 aria-hidden="true" /> {pulled ? "Tuck vinyl" : "Pull vinyl"}
-          </button>
-          {nav && (
-            <button type="button" className="stage-btn" onClick={nav.next} disabled={!nav.next} aria-label="Next album">
-              <ChevronRight aria-hidden="true" />
-            </button>
-          )}
+            {nav && (
+              <button type="button" className="stage-btn" onClick={nav.next} disabled={!nav.next} aria-label="Next album">
+                <ChevronRight aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </div>
-      </div>
 
-      <div className="detail-card">
-        {onClose && (
-          <div className="detail-bar">
-            <SiteMuteButton className="bar-btn" />
-            <CopyLinkButton key={album.slug} slug={album.slug} />
-            <button type="button" className="bar-btn close-btn" onClick={onClose} aria-label="Close album">
-              <X aria-hidden="true" />
-            </button>
-          </div>
-        )}
-        <div className="detail-body">
-          <header className="detail-head">
-            <div className="detail-heading">
-              <h2 id={titleId} className="detail-title">{album.title}</h2>
-              <p className="detail-artists">
-                {album.artists.map((artist, index) => (
-                  <span key={artist.id}>
-                    {index > 0 && <span className="artist-sep">, </span>}
-                    <FilterLink slug={artist.slug} kind="artist" onPick={links.onArtist} className="artist-link">{artist.name}</FilterLink>
-                  </span>
-                ))}
-              </p>
-            </div>
-            <div className="rating-block">
-              {album.status === "in_progress" ? <span className="rating-note pending">In progress</span>
-                : album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
-                : rating ? <><span className="rating-value num">{rating}</span><span className="rating-scale">/100</span></>
-                  : <span className="rating-note pending">Not scored yet</span>}
-            </div>
-          </header>
-
-          <div className="detail-actions">
-            {album.spotifyUrl?.startsWith("https://") && (
-              <a className="btn-secondary" href={album.spotifyUrl} target="_blank" rel="noopener noreferrer">
-                Open in Spotify <ExternalLink aria-hidden="true" />
-              </a>
-            )}
-            {album.status !== "in_progress" && (detail
-              ? <LikeButton key={album.id} targetType="album" targetId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
-              : <span className="like-btn is-placeholder" aria-hidden="true" />)}
-            {album.favorite && <span className="fav-badge"><Star aria-hidden="true" fill="currentColor" /> Favorite</span>}
-            {album.genres.length > 0 && (
-              <div className="genre-row" aria-label="Genres" role="group">
-                {album.genres.map((genre) => (
-                  <FilterLink key={genre.id} slug={genre.slug} kind="genre" onPick={links.onGenre} className="genre-pill">
-                    {genre.name}
-                  </FilterLink>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <Facts album={album} totalMs={totalMs} />
-
-          {!detail ? (
-            <div className="detail-loading" aria-busy="true" aria-live="polite">
-              <span className="sr-only">Loading album details</span>
-              <div className="skeleton-line" /><div className="skeleton-line" /><div className="skeleton-line short" />
-            </div>
-          ) : (
-            <>
-              {/* Wide cards read Review and Tracklist side by side, so both start above the fold. */}
-              <div className="detail-columns">
-                <div className="detail-col">
-                  {album.status !== "in_progress" && <Section title="Review">
-                    {album.status === "listen_to" ? (
-                      <p className="callout queued">In the Listen-to crate. No spin yet, so no review.</p>
-                    ) : detail.reviewBody?.trim() ? (
-                      <div className="review-text"><Markdown skipHtml>{detail.reviewBody}</Markdown></div>
-                    ) : (
-                      <p className="callout pending">Listened, review still being written.</p>
-                    )}
-                  </Section>}
-                  {detail.notes?.trim() && <Section title="Notes"><p className="notes-box">{detail.notes}</p></Section>}
-                </div>
-                {detail.tracks.length > 0 && (
-                  <div className="detail-col">
-                    <Section title="Tracklist" meta={`${detail.tracks.length} tracks, ${formatDuration(totalMs)}`}>
-                      <Tracklist tracks={detail.tracks} queue={queue} owner={owner} />
-                    </Section>
-                  </div>
-                )}
-              </div>
-              {detail.listenEvents.length > 0 && (
-                <Section title="Listen history" meta={`${detail.listenEvents.length} ${detail.listenEvents.length === 1 ? "spin" : "spins"}`}>
-                  <History key={album.id} events={detail.listenEvents} />
-                </Section>
+        <div className="detail-card">
+          {onClose && (
+            <div className="detail-bar">
+              {back && (
+                <button
+                  type="button"
+                  className="bar-btn detail-bar-back"
+                  onClick={back.onClick}
+                  title={`Back to ${back.label}`}
+                  aria-label={`Back to ${back.label}`}
+                >
+                  <ArrowLeft aria-hidden="true" />
+                  <span className="bar-btn-label" aria-hidden="true">Back</span>
+                </button>
               )}
-            </>
+              <SiteMuteButton className="bar-btn" />
+              <CopyLinkButton key={album.slug} slug={album.slug} />
+              <button type="button" className="bar-btn close-btn" onClick={onClose} aria-label="Close album">
+                <X aria-hidden="true" />
+              </button>
+            </div>
           )}
+          <div className="detail-chrome">
+            <header className="detail-head">
+              <div className="detail-heading">
+                <h2 id={titleId} className="detail-title">{album.title}</h2>
+                <p className="detail-artists">
+                  {album.artists.map((artist, index) => (
+                    <span key={artist.id}>
+                      {index > 0 && <span className="artist-sep">, </span>}
+                      <FilterLink slug={artist.slug} kind="artist" onPick={links.onArtist} className="artist-link">{artist.name}</FilterLink>
+                    </span>
+                  ))}
+                </p>
+              </div>
+              <div className="rating-block">
+                {album.status === "in_progress" ? <span className="rating-note pending">In progress</span>
+                  : album.status === "listen_to" ? <span className="rating-note queued">Queued to hear</span>
+                  : rating ? <><span className="rating-value num">{rating}</span><span className="rating-scale">/100</span></>
+                    : <span className="rating-note pending">Not scored yet</span>}
+              </div>
+            </header>
+
+            <div className="detail-actions">
+              {album.spotifyUrl?.startsWith("https://") && (
+                <a className="btn-secondary" href={album.spotifyUrl} target="_blank" rel="noopener noreferrer">
+                  Open in Spotify <ExternalLink aria-hidden="true" />
+                </a>
+              )}
+              {album.status !== "in_progress" && (detail
+                ? <LikeButton key={album.id} targetType="album" targetId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
+                : <span className="like-btn is-placeholder" aria-hidden="true" />)}
+              {album.favorite && <span className="fav-badge"><Star aria-hidden="true" fill="currentColor" /> Favorite</span>}
+              {album.genres.length > 0 && (
+                <div className="genre-row" aria-label="Genres" role="group">
+                  {album.genres.map((genre) => (
+                    <FilterLink key={genre.id} slug={genre.slug} kind="genre" onPick={links.onGenre} className="genre-pill">
+                      {genre.name}
+                    </FilterLink>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <Facts album={album} totalMs={totalMs} />
+          </div>
+
+          <div className="detail-content-wrap">
+            <div key={album.id} className="detail-body">
+              {!detail ? (
+                <div className="detail-loading" aria-busy="true" aria-live="polite">
+                  <span className="sr-only">Loading album details</span>
+                  <div className="skeleton-line" /><div className="skeleton-line" /><div className="skeleton-line short" />
+                </div>
+              ) : (
+                <div className="detail-columns">
+                  <div className="detail-col">
+                    {album.status !== "in_progress" && <Section title="Review">
+                      {album.status === "listen_to" ? (
+                        <p className="callout queued">In the Listen-to crate. No spin yet, so no review.</p>
+                      ) : detail.reviewBody?.trim() ? (
+                        <div className="review-text"><Markdown skipHtml>{detail.reviewBody}</Markdown></div>
+                      ) : (
+                        <p className="callout pending">Listened, review still being written.</p>
+                      )}
+                    </Section>}
+                    {detail.notes?.trim() && <Section title="Notes"><p className="notes-box">{detail.notes}</p></Section>}
+                    {detail.listenEvents.length > 0 && (
+                      <Section title="Listen history" meta={`${detail.listenEvents.length} ${detail.listenEvents.length === 1 ? "spin" : "spins"}`}>
+                        <History key={album.id} events={detail.listenEvents} />
+                      </Section>
+                    )}
+                  </div>
+                  {detail.tracks.length > 0 && (
+                    <div className="detail-col">
+                      <Section title="Tracklist" meta={`${detail.tracks.length} tracks, ${formatDuration(totalMs)}`}>
+                        <Tracklist tracks={detail.tracks} queue={queue} owner={owner} />
+                      </Section>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       </div>
+
+      {showSimilar && (
+        <SimilarShelf
+          matches={similarMatches}
+          loading={similarLoading}
+          error={similarError}
+          onRetry={retrySimilar}
+          auditionId={activeAuditionId}
+          auditionStatus={auditionStatus}
+          muted={audio.muted}
+          pointerArmedRef={pointerArmedRef}
+          armOriginRef={armOriginRef}
+          onAuditionStart={startAudition}
+          onAuditionEnd={stopAudition}
+          onToggleTouchAudition={toggleTouchAudition}
+          onEnableAudio={enableBlockedAudio}
+          onSelect={selectSimilar}
+        />
+      )}
     </div>
   );
 }

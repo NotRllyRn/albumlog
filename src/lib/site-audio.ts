@@ -18,11 +18,12 @@ function nextPreview(queue: readonly AudioClip[], id: string) {
   return queue[queue.findIndex((clip) => clip.id === id) + 1] ?? queue[0];
 }
 
-type AudioStatus = "idle" | "loading" | "playing" | "paused" | "ended" | "blocked" | "error";
-type AudioSnapshot = { owner: string | null; clip: AudioClip | null; status: AudioStatus; muted: boolean };
+export type AudioStatus = "idle" | "loading" | "playing" | "paused" | "ended" | "blocked" | "error";
+type AudioSnapshot = { owner: string | null; clip: AudioClip | null; status: AudioStatus; muted: boolean; playbackRate: number };
 
-export const initialAudio: AudioSnapshot = { owner: null, clip: null, status: "idle", muted: false };
+export const initialAudio: AudioSnapshot = { owner: null, clip: null, status: "idle", muted: false, playbackRate: 1 };
 export const isAudioPlaying = (status: AudioStatus) => status === "loading" || status === "playing";
+export const rpm45Ratio = 45 / (33 + 1 / 3);
 
 const muteKey = "albumlog_audio_muted";
 const targetVolume = 0.65;
@@ -41,6 +42,7 @@ export function createSiteAudio() {
   let playbackAttempt = 0;
   let frame = 0;
   let fadingOutOwner: string | null = null;
+  let fadingOutKeepOwner = false;
   let pendingCrossfade: { outgoing: HTMLAudioElement | null; durationMs: number } | null = null;
   let preloadedNextUrl: string | null = null;
   const listeners = new Set<() => void>();
@@ -57,6 +59,7 @@ export function createSiteAudio() {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
     fadingOutOwner = null;
+    fadingOutKeepOwner = false;
     pendingCrossfade = null;
   }
 
@@ -95,15 +98,26 @@ export function createSiteAudio() {
     }
   }
 
+  function applyDeckRate(deck: HTMLAudioElement | null, rate: number) {
+    if (!deck) return;
+    deck.playbackRate = rate;
+    const preserve = rate === 1;
+    const pitchDeck = deck as HTMLAudioElement & { preservesPitch?: boolean; webkitPreservesPitch?: boolean };
+    if ("preservesPitch" in pitchDeck) pitchDeck.preservesPitch = preserve;
+    if ("webkitPreservesPitch" in pitchDeck) pitchDeck.webkitPreservesPitch = preserve;
+  }
+
   function clear(owner: string | null) {
     playbackAttempt++;
     cancelFade();
     preloadedNextUrl = null;
     stopElement(decks[0]);
     stopElement(decks[1]);
+    applyDeckRate(decks[0], 1);
+    applyDeckRate(decks[1], 1);
     activeIndex = 0;
     queue = [];
-    update({ owner, clip: null, status: "idle" });
+    update({ owner, clip: null, status: "idle", playbackRate: 1 });
   }
 
   function claim(owner: string) {
@@ -118,7 +132,11 @@ export function createSiteAudio() {
       deck.src = silence;
       void deck.play().then(() => {
         // A ticket can start its first real track before either prime promise settles.
-        if (deck.getAttribute("src") === silence) deck.pause();
+        if (deck.getAttribute("src") === silence) {
+          deck.pause();
+          deck.removeAttribute("src");
+          applyPreload();
+        }
       }, () => { /* The actual clip reports a blocked attempt through the normal controls. */ });
     }
   }
@@ -131,7 +149,14 @@ export function createSiteAudio() {
     activeDeck()?.pause();
   }
 
-  function startPlayback(owner: string, clip: AudioClip, playlist: readonly AudioClip[], durationMs: number, preloadUrl?: string | null) {
+  function startPlayback(
+    owner: string,
+    clip: AudioClip,
+    playlist: readonly AudioClip[],
+    durationMs: number,
+    preloadUrl?: string | null,
+    startTime?: number,
+  ) {
     claim(owner);
     const current = activeDeck();
     if (!current) return;
@@ -147,7 +172,8 @@ export function createSiteAudio() {
     // On a quick third selection, keep the louder of the two live records underneath it.
     // Ease the quieter deck down before reusing it. Neither gain jumps when the old fade is interrupted.
     const other = standbyDeck();
-    const mix = durationMs > 0 && snapshot.clip && !sameClip && other && (!current.paused || current.ended || pendingCrossfade);
+    const otherIsUnlocking = other?.getAttribute("src") === silence;
+    const mix = durationMs > 0 && snapshot.clip && !sameClip && other && !otherIsUnlocking && (!current.paused || current.ended || pendingCrossfade);
     const keepOther = mix && !other.paused && other.getAttribute("src") !== clip.url
       && (current.paused || other.volume > current.volume);
     const outgoing = mix ? (keepOther ? other : current) : null;
@@ -155,18 +181,37 @@ export function createSiteAudio() {
     const attempt = ++playbackAttempt;
     cancelFade();
     if (target !== current) activeIndex = activeIndex === 0 ? 1 : 0;
-    if (!mix && other && !other.paused) stopElement(other);
+    if (!mix && other && !other.paused && !otherIsUnlocking) stopElement(other);
 
     pendingCrossfade = { outgoing, durationMs: mix ? durationMs : defaultFadeMs };
     update({ clip, status: "loading" });
+    const seekTarget = startTime !== undefined && Number.isFinite(startTime) && startTime > 0 ? startTime : null;
+    const applySeek = (onlyIfAtStart: boolean) => {
+      if (attempt !== playbackAttempt || seekTarget === null) return;
+      const clamped = Number.isFinite(target.duration) && target.duration > 0
+        ? Math.min(seekTarget, Math.max(0, target.duration - 0.25))
+        : seekTarget;
+      if (onlyIfAtStart && target.currentTime >= 0.5) return;
+      if (Math.abs(target.currentTime - clamped) > 0.05) {
+        try { target.currentTime = clamped; } catch { /* wait for loadedmetadata */ }
+      }
+    };
     const start = () => {
       const changing = target.getAttribute("src") !== clip.url || target.error;
       if (changing) {
         target.volume = 0;
         target.src = clip.url;
-      } else if (target.ended || (target.paused && !sameClip)) target.currentTime = 0;
-      if (target.paused || !outgoing) target.volume = 0;
+        if (seekTarget !== null) {
+          target.addEventListener("loadedmetadata", () => applySeek(true), { once: true });
+        }
+      } else if (target.ended || (target.paused && !sameClip)) {
+        target.currentTime = seekTarget ?? 0;
+      } else if (seekTarget !== null && target.paused) {
+        applySeek(false);
+      }
+      if (target.paused) target.volume = 0;
       target.muted = snapshot.muted;
+      applyDeckRate(target, snapshot.playbackRate);
       // A quick reversal can select a deck that is already playing this URL.
       if (!changing && !target.paused && !target.ended) beginFade(target);
       else void target.play().catch((error: unknown) => {
@@ -198,7 +243,7 @@ export function createSiteAudio() {
         const angle = progress * halfPi;
         element.volume = Math.hypot(incomingStart * Math.cos(angle), targetVolume * Math.sin(angle));
         outgoing.volume = outgoingStart * Math.cos(angle);
-      } else element.volume = targetVolume * progress;
+      } else element.volume = incomingStart + (targetVolume - incomingStart) * progress;
     }, () => {
       element.volume = targetVolume;
       stopElement(outgoing);
@@ -211,30 +256,84 @@ export function createSiteAudio() {
     startPlayback(owner, clip, playlist, 0);
   }
 
-  function crossfade(owner: string, clip: AudioClip, options?: { durationMs?: number; preloadUrl?: string | null; playlist?: readonly AudioClip[] }) {
-    startPlayback(owner, clip, options?.playlist ?? [], options?.durationMs ?? defaultCrossfadeMs, options?.preloadUrl);
+  function crossfade(
+    owner: string,
+    clip: AudioClip,
+    options?: { durationMs?: number; preloadUrl?: string | null; playlist?: readonly AudioClip[]; startTime?: number; startTimeSec?: number },
+  ) {
+    startPlayback(
+      owner,
+      clip,
+      options?.playlist ?? [],
+      options?.durationMs ?? defaultCrossfadeMs,
+      options?.preloadUrl,
+      options?.startTime ?? options?.startTimeSec,
+    );
   }
 
-  function pause(owner: string) {
+  function adopt(owner: string, clip: AudioClip, playlist: readonly AudioClip[] = []) {
+    if (snapshot.owner !== owner || !snapshot.clip || snapshot.clip.url !== clip.url || fadingOutOwner || !isAudioPlaying(snapshot.status)) {
+      return false;
+    }
+    queue = playlist;
+    preloadedNextUrl = nextPreview(queue, clip.id)?.url ?? null;
+    if (snapshot.clip.id !== clip.id) update({ clip });
+    applyPreload();
+    return true;
+  }
+
+  function getCurrentTime(owner: string) {
+    if (snapshot.owner !== owner || !snapshot.clip) return null;
+    const deck = activeDeck();
+    if (!deck || deck.getAttribute("src") !== snapshot.clip.url) return null;
+    return Number.isFinite(deck.currentTime) ? deck.currentTime : null;
+  }
+
+  function pause(owner: string, fadeMs = 0) {
     if (snapshot.owner !== owner || !isAudioPlaying(snapshot.status)) return;
     playbackAttempt++;
     cancelFade();
+    const playing = fadeMs > 0
+      ? decks.flatMap((deck) => (deck && !deck.paused && deck.getAttribute("src") !== silence ? [{ deck, volume: deck.volume }] : []))
+      : [];
     update({ status: "paused" });
+    if (playing.length) {
+      ramp(fadeMs, (progress) => {
+        for (const { deck, volume } of playing) deck.volume = volume * Math.cos(progress * halfPi);
+      }, () => {
+        for (const { deck } of playing) {
+          deck.pause();
+          deck.volume = 0;
+        }
+        applyPreload();
+      });
+      return;
+    }
     activeDeck()?.pause();
     standbyDeck()?.pause();
     applyPreload();
   }
 
-  function fadeOut(owner: string, durationMs = 250) {
+  function setPlaybackRate(owner: string, rate: number) {
     if (snapshot.owner !== owner) return;
+    const clamped = Math.max(0.5, Math.min(2, Number.isFinite(rate) ? rate : 1));
+    applyDeckRate(decks[0], clamped);
+    applyDeckRate(decks[1], clamped);
+    if (snapshot.playbackRate !== clamped) update({ playbackRate: clamped });
+  }
+
+  function fadeOut(owner: string, durationMs = 250, options?: { keepOwner?: boolean }) {
+    if (snapshot.owner !== owner) return;
+    const keepOwner = Boolean(options?.keepOwner);
     const playing = decks.flatMap(deck => deck && !deck.paused ? [{ deck, volume: deck.volume }] : []);
-    if (!playing.length || durationMs <= 0) { clear(null); return; }
+    if (!playing.length || durationMs <= 0) { clear(keepOwner ? owner : null); return; }
     playbackAttempt++;
     cancelFade();
     fadingOutOwner = owner;
+    fadingOutKeepOwner = keepOwner;
     ramp(durationMs, (progress) => {
       for (const { deck, volume } of playing) deck.volume = volume * Math.cos(progress * halfPi);
-    }, () => clear(null));
+    }, () => clear(fadingOutKeepOwner ? owner : null));
   }
 
   function bindDeck(slot: 0 | 1, element: HTMLAudioElement | null) {
@@ -295,7 +394,12 @@ export function createSiteAudio() {
   }
 
   function release(owner: string) {
-    if (snapshot.owner === owner && fadingOutOwner !== owner) clear(null);
+    if (snapshot.owner !== owner) return;
+    if (fadingOutOwner === owner) {
+      fadingOutKeepOwner = false;
+      return;
+    }
+    clear(null);
   }
 
   return {
@@ -305,7 +409,11 @@ export function createSiteAudio() {
     claim,
     play,
     crossfade,
+    adopt,
+    getCurrentTime,
+    isFadingOut: (owner?: string) => (owner ? fadingOutOwner === owner : Boolean(fadingOutOwner)),
     pause,
+    setPlaybackRate,
     preload(owner: string, url: string | null) {
       if (snapshot.owner !== owner) return;
       preloadedNextUrl = url;

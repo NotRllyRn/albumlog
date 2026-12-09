@@ -102,7 +102,7 @@ export function getStats(year: z.infer<typeof statsYearInput>) {
   }, readOnly);
 }
 
-const backdropLimit = 16;
+const backdropLimit = 48;
 
 async function withRecapPreviews<T extends { id: string }>(tx: Transaction, items: T[]) {
   const previews = new Map<string, { previewUrl: string; previewTrackTitle: string }>();

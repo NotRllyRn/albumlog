@@ -1,17 +1,29 @@
 "use client";
 
 import { ArrowLeft, ArrowRight, Pause, Play, RotateCw, Volume2, VolumeX, X } from "lucide-react";
-import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 
-import { openAlbumEvent } from "@/components/public/catalog";
 import { albumHue, coverSrc } from "@/components/public/cover-art";
 import { useSiteAudio, useSiteAudioSnapshot } from "@/components/public/site-audio";
 import { isTouchPrimary, useReducedMotion } from "@/components/public/theme";
-import { albumAudio, crossfadeMs, type Beat, type BeatAudio, type RecapAlbum } from "./recap-model";
+import {
+  albumAudio,
+  crossfadeMs,
+  nextResumeIndex,
+  rpm45Ratio,
+  type Beat,
+  type BeatAudio,
+  type RecapAlbum,
+  type ResumeSnapshot,
+} from "./recap-model";
 import { RecapSleeves } from "./recap-sleeves";
 
-/** Avoid violet/lavender hues in ambient darkroom washes; shift into warm editorial tones. */
+function hasKeyboardFocus(target: EventTarget | null) {
+  if (!(target instanceof HTMLElement)) return false;
+  try { return target.matches(":focus-visible"); } catch { return true; }
+}
+
+/** Shift violet/lavender hues into warm studio tones so ambient light never turns purple. */
 function warmHue(hue: number) {
   const h = ((hue % 360) + 360) % 360;
   if (h >= 245 && h <= 315) return (h + 95) % 360;
@@ -33,6 +45,24 @@ function rgbToWarmHue(r: number, g: number, b: number) {
   return warmHue(Math.round(hue * 60));
 }
 
+export function StylusGlyph({ className }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <line x1="12" y1="2" x2="12" y2="17" />
+      <circle cx="12" cy="19" r="3" fill="currentColor" />
+    </svg>
+  );
+}
+
 export function ListeningRoom({
   beats,
   stageAlbums,
@@ -40,7 +70,10 @@ export function ListeningRoom({
   contextLabel,
   owner,
   launcher,
+  initialIndex = 0,
+  initialResume = null,
   onClose,
+  onOpenAlbum,
 }: {
   beats: Beat[];
   stageAlbums: RecapAlbum[];
@@ -48,73 +81,120 @@ export function ListeningRoom({
   contextLabel: string;
   owner: string;
   launcher: HTMLElement | null;
+  initialIndex?: number;
+  initialResume?: ResumeSnapshot | null;
   onClose: () => void;
+  onOpenAlbum: (album: RecapAlbum, resume: ResumeSnapshot | null) => void;
 }) {
-  const [index, setIndex] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const last = Math.max(0, beats.length - 1);
+  const startBeatIndex = initialResume ? initialResume.resumeIndex : initialIndex;
+  const [index, setIndex] = useState(() => Math.max(0, Math.min(startBeatIndex, last)));
+  const [paused, setPaused] = useState(() => initialResume?.paused ?? false);
+  const [interacting, setInteracting] = useState(false);
+  const [beatFocused, setBeatFocused] = useState(false);
+  const [platterHeld, setPlatterHeld] = useState(false);
+  const [tonearmCued, setTonearmCued] = useState(() => initialResume?.tonearmCued ?? true);
+  const [rpm, setRpm] = useState<33 | 45>(() => initialResume?.rpm ?? 33);
+  const [selectedCrateIndex, setSelectedCrateIndex] = useState<number | null>(() => initialResume?.selectedCrateIndex ?? null);
   const [closing, setClosing] = useState(false);
-  const [audition, setAudition] = useState<BeatAudio | null>(null);
+  const [audition, setAudition] = useState<BeatAudio | null>(() => initialResume?.audition ?? null);
+  const [auditionAlbumObj, setAuditionAlbumObj] = useState<RecapAlbum | null>(() => initialResume?.auditionAlbum ?? null);
   const [tappedSlug, setTappedSlug] = useState<string | null>(null);
-  const [litSleeveId, setLitSleeveId] = useState<string | null>(null);
+  const [flashedKey, setFlashedKey] = useState<string | null>(null);
   const [sampledWash, setSampledWash] = useState<{ slug: string; hue: number } | null>(null);
+  const [skipArrivalCountUp, setSkipArrivalCountUp] = useState<boolean>(() => Boolean(initialResume));
 
   const roomRef = useRef<HTMLDialogElement>(null);
+  const flashTimerRef = useRef<number>(0);
+  const resumeClipTimeRef = useRef<number>(initialResume?.clipTimeSec ?? 0);
 
   const reduced = useReducedMotion();
   const controller = useSiteAudio();
   const audio = useSiteAudioSnapshot();
-  const router = useRouter();
-  const pathname = usePathname();
 
   const beat = beats[index] ?? beats[0];
   const nextBeat = beats[index + 1] ?? null;
-  const activeAudio = beat.interactive && audition ? audition : beat.audio;
-  const rackQueue = useMemo(() => beat.rackAudio?.map(track => ({ id: track.url, url: track.url })), [beat.rackAudio]);
-  const nowPlaying = beat.rackAudio?.find(track => track.url === audio.clip?.url) ?? activeAudio;
-  const activeWashSlug = (beat.interactive && nowPlaying?.albumSlug) || beat.heroAlbum?.slug || "default";
+  const activeAudio = audition ?? beat.audio;
+  const rackQueue = useMemo(() => beat.rackAudio?.map((track) => ({ id: track.url, url: track.url })), [beat.rackAudio]);
+  const playbackQueue = useMemo(
+    () => (rackQueue?.length ? rackQueue : activeAudio ? [{ id: activeAudio.url, url: activeAudio.url }] : []),
+    [rackQueue, activeAudio],
+  );
+  const nowPlaying = beat.rackAudio?.find((track) => track.url === audio.clip?.url) ?? activeAudio;
+
+  const washAlbum = auditionAlbumObj ?? beat.heroAlbum;
+  const activeWashSlug = nowPlaying?.albumSlug || washAlbum?.slug || "default";
   const washHue = sampledWash?.slug === activeWashSlug
     ? sampledWash.hue
-    : warmHue(activeWashSlug === "default" ? 16 : albumHue(activeWashSlug));
+    : warmHue(activeWashSlug === "default" ? 20 : albumHue(activeWashSlug));
+
   const hasAnyAudio = useMemo(
     () => beats.some((item) => item.audio) || stageAlbums.some((album) => album.previewUrl),
     [beats, stageAlbums],
   );
+
   const muted = audio.muted;
-  const audioBlocked = audio.owner === owner && audio.status === "blocked";
-  const audioFailed = audio.owner === owner && audio.status === "error";
   const canAutoAdvance = !beat.interactive && !reduced;
   const tourPaused = canAutoAdvance && paused;
-  const audioAction: "retry" | "play" | null = !muted && !tourPaused
+  const audioPaused = tourPaused || !tonearmCued || platterHeld;
+  const audioInterrupted = audio.owner === owner && audio.status === "paused" && !audioPaused;
+  const audioBlocked = (audio.owner === owner && audio.status === "blocked") || audioInterrupted;
+  const audioFailed = audio.owner === owner && audio.status === "error";
+
+  const audioAction: "retry" | "play" | null = !muted && !audioPaused
     ? (audioFailed ? "retry" : audioBlocked ? "play" : null)
     : null;
   const retryTarget = nowPlaying ?? activeAudio;
   const playingNow = audio.owner === owner && !muted && audio.status === "playing" && audio.clip?.url === nowPlaying?.url;
   const activeAudioSlug = playingNow ? nowPlaying?.albumSlug ?? null : null;
+  const isFinale = index === last || Boolean(beat.interactive);
+
+  const flashKeycap = useCallback((id: string) => {
+    setFlashedKey(id);
+    window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => setFlashedKey(null), 160);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(flashTimerRef.current), []);
 
   // Claim audio ownership and release cleanly if unmounted without fadeOut.
   useEffect(() => {
     controller.claim(owner);
-    return () => controller.release(owner);
+    return () => {
+      controller.setPlaybackRate(owner, 1);
+      controller.release(owner);
+    };
   }, [controller, owner]);
 
   // Dual-deck equal-power crossfade between beats + preload only the single next beat's clip.
   useEffect(() => {
     if (closing || controller.getSnapshot().owner !== owner) return;
-    if (tourPaused) controller.pause(owner);
-    else if (activeAudio) {
+    if (audioPaused) {
+      controller.pause(owner, 180);
+    } else if (activeAudio) {
+      const startTimeSec = resumeClipTimeRef.current;
+      resumeClipTimeRef.current = 0;
       controller.crossfade(owner, { id: activeAudio.url, url: activeAudio.url }, {
         durationMs: beat.interactive ? 520 : crossfadeMs,
-        playlist: rackQueue,
+        playlist: playbackQueue,
         preloadUrl: nextBeat?.audio?.url,
+        startTimeSec: startTimeSec > 0 ? startTimeSec : undefined,
       });
-    } else controller.clear(owner);
-  }, [controller, owner, activeAudio, tourPaused, beat.interactive, nextBeat, rackQueue, closing]);
+    } else {
+      controller.clear(owner);
+    }
+  }, [controller, owner, activeAudio, audioPaused, beat.interactive, nextBeat, playbackQueue, closing]);
 
-  // Subtle ambient wash tinted from the current hero album artwork (canvas sampling with deterministic fallback).
+  // Keep audio playback speed synced with 33/45 RPM turntable switch (true 1.35× analog pitch ratio).
   useEffect(() => {
-    const hero = beat.heroAlbum;
-    if (!hero) return;
-    const src = coverSrc(hero);
+    if (closing || controller.getSnapshot().owner !== owner) return;
+    controller.setPlaybackRate(owner, rpm === 45 ? rpm45Ratio : 1);
+  }, [controller, owner, rpm, closing]);
+
+  // Subtle ambient wash sampled from current hero or auditioned artwork.
+  useEffect(() => {
+    if (!washAlbum) return;
+    const src = coverSrc(washAlbum);
     if (!src) return;
     let cancelled = false;
     const img = new Image();
@@ -142,14 +222,14 @@ export function ListeningRoom({
           b += data[i + 2] * weight;
           w += weight;
         }
-        if (w > 0) setSampledWash({ slug: hero.slug, hue: rgbToWarmHue(r / w, g / w, b / w) });
+        if (w > 0) setSampledWash({ slug: washAlbum.slug, hue: rgbToWarmHue(r / w, g / w, b / w) });
       } catch {
         /* CORS-tainted artwork cleanly keeps its deterministic warm hue. */
       }
     };
     img.src = src;
     return () => { cancelled = true; };
-  }, [beat.heroAlbum]);
+  }, [washAlbum]);
 
   function onPointerMove(event: PointerEvent<HTMLDialogElement>) {
     if (reduced || event.pointerType !== "mouse") return;
@@ -160,9 +240,26 @@ export function ListeningRoom({
     dialog.style.setProperty("--py", y.toFixed(3));
   }
 
+  const unlockBlockedOnInteract = useCallback((target: EventTarget | null) => {
+    if (closing || muted || audioPaused || !retryTarget) return;
+    const snap = controller.getSnapshot();
+    if (snap.owner !== owner || (snap.status !== "blocked" && snap.status !== "paused")) return;
+    if (target instanceof HTMLElement && target.closest(".rc-exit-btn, .rc-audio-pill, .rc-mute-compact, .rc-mobile-audio, .rc-audio-action, .rc-mobile-audio-action")) {
+      return;
+    }
+    controller.unlockDecks(owner);
+    controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
+      durationMs: beat.interactive ? 520 : crossfadeMs,
+      playlist: playbackQueue,
+      preloadUrl: nextBeat?.audio?.url,
+    });
+    if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
+  }, [closing, muted, audioPaused, retryTarget, controller, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
+
   const closeWithFade = useCallback(() => {
     if (closing) return;
     setClosing(true);
+    controller.setPlaybackRate(owner, 1);
     controller.fadeOut(owner, 250);
   }, [closing, controller, owner]);
 
@@ -174,21 +271,50 @@ export function ListeningRoom({
 
   const openInCrate = useCallback((album: RecapAlbum) => {
     if (closing) return;
+    const clipTimeSec = controller.getCurrentTime(owner);
+    controller.setPlaybackRate(owner, 1);
     controller.fadeOut(owner, 250);
-    onClose();
-    if (pathname === "/") {
-      window.dispatchEvent(new CustomEvent(openAlbumEvent, { detail: { slug: album.slug, album } }));
-    } else {
-      router.push(`/?album=${encodeURIComponent(album.slug)}`);
-    }
-  }, [closing, controller, owner, onClose, pathname, router]);
+    const resumeIndex = nextResumeIndex(index, beats.length, beat.interactive);
+    const resume: ResumeSnapshot | null = resumeIndex !== null
+      ? {
+          resumeIndex,
+          paused,
+          rpm,
+          tonearmCued,
+          selectedCrateIndex,
+          audition,
+          auditionAlbum: auditionAlbumObj,
+          clipTimeSec,
+        }
+      : null;
+    onOpenAlbum(album, resume);
+  }, [
+    closing,
+    controller,
+    owner,
+    index,
+    beats.length,
+    beat.interactive,
+    paused,
+    rpm,
+    tonearmCued,
+    selectedCrateIndex,
+    audition,
+    auditionAlbumObj,
+    onOpenAlbum,
+  ]);
 
   const auditionAlbum = useCallback((album: RecapAlbum) => {
     const clip = albumAudio(album);
-    if (clip) setAudition(clip);
-  }, []);
+    if (clip) {
+      setAudition(clip);
+      setAuditionAlbumObj(album);
+      if (!tonearmCued) setTonearmCued(true);
+    }
+  }, [tonearmCued]);
 
   const onSleeveTap = useCallback((album: RecapAlbum) => {
+    // Cover-only sleeves open immediately on first tap, even on touch devices.
     if (isTouchPrimary() && album.previewUrl && tappedSlug !== album.slug) {
       setTappedSlug(album.slug);
       auditionAlbum(album);
@@ -198,38 +324,72 @@ export function ListeningRoom({
   }, [auditionAlbum, openInCrate, tappedSlug]);
 
   const retryAudio = useCallback(() => {
-    if (closing || !retryTarget || tourPaused) return;
+    if (closing || !retryTarget || audioPaused) return;
     controller.unlockDecks(owner);
     controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
       durationMs: beat.interactive ? 520 : crossfadeMs,
-      playlist: rackQueue,
+      playlist: playbackQueue,
       preloadUrl: nextBeat?.audio?.url,
     });
-  }, [closing, retryTarget, tourPaused, controller, owner, beat.interactive, rackQueue, nextBeat]);
+    if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
+  }, [closing, retryTarget, audioPaused, controller, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
 
   const toggleMute = useCallback(() => {
     if (closing) return;
     const nextMuted = !audio.muted;
     controller.setMuted(nextMuted);
-    if (!nextMuted && (audioFailed || audioBlocked) && retryTarget && !tourPaused) {
+    if (!nextMuted && (audioFailed || audioBlocked) && retryTarget && !audioPaused) {
       controller.unlockDecks(owner);
       controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
         durationMs: beat.interactive ? 520 : crossfadeMs,
-        playlist: rackQueue,
+        playlist: playbackQueue,
         preloadUrl: nextBeat?.audio?.url,
       });
+      if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
     }
-  }, [closing, audio.muted, controller, audioFailed, audioBlocked, retryTarget, tourPaused, owner, beat.interactive, rackQueue, nextBeat]);
+  }, [closing, audio.muted, controller, audioFailed, audioBlocked, retryTarget, audioPaused, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
 
-  const last = beats.length - 1;
+  const onTonearmToggle = useCallback(() => {
+    if (closing) return;
+    const nextCued = !tonearmCued;
+    setTonearmCued(nextCued);
+    if (!nextCued) {
+      controller.pause(owner, 180);
+    } else if (activeAudio && !tourPaused && !platterHeld) {
+      if (controller.getSnapshot().status === "blocked") controller.unlockDecks(owner);
+      controller.crossfade(owner, { id: activeAudio.url, url: activeAudio.url }, {
+        durationMs: 180,
+        playlist: playbackQueue,
+        preloadUrl: nextBeat?.audio?.url,
+      });
+      if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
+    }
+  }, [closing, tonearmCued, controller, owner, activeAudio, tourPaused, platterHeld, playbackQueue, nextBeat, rpm]);
+
+  const onRpmToggle = useCallback(() => {
+    if (closing) return;
+    const nextRpm: 33 | 45 = rpm === 33 ? 45 : 33;
+    setRpm(nextRpm);
+    controller.setPlaybackRate(owner, nextRpm === 45 ? rpm45Ratio : 1);
+  }, [closing, rpm, controller, owner]);
+
   const go = useCallback((next: number) => {
     const clamped = Math.max(0, Math.min(next, last));
     if (clamped === index || closing) return;
+    setSkipArrivalCountUp(false);
+    resumeClipTimeRef.current = 0;
     setIndex(clamped);
     setAudition(null);
+    setAuditionAlbumObj(null);
     setTappedSlug(null);
-    setLitSleeveId(null);
-  }, [index, last, closing]);
+    setInteracting(false);
+    setBeatFocused(false);
+    setPlatterHeld(false);
+    setSelectedCrateIndex(null);
+    setTonearmCued(true);
+    setRpm(33);
+    controller.setPlaybackRate(owner, 1);
+  }, [index, last, closing, controller, owner]);
 
   useEffect(() => {
     const dialog = roomRef.current;
@@ -237,65 +397,92 @@ export function ListeningRoom({
     dialog?.focus({ preventScroll: true });
     return () => {
       dialog?.close();
-      if (launcher?.isConnected && !document.querySelector("dialog[open]")) launcher.focus({ preventScroll: true });
+      if (launcher?.isConnected && !document.querySelector("dialog[open]")) {
+        launcher.focus({ preventScroll: true });
+      }
     };
   }, [launcher]);
 
   useEffect(() => {
     const dialog = roomRef.current;
-    if (dialog?.open && !dialog.contains(document.activeElement)) dialog.focus({ preventScroll: true });
+    if (dialog?.open && !dialog.contains(document.activeElement)) {
+      dialog.focus({ preventScroll: true });
+    }
   }, [index]);
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDialogElement>) => {
     const active = document.activeElement;
     if (event.altKey || event.ctrlKey || event.metaKey || active?.closest("input, textarea, select, [contenteditable=true]")) return;
+
     if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
       event.preventDefault();
+      flashKeycap(event.key === "ArrowRight" ? "right" : "left");
       go(index + (event.key === "ArrowRight" ? 1 : -1));
     } else if (event.key.toLowerCase() === "m" && hasAnyAudio) {
       event.preventDefault();
-      if (!event.repeat) toggleMute();
-    } else if (event.key === " " && canAutoAdvance && !active?.closest("button, a, [role=button]")) {
+      if (!event.repeat) {
+        flashKeycap("m");
+        toggleMute();
+      }
+    } else if (event.key === " " && canAutoAdvance && !active?.closest("button, a, [role=button], [role=slider]")) {
       event.preventDefault();
-      if (!event.repeat && !closing) setPaused(current => !current);
+      if (!event.repeat && !closing) {
+        flashKeycap("space");
+        setPaused((current) => !current);
+      }
     }
   };
 
   const trackLabel = nowPlaying ? `♪ ${nowPlaying.artistName} — ${nowPlaying.trackTitle}` : null;
   const muteLabel = muted ? "Unmute listening room audio (M)" : "Mute listening room audio (M)";
   const audioTitle = trackLabel ?? (muted ? "Muted" : "Listening room");
-  const actionText = audioAction === "retry" ? "Retry preview" : "Play preview";
+  const actionText = audioAction === "retry" ? "Retry preview" : "Play sound";
   const actionShortText = audioAction === "retry" ? "Retry" : "Play";
+  const exitText = isFinale ? "Close" : "Skip";
 
   return (
     <dialog
       ref={roomRef}
       className="rc-room"
       data-closing={closing || undefined}
-      onCancel={event => { event.preventDefault(); closeWithFade(); }}
-      aria-label={label}
-      tabIndex={-1}
       data-formation={beat.formation}
       data-audio={hasAnyAudio || undefined}
+      onCancel={(event) => {
+        event.preventDefault();
+        flashKeycap("esc");
+        closeWithFade();
+      }}
+      aria-label={label}
+      tabIndex={-1}
       style={{ "--rc-wash-h": washHue } as CSSProperties}
       onPointerMove={onPointerMove}
-      onPointerLeave={event => {
+      onPointerLeave={(event) => {
         event.currentTarget.style.removeProperty("--px");
         event.currentTarget.style.removeProperty("--py");
+      }}
+      onPointerDownCapture={(event) => unlockBlockedOnInteract(event.target)}
+      onKeyDownCapture={(event) => {
+        if (event.key === "Enter" || event.key === " ") unlockBlockedOnInteract(event.target);
       }}
       onKeyDown={onKeyDown}
     >
       <div className="rc-wash" aria-hidden="true" />
       <div className="rc-grain" aria-hidden="true" />
+      <div className="rc-grooves" aria-hidden="true" />
+
+      {/* Lush 48-sleeve Ocean of Music depth backdrop */}
+      <RecapSleeves albums={stageAlbums} beat={beat} />
+
       <div className="rc-vignette" aria-hidden="true" />
 
-      <div className="rc-grooves" aria-hidden="true" />
-      <RecapSleeves albums={stageAlbums} beat={beat} litId={litSleeveId} />
-
-      <nav className="rc-scrub" aria-label="Recap chapters">
+      {/* Named Chapter Progress Rail */}
+      <nav className="rc-scrub" aria-label="Listening room chapters">
         {beats.map((item, position) => {
-          const state = position < index ? "done"
-            : position === index ? (item.interactive || reduced ? "static" : "run") : "todo";
+          const state = position < index
+            ? "done"
+            : position === index
+              ? (item.interactive || reduced ? "static" : "run")
+              : "todo";
           return (
             <button
               key={item.key}
@@ -303,7 +490,13 @@ export function ListeningRoom({
               aria-current={position === index ? "step" : undefined}
               aria-label={`Chapter ${position + 1} of ${beats.length}: ${item.label}`}
               className="rc-scrub-seg"
-              onClick={() => go(position)}
+              onClick={(event) => {
+                go(position);
+                if (event.detail > 0) {
+                  event.currentTarget.blur();
+                  roomRef.current?.focus({ preventScroll: true });
+                }
+              }}
             >
               <span className="rc-scrub-track">
                 <i
@@ -311,10 +504,17 @@ export function ListeningRoom({
                   data-state={state}
                   style={
                     state === "run"
-                      ? { animationDuration: `${item.durationMs}ms`, animationPlayState: tourPaused ? "paused" : "running" }
+                      ? {
+                          animationDuration: `${item.durationMs}ms`,
+                          animationPlayState: tourPaused || interacting || beatFocused || !tonearmCued ? "paused" : "running",
+                        }
                       : undefined
                   }
-                  onAnimationEnd={state === "run" && !reduced && !tourPaused && !closing ? () => go(index + 1) : undefined}
+                  onAnimationEnd={
+                    state === "run" && !reduced && !tourPaused && !closing
+                      ? () => go(index + 1)
+                      : undefined
+                  }
                 />
               </span>
               <span className="rc-scrub-label">{item.label}</span>
@@ -323,9 +523,10 @@ export function ListeningRoom({
         })}
       </nav>
 
+      {/* Top Studio Chrome */}
       <header className="rc-chrome-top">
         <div className="rc-brand">
-          <span className="rc-brand-dot" aria-hidden="true" />
+          <StylusGlyph className="rc-brand-needle" />
           <span className="rc-brand-name">albumlog</span>
           <span className="rc-brand-sep" aria-hidden="true">/</span>
           <span className="rc-brand-context">{contextLabel}</span>
@@ -353,11 +554,11 @@ export function ListeningRoom({
                     <Volume2 size={15} />
                   )}
                 </span>
-                <span className="rc-audio-label">
-                  {audioTitle}
-                </span>
+                <span className="rc-audio-label">{audioTitle}</span>
                 {muted && trackLabel && <span className="rc-audio-state">Muted</span>}
+                {!muted && !tonearmCued && <span className="rc-audio-state">Arm up</span>}
               </button>
+
               {audioAction && (
                 <button
                   type="button"
@@ -371,6 +572,7 @@ export function ListeningRoom({
               )}
             </div>
           )}
+
           {canAutoAdvance && (
             <button
               type="button"
@@ -379,9 +581,10 @@ export function ListeningRoom({
               aria-label={paused ? "Resume tour (Space)" : "Pause tour (Space)"}
               aria-pressed={paused}
             >
-              {paused ? <Play size={16} aria-hidden="true" /> : <Pause size={16} aria-hidden="true" />}
+              {paused ? <Play size={15} aria-hidden="true" /> : <Pause size={15} aria-hidden="true" />}
             </button>
           )}
+
           {hasAnyAudio && (
             <button
               type="button"
@@ -390,33 +593,46 @@ export function ListeningRoom({
               aria-label={muteLabel}
               aria-pressed={muted}
             >
-              {muted ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
+              {muted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
             </button>
           )}
+
           <button
             type="button"
             className="rc-exit-btn"
             onClick={closeWithFade}
-            aria-label="Close listening room (Esc)"
+            aria-label={isFinale ? "Close listening room (Esc)" : "Skip listening room (Esc)"}
           >
-            <X size={16} aria-hidden="true" />
-            <span>Close</span>
+            <span>{exitText}</span>
+            <kbd className="rc-exit-kbd" aria-hidden="true">Esc</kbd>
+            <X size={15} aria-hidden="true" />
           </button>
         </div>
       </header>
 
-      {/* Edge click zones on non-interactive beats for effortless stepping */}
-      {!beat.interactive && (
-        <>
-          <button type="button" className="rc-edge-tap rc-edge-prev" tabIndex={-1} aria-hidden="true" onClick={() => go(index - 1)} />
-          <button type="button" className="rc-edge-tap rc-edge-next" tabIndex={-1} aria-hidden="true" onClick={() => go(index + 1)} />
-        </>
-      )}
+      {/* Concise sr-only chapter announcement instead of making the whole animated stage a live region */}
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {`Chapter ${index + 1} of ${beats.length}: ${beat.label}`}
+      </p>
 
-      {/* Active beat editorial canvas */}
-      <section key={beat.key} className="rc-beat" aria-live="polite">
+      {/* Active Chapter Stage */}
+      <section
+        key={beat.key}
+        className="rc-beat"
+        onFocus={(event) => {
+          if (hasKeyboardFocus(event.target)) setBeatFocused(true);
+        }}
+        onBlur={(event) => {
+          const next = event.relatedTarget as Node | null;
+          if (!next || !event.currentTarget.contains(next) || !hasKeyboardFocus(next)) {
+            setBeatFocused(false);
+          }
+        }}
+      >
         {beat.render({
           paused: tourPaused,
+          reduced,
+          skipCountUp: skipArrivalCountUp,
           activeAudioSlug,
           isPlaying: playingNow,
           auditionAlbum,
@@ -424,11 +640,18 @@ export function ListeningRoom({
           close: closeWithFade,
           tappedSlug,
           onSleeveTap,
-          lightSleeve: setLitSleeveId,
+          onInteractChange: setInteracting,
+          onPlatterHoldChange: setPlatterHeld,
+          selectedCrateIndex,
+          onSelectCrateIndex: setSelectedCrateIndex,
+          tonearmCued,
+          onTonearmToggle,
+          rpm,
+          onRpmToggle,
         })}
       </section>
 
-      {/* Bottom navigation & quiet keyboard keycaps */}
+      {/* Bottom Navigation & Amber-Flashing Keyboard Keycaps */}
       <footer className="rc-chrome-bottom">
         {hasAnyAudio && (nowPlaying || audioAction) && (
           <div className="rc-mobile-audio-wrap">
@@ -450,9 +673,7 @@ export function ListeningRoom({
                   <Volume2 size={14} />
                 )}
               </span>
-              <span className="rc-audio-label">
-                {audioTitle}
-              </span>
+              <span className="rc-audio-label">{audioTitle}</span>
               {muted && trackLabel && <span className="rc-audio-state">Muted</span>}
             </button>
             {audioAction && (
@@ -470,10 +691,27 @@ export function ListeningRoom({
         )}
 
         <div className="rc-shortcuts" aria-hidden="true">
-          <span><kbd>←</kbd><kbd>→</kbd> step</span>
-          {canAutoAdvance && <span className="rc-shortcut-pause"><kbd>Space</kbd> {paused ? "resume" : "pause"}</span>}
-          {hasAnyAudio && <span><kbd>M</kbd> {muted ? "unmute" : "mute"}</span>}
-          <span><kbd>Esc</kbd> close</span>
+          <span>
+            <kbd data-pressed={flashedKey === "left" || undefined}>←</kbd>
+            <kbd data-pressed={flashedKey === "right" || undefined}>→</kbd>
+            step
+          </span>
+          {canAutoAdvance && (
+            <span className="rc-shortcut-pause">
+              <kbd data-pressed={flashedKey === "space" || undefined}>Space</kbd>
+              {paused ? "resume" : "pause"}
+            </span>
+          )}
+          {hasAnyAudio && (
+            <span>
+              <kbd data-pressed={flashedKey === "m" || undefined}>M</kbd>
+              {muted ? "unmute" : "mute"}
+            </span>
+          )}
+          <span>
+            <kbd data-pressed={flashedKey === "esc" || undefined}>Esc</kbd>
+            {isFinale ? "close" : "skip"}
+          </span>
         </div>
 
         <div className="rc-step-nav">
@@ -481,7 +719,13 @@ export function ListeningRoom({
           <button
             type="button"
             className="rc-ctrl-btn"
-            onClick={() => go(index - 1)}
+            onClick={(event) => {
+              go(index - 1);
+              if (event.detail > 0) {
+                event.currentTarget.blur();
+                roomRef.current?.focus({ preventScroll: true });
+              }
+            }}
             disabled={index === 0}
             aria-label="Previous chapter"
           >
@@ -490,8 +734,14 @@ export function ListeningRoom({
           <button
             type="button"
             className="rc-ctrl-btn"
-            onClick={() => go(index + 1)}
-            disabled={Boolean(beat.interactive) || index === last}
+            onClick={(event) => {
+              go(index + 1);
+              if (event.detail > 0) {
+                event.currentTarget.blur();
+                roomRef.current?.focus({ preventScroll: true });
+              }
+            }}
+            disabled={isFinale}
             aria-label="Next chapter"
           >
             <ArrowRight size={16} aria-hidden="true" />

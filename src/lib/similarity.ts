@@ -4,10 +4,11 @@ import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL, type SQLWra
 import { alias } from "drizzle-orm/pg-core";
 
 import type { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, albumSimilarityCoverage, albumSimilarityEdges, appSettings, artists, genres } from "@/db/schema";
+import { albumArtists, albumGenres, albums, albumSimilarityCoverage, albumSimilarityEdges, appSettings, artists, genres, tracks } from "@/db/schema";
 
 import { computeGraphLayout, DEFAULT_HYBRID_MIN_SIMILARITY, hasGraphPosition, type GraphPositions } from "./graph-layout";
 import { computeMetadataVector } from "./metadata-vec";
+import { playablePreviewUrl } from "./preview-url";
 
 const models = ["metadata", "effnet", "clap"] as const;
 export const similarityModes = ["hybrid", ...models] as const;
@@ -17,9 +18,43 @@ type Database = ReturnType<typeof getDatabase>["db"];
 type Scores = Record<SimilarityMode, number | null>;
 const graphGenerationKey = "album_similarity_generation_v2";
 type AlbumSummary = Pick<typeof albums.$inferSelect, "id" | "slug" | "title" | "status" | "coverPath" | "coverUrl">;
+type SimilarAlbumSummary = AlbumSummary & Pick<typeof albums.$inferSelect, "rating" | "releaseType">;
+type SimilarArtist = Pick<typeof artists.$inferSelect, "id" | "slug" | "name">;
 type Match = { similarity: number; scores: Scores };
-type SimilarAlbum = Match & AlbumSummary;
+type SimilarAlbumRow = Match & SimilarAlbumSummary;
+export type SimilarAlbum = SimilarAlbumRow & {
+  artists: SimilarArtist[];
+  previewUrl: string | null;
+  previewTrackTitle: string | null;
+};
 type GraphEdge = Match & { source: string; target: string };
+
+export type PreviewCandidate = {
+  albumId: string;
+  title: string;
+  previewUrl: string | null;
+  highlight?: boolean;
+  spotifyLiked?: boolean;
+  discNumber?: number;
+  trackNumber?: number;
+};
+
+/** Pick one playable preview per album, preferring highlighted tracks, then Spotify-liked tracks, then track order. */
+export function selectAlbumPreviews(rows: readonly PreviewCandidate[]) {
+  const ordered = [...rows].sort((a, b) =>
+    Number(Boolean(b.highlight)) - Number(Boolean(a.highlight))
+    || Number(Boolean(b.spotifyLiked)) - Number(Boolean(a.spotifyLiked))
+    || (a.discNumber ?? 1) - (b.discNumber ?? 1)
+    || (a.trackNumber ?? 0) - (b.trackNumber ?? 0));
+  const previews = new Map<string, { previewUrl: string; previewTrackTitle: string }>();
+  for (const row of ordered) {
+    const previewUrl = playablePreviewUrl(row.previewUrl);
+    if (previewUrl && !previews.has(row.albumId)) {
+      previews.set(row.albumId, { previewUrl, previewTrackTitle: row.title });
+    }
+  }
+  return previews;
+}
 
 const hybridWeights = [["metadata", 0.20], ["effnet", 0.80]] as const;
 const source = alias(albums, "source_album");
@@ -97,17 +132,57 @@ export async function getSimilarAlbums(
     limit?: number;
     includeHidden?: boolean;
   } = {},
-) {
+): Promise<SimilarAlbum[] | null> {
   const nearest = rankedMatches({ mode, limit, filter: publicAlbums(candidate, includeHidden) });
-  const { rows } = await db.execute<SimilarAlbum | { id: null }>(sql`
-    select ${summaryColumns(albums)}, nearest.similarity, nearest.scores
+  const similarColumns = sql.join([
+    summaryColumns(albums),
+    sql`${albums.rating} as ${sql.identifier("rating")}`,
+    sql`${albums.releaseType} as ${sql.identifier("releaseType")}`,
+  ], sql`, `);
+  const { rows } = await db.execute<SimilarAlbumRow | { id: null }>(sql`
+    select ${similarColumns}, nearest.similarity, nearest.scores
     from ${albums} as source_album
     left join lateral (${nearest}) as nearest on true
     left join ${albums} on ${albums.id} = nearest.id
     where ${eq(source.id, albumId)} and ${publicAlbums(source, includeHidden)}
     order by nearest.similarity desc nulls last, nearest.id
   `);
-  return rows.length ? rows.filter((row): row is SimilarAlbum => row.id !== null) : null;
+  if (!rows.length) return null;
+
+  const matches = rows.filter((row): row is SimilarAlbumRow => row.id !== null);
+  if (!matches.length) return [];
+
+  const ids = [...new Set(matches.map(({ id }) => id))];
+  const [credits, previewRows] = await Promise.all([
+    db.select({
+      albumId: albumArtists.albumId,
+      artist: { id: artists.id, slug: artists.slug, name: artists.name },
+    })
+      .from(albumArtists)
+      .innerJoin(artists, eq(albumArtists.artistId, artists.id))
+      .where(inArray(albumArtists.albumId, ids))
+      .orderBy(asc(albumArtists.position), asc(artists.id)),
+    db.select({
+      albumId: tracks.albumId,
+      title: tracks.title,
+      previewUrl: tracks.previewUrl,
+      highlight: tracks.highlight,
+      spotifyLiked: tracks.spotifyLiked,
+      discNumber: tracks.discNumber,
+      trackNumber: tracks.trackNumber,
+    })
+      .from(tracks)
+      .where(and(inArray(tracks.albumId, ids), isNotNull(tracks.previewUrl)))
+      .orderBy(desc(tracks.highlight), desc(tracks.spotifyLiked), asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id)),
+  ]);
+
+  const artistsByAlbum = Map.groupBy(credits, (credit) => credit.albumId);
+  const previews = selectAlbumPreviews(previewRows);
+  return matches.map((match) => ({
+    ...match,
+    artists: artistsByAlbum.get(match.id)?.map(({ artist }) => artist) ?? [],
+    ...(previews.get(match.id) ?? { previewUrl: null, previewTrackTitle: null }),
+  }));
 }
 
 export async function refreshAlbumSimilarityGraph(db: Database) {

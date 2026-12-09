@@ -10,10 +10,38 @@ import * as schema from "@/db/schema";
 
 import { computeGraphLayout, DEFAULT_HYBRID_MIN_SIMILARITY, type GraphPositions } from "./graph-layout";
 import { computeMetadataVector, updateAlbumMetadataVector } from "./metadata-vec";
-import { getAlbumGraphData, getAlbumGraphJson, getSimilarAlbums, refreshAlbumSimilarityGraph, searchByClapVibe, type AlbumGraph } from "./similarity";
+import {
+  getAlbumGraphData, getAlbumGraphJson, getSimilarAlbums, refreshAlbumSimilarityGraph, searchByClapVibe,
+  selectAlbumPreviews, type AlbumGraph,
+} from "./similarity";
 
-const { albumArtists, albumGenres, albums, appSettings, artists, genres } = schema;
+const { albumArtists, albumGenres, albums, appSettings, artists, genres, tracks } = schema;
 const databaseUrl = process.env.ALBUMLOG_TEST_SIMILARITY_DATABASE_URL;
+
+describe("selectAlbumPreviews", () => {
+  const localPreview = "/api/previews/d36ba941-c2c2-48df-9287-2bb57be2d52d.webm";
+  const secondLocal = "/api/previews/6a6d0e3c-73a1-43c9-8753-0958df2bf512.webm";
+
+  it("picks highlight -> spotifyLiked -> first playable preview per album", () => {
+    const previews = selectAlbumPreviews([
+      { albumId: "a", title: "Invalid Highlight", previewUrl: "javascript:alert(1)", highlight: true, discNumber: 1, trackNumber: 1 },
+      { albumId: "a", title: "First Track", previewUrl: localPreview, discNumber: 1, trackNumber: 2 },
+      { albumId: "a", title: "Liked Track", previewUrl: "https://cdn.example/liked.mp3", spotifyLiked: true, discNumber: 1, trackNumber: 3 },
+      { albumId: "a", title: "Highlight Track", previewUrl: secondLocal, highlight: true, discNumber: 1, trackNumber: 4 },
+      { albumId: "b", title: "Opener", previewUrl: localPreview, discNumber: 1, trackNumber: 1 },
+      { albumId: "b", title: "Favorite Cut", previewUrl: secondLocal, spotifyLiked: true, discNumber: 1, trackNumber: 5 },
+      { albumId: "c", title: "No Preview", previewUrl: null, highlight: true, discNumber: 1, trackNumber: 1 },
+      { albumId: "c", title: "Second Disc", previewUrl: secondLocal, discNumber: 2, trackNumber: 1 },
+      { albumId: "c", title: "First Playable", previewUrl: localPreview, discNumber: 1, trackNumber: 2 },
+      { albumId: "d", title: "Blocked", previewUrl: "http://insecure.example/a.mp3", discNumber: 1, trackNumber: 1 },
+    ]);
+
+    expect(previews.get("a")).toEqual({ previewUrl: secondLocal, previewTrackTitle: "Highlight Track" });
+    expect(previews.get("b")).toEqual({ previewUrl: secondLocal, previewTrackTitle: "Favorite Cut" });
+    expect(previews.get("c")).toEqual({ previewUrl: localPreview, previewTrackTitle: "First Playable" });
+    expect(previews.get("d")).toBeUndefined();
+  });
+});
 
 function axis(dimensions: number, index = 0, value = 1) {
   const vector = new Array<number>(dimensions).fill(0);
@@ -42,9 +70,9 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
     await db.transaction(async (tx) => {
       await tx.insert(albums).values([
         { id: reference, slug: reference, title: "Reference", status: "reviewed", ...vectors },
-        { id: metadataOnly, slug: metadataOnly, title: "Metadata", metadataVec: axis(384), effnetVec: axis(1280, 0, 0) },
+        { id: metadataOnly, slug: metadataOnly, title: "Metadata", rating: 88, releaseType: "ep", metadataVec: axis(384), effnetVec: axis(1280, 0, 0) },
         {
-          id: mixed, slug: mixed, title: "Mixed", status: "pending_review",
+          id: mixed, slug: mixed, title: "Mixed", status: "pending_review", rating: null, releaseType: "live",
           metadataVec: axis(384, 1), effnetVec: axis(1280),
         },
         {
@@ -57,7 +85,15 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
       ]);
       await tx.insert(artists).values({ id: artistId, slug: artistId, name: "Silver Branch" });
       await tx.insert(genres).values({ id: genreId, slug: genreId, name: "Desert Jazz" });
-      await tx.insert(albumArtists).values({ albumId: unembedded, artistId, position: 0 });
+      await tx.insert(albumArtists).values([
+        { albumId: unembedded, artistId, position: 0 },
+        { albumId: metadataOnly, artistId, position: 0 },
+      ]);
+      await tx.insert(tracks).values([
+        { albumId: metadataOnly, trackNumber: 1, title: "Opener", previewUrl: "/api/previews/d36ba941-c2c2-48df-9287-2bb57be2d52d.webm" },
+        { albumId: metadataOnly, trackNumber: 2, title: "Standout", previewUrl: "/api/previews/6a6d0e3c-73a1-43c9-8753-0958df2bf512.webm", highlight: true },
+        { albumId: mixed, trackNumber: 1, title: "Liked Cut", previewUrl: "/api/previews/d36ba941-c2c2-48df-9287-2bb57be2d52d.webm", spotifyLiked: true },
+      ]);
       await tx.insert(albumGenres).values({ albumId: unembedded, genreId, weight: 0.75 });
     });
   });
@@ -86,9 +122,24 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
     const matches = (await getSimilarAlbums(db, reference))!;
     expect(matches.map(({ id }) => id)).toEqual([metadataOnly, mixed, complete]);
     expect(matches[0].scores).toEqual({ hybrid: 1, metadata: 1, effnet: null, clap: null });
+    expect(matches[0]).toMatchObject({
+      rating: 88,
+      releaseType: "ep",
+      artists: [{ id: artistId, slug: artistId, name: "Silver Branch" }],
+      previewUrl: "/api/previews/6a6d0e3c-73a1-43c9-8753-0958df2bf512.webm",
+      previewTrackTitle: "Standout",
+    });
     expect(matches[1].scores).toMatchObject({ metadata: 0, effnet: 1, clap: null });
+    expect(matches[1]).toMatchObject({
+      rating: null,
+      releaseType: "live",
+      artists: [],
+      previewUrl: "/api/previews/d36ba941-c2c2-48df-9287-2bb57be2d52d.webm",
+      previewTrackTitle: "Liked Cut",
+    });
     expect(matches[1].similarity).toBeCloseTo(0.80);
     expect(matches[2].scores).toMatchObject({ metadata: 0, effnet: -1, clap: 1 });
+    expect(matches[2]).toMatchObject({ artists: [], previewUrl: null, previewTrackTitle: null });
     expect(matches[2].similarity).toBeCloseTo(-0.80);
   });
 

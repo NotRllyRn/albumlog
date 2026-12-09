@@ -317,4 +317,56 @@ describe("listening room mixer", () => {
     expect(a.paused).toBe(false);
     expect(a.volume).toBe(0);
   });
+
+  it("captures playhead time, seeks back on crossfade restore, hands over via adopt, and keeps owner on fadeOut", () => {
+    const { controller, a, b, clips, playing, tick } = setupMixer();
+    controller.play("album-modal", clips[0], clips);
+    playing(a);
+    tick(250);
+    a.currentTime = 14.5;
+    expect(controller.getCurrentTime("album-modal")).toBe(14.5);
+
+    const audition = { id: "similar:next", url: clips[1].url };
+    controller.crossfade("album-modal", audition, { durationMs: 320, playlist: [audition], preloadUrl: null });
+    playing(b);
+    tick(320);
+    expect(a.paused).toBe(true);
+    expect(b.paused).toBe(false);
+
+    // Restore main track at its saved playhead
+    controller.crossfade("album-modal", clips[0], { durationMs: 400, playlist: clips, startTime: 14.5 });
+    expect(a.currentTime).toBe(14.5);
+    playing(a);
+    tick(400);
+    expect(a.volume).toBe(0.65);
+
+    // Audition again, then click-to-open handover via adopt without pausing or seeking
+    controller.crossfade("album-modal", audition, { durationMs: 320, playlist: [audition], preloadUrl: null });
+    playing(b);
+    tick(320);
+    b.currentTime = 7.25;
+    b.pause.mockClear();
+    b.play.mockClear();
+    const adopted = controller.adopt("album-modal", clips[1], clips);
+    expect(adopted).toBe(true);
+    expect(controller.getSnapshot()).toMatchObject({ owner: "album-modal", clip: clips[1], status: "playing" });
+    expect(b.currentTime).toBe(7.25);
+    expect(b.pause).not.toHaveBeenCalled();
+    expect(b.play).not.toHaveBeenCalled();
+    expect(a.src).toBe(clips[2].url);
+
+    // Fade out keeping modal ownership
+    controller.fadeOut("album-modal", 200, { keepOwner: true });
+    tick(200);
+    expect(controller.getSnapshot()).toMatchObject({ owner: "album-modal", clip: null, status: "idle" });
+
+    // Releasing during an active keepOwner fadeOut clears ownership once complete
+    controller.play("album-modal", clips[0], clips);
+    playing(a);
+    tick(250);
+    controller.fadeOut("album-modal", 200, { keepOwner: true });
+    controller.release("album-modal");
+    tick(200);
+    expect(controller.getSnapshot()).toMatchObject({ owner: null, clip: null, status: "idle" });
+  });
 });

@@ -9,15 +9,24 @@ import { CoverArt, artistLine } from "@/components/public/cover-art";
 import { Crate, statusLabel } from "@/components/public/crate";
 import { bootstrapVisitor } from "@/components/public/like-button";
 import { isTouchPrimary, prefersReducedMotion } from "@/components/public/theme";
-import type { AlbumDetailData, CatalogAlbum, CatalogFacets, CatalogPage } from "@/components/public/types";
+import type { AlbumDetailData, CatalogAlbum, CatalogFacets, CatalogPage, SimilarAlbumMatch } from "@/components/public/types";
 import {
   activeFilterCount, catalogPageSize, catalogSorts, drawerDefaults, filtersToParams, formatRating, isSearching,
   type CatalogFilters, type CatalogSort,
 } from "@/lib/catalog-filters";
 
 export const openAlbumEvent = "albumlog:open-album";
+export const albumModalClosedEvent = "albumlog:album-modal-closed";
 
-type OpenAlbum = { album: CatalogAlbum; detail: AlbumDetailData | null; error: string | null; returnSlug: string | null };
+type OpenAlbum = {
+  album: CatalogAlbum;
+  detail: AlbumDetailData | null;
+  error: string | null;
+  returnSlug: string | null;
+  fromRecap?: boolean;
+  pushedHistory?: boolean;
+};
+type ModalHistoryEntry = { album: CatalogAlbum; detail: AlbumDetailData | null };
 
 function catalogUrl(key: string, extra: Record<string, string | number>) {
   const params = new URLSearchParams(key);
@@ -27,6 +36,36 @@ function catalogUrl(key: string, extra: Record<string, string | number>) {
 
 function sleeveButton(slug: string | null) {
   return slug ? document.querySelector<HTMLElement>(`.sleeve[data-album-slug="${CSS.escape(slug)}"]`) : null;
+}
+
+function seedAlbumFromSimilar(match: SimilarAlbumMatch): CatalogAlbum {
+  return {
+    id: match.id,
+    slug: match.slug,
+    title: match.title,
+    sortTitle: null,
+    status: match.status,
+    rating: match.rating,
+    favorite: false,
+    releaseType: match.releaseType,
+    releaseDate: null,
+    releaseYear: null,
+    explicit: false,
+    unreleased: false,
+    totalTracks: null,
+    lengthMs: null,
+    coverUrl: match.coverUrl,
+    coverPath: match.coverPath,
+    spotifyId: null,
+    spotifyUrl: null,
+    lastfmUrl: null,
+    lastfmPlaycount: null,
+    listenCount: 0,
+    firstListenedAt: null,
+    lastListenedAt: null,
+    artists: match.artists.map((artist) => ({ ...artist, imageUrl: null, imagePath: null, role: "primary" })),
+    genres: [],
+  };
 }
 
 export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
@@ -47,11 +86,20 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   const [open, setOpen] = useState<OpenAlbum | null>(
     initialAlbum && { album: initialAlbum, detail: initialAlbum, error: null, returnSlug: null },
   );
+  const [backStack, setBackStack] = useState<ModalHistoryEntry[]>([]);
   const [syncedInitialId, setSyncedInitialId] = useState<string | null>(initialAlbum?.id ?? null);
   const [shownAlbums, setShownAlbums] = useState(data.albums);
   const searchInput = useRef<HTMLInputElement>(null);
   const pickTimer = useRef<number>(0);
   const moreRequest = useRef<AbortController | null>(null);
+  const albumRequest = useRef<AbortController | null>(null);
+  const openRef = useRef<OpenAlbum | null>(open);
+  const backStackRef = useRef<ModalHistoryEntry[]>(backStack);
+  const ignoreNextPopRef = useRef(false);
+  useEffect(() => {
+    openRef.current = open;
+    backStackRef.current = backStack;
+  });
 
   const key = filtersToParams(filters).toString();
   const loading = key !== loadedKey && failure?.key !== key;
@@ -132,6 +180,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
     return () => {
       document.removeEventListener("keydown", onKey);
       window.clearTimeout(pickTimer.current);
+      albumRequest.current?.abort();
     };
   }, []);
 
@@ -148,40 +197,149 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
     return () => document.removeEventListener("pointerdown", onPointer);
   }, [preview]);
 
-  const openAlbum = useCallback((album: CatalogAlbum) => {
-    setOpen({ album, detail: null, error: null, returnSlug: album.slug });
+  const openAlbum = useCallback((
+    album: CatalogAlbum,
+    options?: {
+      keepReturnSlug?: boolean;
+      initialDetail?: AlbumDetailData | null;
+      keepBackStack?: boolean;
+      fromRecap?: boolean;
+      pushedHistory?: boolean;
+    },
+  ) => {
+    albumRequest.current?.abort();
+    const controller = new AbortController();
+    albumRequest.current = controller;
+    if (!options?.keepBackStack) setBackStack([]);
+    setOpen((current) => {
+      const fromRecap = options?.fromRecap ?? (options?.keepBackStack ? current?.fromRecap : false);
+      const pushedHistory = options?.pushedHistory ?? (options?.keepBackStack ? current?.pushedHistory : false);
+      return {
+        album,
+        detail: options?.initialDetail ?? null,
+        error: null,
+        returnSlug: fromRecap ? null : options?.keepReturnSlug ? (current?.returnSlug ?? album.slug) : album.slug,
+        fromRecap,
+        pushedHistory,
+      };
+    });
     setPreview(null);
-    fetch(`/api/albums/${encodeURIComponent(album.slug)}`, { cache: "no-store" })
+    if (options?.initialDetail) return;
+    fetch(`/api/albums/${encodeURIComponent(album.slug)}`, { cache: "no-store", signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(response.status === 404 ? "This record is no longer in the crate." : "The sleeve didn't load.");
         const detail: AlbumDetailData = await response.json();
+        if (controller.signal.aborted) return;
         setOpen((current) => current?.album.slug === album.slug ? { ...current, album: detail, detail } : current);
       })
-      .catch((error: Error) => {
-        setOpen((current) => current?.album.slug === album.slug ? { ...current, error: error.message } : current);
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        const message = error instanceof Error ? error.message : "The sleeve didn't load.";
+        setOpen((current) => current?.album.slug === album.slug ? { ...current, error: message } : current);
       });
   }, []);
 
+  const openSimilarAlbum = useCallback((match: SimilarAlbumMatch) => {
+    const currentOpen = openRef.current;
+    if (currentOpen) {
+      setBackStack((stack) => [...stack.slice(-19), { album: currentOpen.album, detail: currentOpen.detail }]);
+    }
+    const params = new URLSearchParams(key);
+    params.set("album", match.slug);
+    const nextSearch = `?${params}`;
+    if (nextSearch !== window.location.search) {
+      window.history.pushState(window.history.state, "", `/${nextSearch}`);
+    }
+    const existing = albums.find((item) => item.id === match.id || item.slug === match.slug);
+    openAlbum(existing ?? seedAlbumFromSimilar(match), { keepReturnSlug: true, keepBackStack: true });
+  }, [albums, key, openAlbum]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (ignoreNextPopRef.current) {
+        ignoreNextPopRef.current = false;
+        return;
+      }
+      const slug = new URLSearchParams(window.location.search).get("album");
+      if (!slug) {
+        const hadOpen = Boolean(openRef.current);
+        albumRequest.current?.abort();
+        openRef.current = null;
+        setBackStack([]);
+        setOpen(null);
+        if (hadOpen) window.dispatchEvent(new CustomEvent(albumModalClosedEvent, { detail: { navigated: false } }));
+        return;
+      }
+      if (openRef.current?.album.slug === slug) return;
+      const stack = backStackRef.current;
+      const previous = stack.at(-1);
+      if (previous && previous.album.slug === slug) {
+        setBackStack(stack.slice(0, -1));
+        openAlbum(previous.album, {
+          keepReturnSlug: true,
+          keepBackStack: true,
+          initialDetail: previous.detail,
+        });
+        return;
+      }
+      const existing = albums.find((item) => item.slug === slug);
+      if (existing) {
+        openAlbum(existing, { keepReturnSlug: true, keepBackStack: true });
+        return;
+      }
+      albumRequest.current?.abort();
+      const controller = new AbortController();
+      albumRequest.current = controller;
+      fetch(`/api/albums/${encodeURIComponent(slug)}`, { cache: "no-store", signal: controller.signal })
+        .then(async (response) => {
+          if (!response.ok) return;
+          const loaded: AlbumDetailData = await response.json();
+          if (controller.signal.aborted) return;
+          setOpen((current) => ({
+            album: loaded,
+            detail: loaded,
+            error: null,
+            returnSlug: current?.returnSlug ?? null,
+          }));
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [albums, openAlbum]);
+
   useEffect(() => {
     const onOpenAlbum = (event: Event) => {
-      const detail = (event as CustomEvent<{ slug?: string; album?: CatalogAlbum }>).detail;
+      const detail = (event as CustomEvent<{ slug?: string; album?: CatalogAlbum; fromRecap?: boolean }>).detail;
       if (!detail?.slug) return;
+      const fromRecap = Boolean(detail.fromRecap);
+      let pushedHistory = false;
+      const params = new URLSearchParams(key);
+      params.set("album", detail.slug);
+      const search = `?${params}`;
+      if (window.location.search !== search) {
+        const baseState = window.history.state && typeof window.history.state === "object"
+          ? (window.history.state as Record<string, unknown>)
+          : {};
+        window.history.pushState({ ...baseState, albumlogRecapModal: true }, "", `/${search}`);
+        pushedHistory = true;
+      }
       const existing = detail.album ?? albums.find((item) => item.slug === detail.slug);
       if (existing) {
-        openAlbum(existing);
+        openAlbum(existing, { fromRecap, pushedHistory });
         return;
       }
       fetch(`/api/albums/${encodeURIComponent(detail.slug)}`, { cache: "no-store" })
         .then(async (response) => {
           if (!response.ok) return;
           const loaded: AlbumDetailData = await response.json();
-          setOpen({ album: loaded, detail: loaded, error: null, returnSlug: null });
+          setOpen({ album: loaded, detail: loaded, error: null, returnSlug: null, fromRecap, pushedHistory });
         })
         .catch(() => {});
     };
     window.addEventListener(openAlbumEvent, onOpenAlbum);
     return () => window.removeEventListener(openAlbumEvent, onOpenAlbum);
-  }, [albums, openAlbum]);
+  }, [albums, key, openAlbum]);
 
   const onLift = useCallback((index: number) => setLifted({ index, picked: false }), []);
   const onLeave = useCallback(() => {
@@ -239,15 +397,36 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
     }
   }
 
+  const closeAlbumModal = useCallback((navigated = false) => {
+    const current = openRef.current;
+    const shouldPopHistory = !navigated
+      && Boolean(current?.pushedHistory)
+      && backStackRef.current.length === 0
+      && Boolean(window.history.state && typeof window.history.state === "object" && (window.history.state as { albumlogRecapModal?: boolean }).albumlogRecapModal);
+    albumRequest.current?.abort();
+    openRef.current = null;
+    if (shouldPopHistory) ignoreNextPopRef.current = true;
+    setBackStack([]);
+    setOpen(null);
+    window.dispatchEvent(new CustomEvent(albumModalClosedEvent, { detail: { navigated } }));
+    if (shouldPopHistory) window.history.back();
+  }, []);
+
   const filterLinks = {
-    onArtist: (slug: string) => { setOpen(null); update({ ...drawerDefaults, q: "", artist: [slug] }); },
-    onGenre: (slug: string) => { setOpen(null); update({ ...drawerDefaults, q: "", genre: [slug] }); },
+    onArtist: (slug: string) => { closeAlbumModal(true); update({ ...drawerDefaults, q: "", artist: [slug] }); },
+    onGenre: (slug: string) => { closeAlbumModal(true); update({ ...drawerDefaults, q: "", genre: [slug] }); },
   };
   const openIndex = open ? albums.findIndex(({ id }) => id === open.album.id) : -1;
   const nav = {
-    prev: openIndex > 0 ? () => openAlbum(albums[openIndex - 1]) : undefined,
-    next: openIndex >= 0 && openIndex < albums.length - 1 ? () => openAlbum(albums[openIndex + 1]) : undefined,
+    prev: openIndex > 0 ? () => openAlbum(albums[openIndex - 1], { fromRecap: open?.fromRecap, pushedHistory: open?.pushedHistory }) : undefined,
+    next: openIndex >= 0 && openIndex < albums.length - 1 ? () => openAlbum(albums[openIndex + 1], { fromRecap: open?.fromRecap, pushedHistory: open?.pushedHistory }) : undefined,
   };
+  const backTarget = backStack.at(-1);
+  const back = backTarget
+    ? { label: backTarget.album.title, onClick: () => window.history.back() }
+    : open?.fromRecap
+      ? { label: "Back to recap", onClick: () => closeAlbumModal(false) }
+      : undefined;
 
   const searching = isSearching(filters);
   const queued = albums.filter(({ status }) => status === "listen_to").length;
@@ -357,7 +536,10 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
       {open && (
         <AlbumDialog
           key="album-dialog" album={open.album} detail={open.detail} error={open.error} links={filterLinks} nav={nav}
-          onClose={() => setOpen(null)} returnFocus={() => sleeveButton(open.returnSlug)}
+          back={back}
+          onSelectAlbum={openSimilarAlbum}
+          onClose={() => closeAlbumModal(false)}
+          returnFocus={() => sleeveButton(open.returnSlug)}
         />
       )}
     </div>
