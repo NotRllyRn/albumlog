@@ -369,4 +369,38 @@ describe("listening room mixer", () => {
     tick(200);
     expect(controller.getSnapshot()).toMatchObject({ owner: null, clip: null, status: "idle" });
   });
+
+  it("reuses a single unlocked deck without rAF delays or src resets when volume is read-only (iOS WebKit)", () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal("window", { localStorage: {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => items.set(key, value),
+    } });
+    const makeIosDeck = () => {
+      const deck = new TestAudio();
+      Object.defineProperty(deck, "volume", { get: () => 1, set: () => {} });
+      return deck;
+    };
+    const primary = makeIosDeck();
+    const secondary = makeIosDeck();
+    const controller = createSiteAudio();
+    controller.attach(primary as unknown as HTMLAudioElement);
+    controller.attachSecondary(secondary as unknown as HTMLAudioElement);
+
+    const [a, b] = albumPreviewQueue([track("a"), track("b")]);
+    controller.crossfade("recap", a, { durationMs: 700, preloadUrl: b.url });
+    expect(primary.src).toBe(a.url);
+    expect(primary.paused).toBe(false);
+    expect(secondary.play).not.toHaveBeenCalled();
+    expect(secondary.src).toBe("");
+    primary.dispatchEvent(new Event("playing"));
+    expect(controller.getSnapshot().status).toBe("playing");
+
+    // Switching albums reuses primary immediately (no standby deck swap, no load() reset)
+    controller.crossfade("recap", b, { durationMs: 700 });
+    expect(primary.src).toBe(b.url);
+    expect(primary.paused).toBe(false);
+    expect(secondary.play).not.toHaveBeenCalled();
+    expect(primary.load).not.toHaveBeenCalled();
+  });
 });

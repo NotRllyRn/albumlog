@@ -243,11 +243,10 @@ export function ListeningRoom({
   const unlockBlockedOnInteract = useCallback((target: EventTarget | null) => {
     if (closing || muted || audioPaused || !retryTarget) return;
     const snap = controller.getSnapshot();
-    if (snap.owner !== owner || (snap.status !== "blocked" && snap.status !== "paused")) return;
+    if (snap.owner !== owner || (snap.status !== "blocked" && snap.status !== "paused" && snap.status !== "error")) return;
     if (target instanceof HTMLElement && target.closest(".rc-exit-btn, .rc-audio-pill, .rc-mute-compact, .rc-mobile-audio, .rc-audio-action, .rc-mobile-audio-action")) {
       return;
     }
-    controller.unlockDecks(owner);
     controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
       durationMs: beat.interactive ? 520 : crossfadeMs,
       playlist: playbackQueue,
@@ -310,8 +309,16 @@ export function ListeningRoom({
       setAudition(clip);
       setAuditionAlbumObj(album);
       if (!tonearmCued) setTonearmCued(true);
+      if (!closing && !tourPaused && !platterHeld) {
+        controller.crossfade(owner, { id: clip.url, url: clip.url }, {
+          durationMs: beat.interactive ? 520 : crossfadeMs,
+          playlist: rackQueue?.length ? rackQueue : [{ id: clip.url, url: clip.url }],
+          preloadUrl: nextBeat?.audio?.url,
+        });
+        if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
+      }
     }
-  }, [tonearmCued]);
+  }, [tonearmCued, closing, tourPaused, platterHeld, controller, owner, beat.interactive, rackQueue, nextBeat, rpm]);
 
   const onSleeveTap = useCallback((album: RecapAlbum) => {
     // Cover-only sleeves open immediately on first tap, even on touch devices.
@@ -325,7 +332,6 @@ export function ListeningRoom({
 
   const retryAudio = useCallback(() => {
     if (closing || !retryTarget || audioPaused) return;
-    controller.unlockDecks(owner);
     controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
       durationMs: beat.interactive ? 520 : crossfadeMs,
       playlist: playbackQueue,
@@ -338,8 +344,7 @@ export function ListeningRoom({
     if (closing) return;
     const nextMuted = !audio.muted;
     controller.setMuted(nextMuted);
-    if (!nextMuted && (audioFailed || audioBlocked) && retryTarget && !audioPaused) {
-      controller.unlockDecks(owner);
+    if (!nextMuted && retryTarget && !audioPaused && audio.status !== "playing") {
       controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
         durationMs: beat.interactive ? 520 : crossfadeMs,
         playlist: playbackQueue,
@@ -347,7 +352,7 @@ export function ListeningRoom({
       });
       if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
     }
-  }, [closing, audio.muted, controller, audioFailed, audioBlocked, retryTarget, audioPaused, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
+  }, [closing, audio.muted, audio.status, controller, retryTarget, audioPaused, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
 
   const onTonearmToggle = useCallback(() => {
     if (closing) return;
@@ -389,7 +394,20 @@ export function ListeningRoom({
     setTonearmCued(true);
     setRpm(33);
     controller.setPlaybackRate(owner, 1);
-  }, [index, last, closing, controller, owner]);
+    const targetBeat = beats[clamped];
+    const targetCanAuto = !targetBeat?.interactive && !reduced;
+    const targetPaused = targetCanAuto && paused;
+    if (targetBeat?.audio && !targetPaused) {
+      const targetQueue = targetBeat.rackAudio?.length
+        ? targetBeat.rackAudio.map((track) => ({ id: track.url, url: track.url }))
+        : [{ id: targetBeat.audio.url, url: targetBeat.audio.url }];
+      controller.crossfade(owner, { id: targetBeat.audio.url, url: targetBeat.audio.url }, {
+        durationMs: targetBeat.interactive ? 520 : crossfadeMs,
+        playlist: targetQueue,
+        preloadUrl: beats[clamped + 1]?.audio?.url,
+      });
+    }
+  }, [index, last, closing, controller, owner, beats, reduced, paused]);
 
   useEffect(() => {
     const dialog = roomRef.current;

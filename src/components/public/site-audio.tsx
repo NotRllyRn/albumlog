@@ -14,8 +14,8 @@ export function SiteAudioProvider({ children }: { children: ReactNode }) {
   const attachSecondary = useCallback((audio: HTMLAudioElement | null) => controller.attachSecondary(audio), [controller]);
   return (
     <AudioContext.Provider value={controller}>
-      <audio ref={attachPrimary} preload="none" />
-      <audio ref={attachSecondary} preload="none" />
+      <audio ref={attachPrimary} preload="none" playsInline />
+      <audio ref={attachSecondary} preload="none" playsInline />
       {children}
     </AudioContext.Provider>
   );

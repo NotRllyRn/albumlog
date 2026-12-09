@@ -37,6 +37,7 @@ const silence = "data:audio/wav;base64,UklGRmQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfA
 export function createSiteAudio() {
   let snapshot = initialAudio;
   const decks: [HTMLAudioElement | null, HTMLAudioElement | null] = [null, null];
+  let volumeMutable = true;
   let activeIndex: 0 | 1 = 0;
   let queue: readonly AudioClip[] = [];
   let playbackAttempt = 0;
@@ -48,7 +49,20 @@ export function createSiteAudio() {
   const listeners = new Set<() => void>();
 
   const activeDeck = () => decks[activeIndex];
-  const standbyDeck = () => decks[activeIndex === 0 ? 1 : 0];
+  const standbyDeck = () => (volumeMutable ? decks[activeIndex === 0 ? 1 : 0] : null);
+
+  function detectVolumeSupport(deck: HTMLAudioElement) {
+    const prev = deck.volume;
+    const probe = prev > 0.5 ? 0.25 : 0.75;
+    try {
+      deck.volume = probe;
+      const supported = Math.abs(deck.volume - probe) < 0.05;
+      deck.volume = prev;
+      return supported;
+    } catch {
+      return false;
+    }
+  }
 
   function update(fields: Partial<AudioSnapshot>) {
     snapshot = { ...snapshot, ...fields };
@@ -77,11 +91,11 @@ export function createSiteAudio() {
     frame = requestAnimationFrame(step);
   }
 
-  function stopElement(element: HTMLAudioElement | null) {
+  function stopElement(element: HTMLAudioElement | null, keepUnlock = false) {
     if (!element) return;
     element.pause();
     element.volume = 0;
-    if (element.hasAttribute("src")) {
+    if (!keepUnlock && element.hasAttribute("src")) {
       element.removeAttribute("src");
       element.load();
     }
@@ -111,8 +125,8 @@ export function createSiteAudio() {
     playbackAttempt++;
     cancelFade();
     preloadedNextUrl = null;
-    stopElement(decks[0]);
-    stopElement(decks[1]);
+    stopElement(decks[0], !volumeMutable);
+    stopElement(decks[1], !volumeMutable);
     applyDeckRate(decks[0], 1);
     applyDeckRate(decks[1], 1);
     activeIndex = 0;
@@ -126,7 +140,8 @@ export function createSiteAudio() {
 
   function unlockDecks(owner: string) {
     clear(owner);
-    for (const deck of decks) {
+    const targets = volumeMutable ? decks : [decks[0]];
+    for (const deck of targets) {
       if (!deck) continue;
       deck.volume = 0;
       deck.src = silence;
@@ -134,7 +149,7 @@ export function createSiteAudio() {
         // A ticket can start its first real track before either prime promise settles.
         if (deck.getAttribute("src") === silence) {
           deck.pause();
-          deck.removeAttribute("src");
+          if (volumeMutable) deck.removeAttribute("src");
           applyPreload();
         }
       }, () => { /* The actual clip reports a blocked attempt through the normal controls. */ });
@@ -221,7 +236,7 @@ export function createSiteAudio() {
       });
     };
 
-    if (outgoing && !target.paused && target.volume > 0 && target.getAttribute("src") !== clip.url) {
+    if (volumeMutable && outgoing && !target.paused && target.volume > 0 && target.getAttribute("src") !== clip.url) {
       const retireGain = target.volume;
       const keepGain = outgoing.volume;
       ramp(70, (progress) => {
@@ -236,6 +251,11 @@ export function createSiteAudio() {
     if (!fade || frame || snapshot.status !== "loading" || element.paused) return;
     update({ status: "playing" });
     const { outgoing, durationMs } = fade;
+    if (!volumeMutable) {
+      stopElement(outgoing, true);
+      pendingCrossfade = null;
+      return;
+    }
     const outgoingStart = outgoing?.volume ?? 0;
     const incomingStart = element.volume;
     ramp(durationMs, (progress) => {
@@ -293,7 +313,7 @@ export function createSiteAudio() {
     if (snapshot.owner !== owner || !isAudioPlaying(snapshot.status)) return;
     playbackAttempt++;
     cancelFade();
-    const playing = fadeMs > 0
+    const playing = volumeMutable && fadeMs > 0
       ? decks.flatMap((deck) => (deck && !deck.paused && deck.getAttribute("src") !== silence ? [{ deck, volume: deck.volume }] : []))
       : [];
     update({ status: "paused" });
@@ -326,7 +346,7 @@ export function createSiteAudio() {
     if (snapshot.owner !== owner) return;
     const keepOwner = Boolean(options?.keepOwner);
     const playing = decks.flatMap(deck => deck && !deck.paused ? [{ deck, volume: deck.volume }] : []);
-    if (!playing.length || durationMs <= 0) { clear(keepOwner ? owner : null); return; }
+    if (!playing.length || !volumeMutable || durationMs <= 0) { clear(keepOwner ? owner : null); return; }
     playbackAttempt++;
     cancelFade();
     fadingOutOwner = owner;
@@ -341,6 +361,7 @@ export function createSiteAudio() {
     const deck = element;
     decks[slot] = deck;
     if (slot === 0) {
+      volumeMutable = detectVolumeSupport(deck);
       try { deck.muted = window.localStorage.getItem(muteKey) === "1"; }
       catch { deck.muted = snapshot.muted; }
       if (deck.muted !== snapshot.muted) update({ muted: deck.muted });
@@ -351,7 +372,7 @@ export function createSiteAudio() {
       if (isCurrent()) beginFade(deck);
     }
     function onPause() {
-      if (isCurrent() && deck.paused && !deck.ended && snapshot.owner) pause(snapshot.owner);
+      if (isCurrent() && snapshot.status === "playing" && deck.paused && !deck.ended && snapshot.owner) pause(snapshot.owner);
     }
     function advance() {
       if (!isCurrent() || !deck.ended || !snapshot.owner || !snapshot.clip || !isAudioPlaying(snapshot.status)) return;
