@@ -22,8 +22,12 @@ type TestAlbumOverrides = Partial<Omit<RecapData["backdropCovers"][number], "pre
 function makeAlbum(id: string, overrides: TestAlbumOverrides = {}): RecapData["backdropCovers"][number] {
   const { previewUrl, previewTrackTitle, ...rest } = overrides;
   const preview = previewUrl === null
-    ? { previewUrl: null, previewTrackTitle: null }
-    : { previewUrl: previewUrl ?? `https://example.test/${id}.mp3`, previewTrackTitle: previewTrackTitle ?? `Track ${id}` };
+    ? { previewUrl: null, previewTrackTitle: null, previewCandidates: [] }
+    : {
+        previewUrl: previewUrl ?? `https://example.test/${id}.mp3`,
+        previewTrackTitle: previewTrackTitle ?? `Track ${id}`,
+        previewCandidates: [{ url: previewUrl ?? `https://example.test/${id}.mp3`, title: previewTrackTitle ?? `Track ${id}` }],
+      };
   return {
     id,
     slug: `album-${id}`,
@@ -67,6 +71,7 @@ function makeRecapData(overrides: Partial<RecapData> = {}): RecapData {
   const a7 = makeAlbum("7", { rating: 82 });
   return {
     since: "2025-02-01T00:00:00.000Z",
+    asOf: "2025-02-20T00:00:00.000Z",
     daysSince: 28,
     hasNewActivity: true,
     newAlbums: [a1, a2, a3, a4],

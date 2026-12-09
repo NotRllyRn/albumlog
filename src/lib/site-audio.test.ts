@@ -403,4 +403,78 @@ describe("listening room mixer", () => {
     expect(secondary.play).not.toHaveBeenCalled();
     expect(primary.load).not.toHaveBeenCalled();
   });
+
+  it("downgrades to single deck when volume reverts asynchronously on next task", async () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal("window", { localStorage: {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => items.set(key, value),
+    } });
+    const makeAsyncRevertDeck = () => {
+      const deck = new TestAudio();
+      let vol = 1;
+      Object.defineProperty(deck, "volume", {
+        get: () => vol,
+        set: (next: number) => {
+          vol = next;
+          queueMicrotask(() => { vol = 1; });
+        },
+      });
+      return deck;
+    };
+    const primary = makeAsyncRevertDeck();
+    const secondary = makeAsyncRevertDeck();
+    const controller = createSiteAudio();
+    controller.attach(primary as unknown as HTMLAudioElement);
+    controller.attachSecondary(secondary as unknown as HTMLAudioElement);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const [a, b] = albumPreviewQueue([track("a"), track("b")]);
+    controller.crossfade("recap", a, { durationMs: 700, unlockStandby: true });
+    controller.crossfade("recap", b, { durationMs: 700 });
+    expect(primary.src).toBe(b.url);
+    expect(secondary.play).not.toHaveBeenCalled();
+  });
+
+  it("unlocks standby deck during entry gesture on dual-deck browsers and recovers interrupted loading", async () => {
+    const { controller, a, b, clips } = setupMixer();
+    controller.crossfade("recap", clips[0], { durationMs: 700, unlockStandby: true });
+    expect(a.src).toBe(clips[0].url);
+    expect(b.src).toMatch(/^data:audio\/wav/);
+    expect(b.play).toHaveBeenCalledOnce();
+
+    // Simulate interruption before playing event: play() fulfills while paused
+    a.play.mockImplementationOnce(async () => { a.paused = true; });
+    controller.crossfade("recap", clips[1], { durationMs: 0 });
+    await Promise.resolve();
+    expect(controller.getSnapshot().status).toBe("paused");
+    // Retrying the same clip from paused state restarts cleanly
+    controller.crossfade("recap", clips[1], { durationMs: 0 });
+    expect(a.paused).toBe(false);
+  });
+
+  it("keeps volume audible in single-deck mode even when volume is writable (iOS UA)", () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal("window", { localStorage: {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => items.set(key, value),
+    } });
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    });
+    const primary = new TestAudio();
+    const secondary = new TestAudio();
+    const controller = createSiteAudio();
+    controller.attach(primary as unknown as HTMLAudioElement);
+    controller.attachSecondary(secondary as unknown as HTMLAudioElement);
+
+    const [a] = albumPreviewQueue([track("a")]);
+    controller.crossfade("recap", a, { durationMs: 700 });
+    primary.dispatchEvent(new Event("playing"));
+    expect(controller.getSnapshot().status).toBe("playing");
+    expect(primary.volume).toBe(1);
+    expect(secondary.play).not.toHaveBeenCalled();
+  });
 });

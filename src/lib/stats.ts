@@ -105,7 +105,11 @@ export function getStats(year: z.infer<typeof statsYearInput>) {
 const backdropLimit = 48;
 
 async function withRecapPreviews<T extends { id: string }>(tx: Transaction, items: T[]) {
-  const previews = new Map<string, { previewUrl: string; previewTrackTitle: string }>();
+  const previews = new Map<string, {
+    previewUrl: string;
+    previewTrackTitle: string;
+    previewCandidates: { url: string; title: string }[];
+  }>();
   if (items.length) {
     const ids = [...new Set(items.map(({ id }) => id))];
     const rows = await tx.select({ albumId: tracks.albumId, title: tracks.title, url: tracks.previewUrl }).from(tracks)
@@ -113,10 +117,27 @@ async function withRecapPreviews<T extends { id: string }>(tx: Transaction, item
       .orderBy(desc(tracks.highlight), desc(tracks.spotifyLiked), asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
     for (const row of rows) {
       const previewUrl = playablePreviewUrl(row.url);
-      if (previewUrl && !previews.has(row.albumId)) previews.set(row.albumId, { previewUrl, previewTrackTitle: row.title });
+      if (!previewUrl) continue;
+      const existing = previews.get(row.albumId);
+      if (!existing) {
+        previews.set(row.albumId, {
+          previewUrl,
+          previewTrackTitle: row.title,
+          previewCandidates: [{ url: previewUrl, title: row.title }],
+        });
+      } else if (!existing.previewCandidates.some((c) => c.url === previewUrl)) {
+        existing.previewCandidates.push({ url: previewUrl, title: row.title });
+      }
     }
   }
-  return items.map((item) => ({ ...item, ...(previews.get(item.id) ?? { previewUrl: null, previewTrackTitle: null }) }));
+  return items.map((item) => ({
+    ...item,
+    ...(previews.get(item.id) ?? {
+      previewUrl: null,
+      previewTrackTitle: null,
+      previewCandidates: [],
+    }),
+  }));
 }
 
 async function findSonicBridge(tx: Transaction, preferredIds: string[]) {
@@ -316,8 +337,21 @@ export function getRecap(since: Date | null, now = new Date()) {
       [...bridgeIds, ...windowSpinAlbums.map(({ id }) => id)],
     );
 
+    const [watermark] = await tx.select({
+      latestEvent: sql<Date | string | null>`max(${listenEvents.listenedAt}) filter (where ${listenEvents.listenedAt} <= ${now})`,
+      latestFirst: sql<Date | string | null>`max(${albums.firstListenedAt}) filter (where ${albums.firstListenedAt} <= ${now})`,
+    }).from(albums)
+      .leftJoin(listenEvents, eq(listenEvents.albumId, albums.id))
+      .where(publicListenedAlbum);
+    const latestMs = Math.max(
+      watermark?.latestEvent ? new Date(watermark.latestEvent).getTime() : -Infinity,
+      watermark?.latestFirst ? new Date(watermark.latestFirst).getTime() : -Infinity,
+    );
+    const asOf = Number.isFinite(latestMs) ? new Date(latestMs) : now;
+
     return {
       since,
+      asOf: asOf.toISOString(),
       daysSince,
       hasNewActivity: newListenCount > 0 || newAlbums.length > 0,
       newAlbums,

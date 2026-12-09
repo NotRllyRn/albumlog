@@ -54,6 +54,7 @@ export type BeatAudio = {
   trackTitle: string;
   artistName: string;
   albumSlug: string;
+  candidates?: readonly { url: string; title: string }[];
 };
 
 export type ResumeSnapshot = {
@@ -64,6 +65,9 @@ export type ResumeSnapshot = {
   selectedCrateIndex: number | null;
   audition: BeatAudio | null;
   auditionAlbum: RecapAlbum | null;
+  resolvedClip?: BeatAudio | null;
+  failedUrls?: readonly string[];
+  timedOutUrls?: readonly string[];
   clipTimeSec: number;
 };
 
@@ -105,11 +109,15 @@ export type Beat = {
 
 export function albumAudio(album: RecapAlbum | null | undefined): BeatAudio | null {
   if (!album?.previewUrl) return null;
+  const candidates = album.previewCandidates?.length
+    ? album.previewCandidates
+    : [{ url: album.previewUrl, title: album.previewTrackTitle || album.title }];
   return {
     url: album.previewUrl,
     trackTitle: album.previewTrackTitle || album.title,
     artistName: artistLine(album.artists),
     albumSlug: album.slug,
+    candidates,
   };
 }
 

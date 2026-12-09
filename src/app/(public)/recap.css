@@ -1927,3 +1927,224 @@ html:has(.rc-room[open]) { overflow: hidden; }
   0% { transform: scaleY(0.45); }
   100% { transform: scaleY(1); }
 }
+
+/* =====================================================================
+   Enter Time-Warp Gate (auto-opened new replay / first-visit intro)
+   ===================================================================== */
+.public-theme {
+  & .rc-gate {
+    display: grid;
+    grid-template-rows: minmax(min-content, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: center;
+    justify-items: center;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    perspective: 780px;
+    perspective-origin: 50% 50%;
+  }
+
+  & .rc-warp-field {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    overflow: clip;
+    pointer-events: none;
+    transform-style: preserve-3d;
+    perspective: 780px;
+    perspective-origin: 50% 50%;
+  }
+
+  & .rc-warp-bloom {
+    position: absolute;
+    inset: -15%;
+    z-index: 0;
+    opacity: 0;
+    background: radial-gradient(circle at 50% 50%, rgb(239 115 90 / 0.24) 0%, rgb(227 165 77 / 0.12) 28%, transparent 64%);
+    transform: scale(0.65);
+    transition: opacity 520ms ease, transform 720ms cubic-bezier(0.32, 0, 0.2, 1);
+  }
+
+  & .rc-gate[data-warping] .rc-warp-bloom {
+    opacity: 1;
+    transform: scale(1.75);
+  }
+
+  & .rc-warp-sleeve {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: clamp(92px, 11vw, 152px);
+    height: clamp(92px, 11vw, 152px);
+    margin-left: calc(clamp(92px, 11vw, 152px) * -0.5);
+    margin-top: calc(clamp(92px, 11vw, 152px) * -0.5);
+    opacity: var(--wo, 0.45);
+    will-change: transform, opacity;
+    transform:
+      translate3d(calc(var(--wx, 0) * 1vw), calc(var(--wy, 0) * 1vh), var(--wz, -400px))
+      rotate(var(--wr, 0deg))
+      scale(var(--ws, 0.85));
+  }
+
+  & .rc-gate[data-warping] .rc-warp-sleeve {
+    animation: rc-warp-fly var(--rc-warp-fly-ms, 560ms) cubic-bezier(0.36, 0, 0.18, 1) var(--wdelay, 0ms) forwards;
+  }
+
+  & .rc-gate-vignette {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    background: radial-gradient(56% 52% at 50% 50%, rgb(17 16 14 / 0.92) 0%, rgb(17 16 14 / 0.62) 56%, rgb(10 9 8 / 0.38) 100%);
+    transition: opacity 420ms ease;
+  }
+
+  & .rc-gate[data-warping] .rc-gate-vignette {
+    opacity: 0.25;
+  }
+
+  & .rc-gate-center {
+    grid-row: 1;
+    grid-column: 1;
+    position: relative;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 14px;
+    max-width: min(520px, 88vw);
+    padding: 24px 20px 12px;
+    transition: opacity 240ms ease, transform 320ms cubic-bezier(0.36, 0, 0.2, 1);
+  }
+
+  & .rc-gate[data-warping] .rc-gate-center {
+    opacity: 0;
+    transform: translate3d(0, 0, -140px) scale(0.86);
+    pointer-events: none;
+  }
+
+  & .rc-gate-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: rgb(17 16 14 / 0.78);
+    border: 1px solid rgb(244 239 230 / 0.12);
+    font: 500 0.78rem/1 var(--sans);
+    letter-spacing: 0.04em;
+    color: var(--rc-ink);
+  }
+
+  & .rc-gate-context {
+    color: var(--rc-ink-2);
+  }
+
+  & .rc-gate-title {
+    margin: 2px 0 0;
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: clamp(2rem, 5.2vw, 3.35rem);
+    line-height: 1.06;
+    letter-spacing: -0.02em;
+    color: var(--rc-ink-bright);
+    text-wrap: balance;
+  }
+
+  & .rc-gate-sub {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font: 400 0.88rem/1.4 var(--sans);
+    color: var(--rc-ink-2);
+    & svg { color: var(--rc-amber); flex: none; }
+  }
+
+  & .rc-enter-btn {
+    margin-top: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 156px;
+    height: 50px;
+    padding: 0 34px;
+    border-radius: 999px;
+    border: 1px solid rgb(255 244 234 / 0.32);
+    background: linear-gradient(180deg, #f38b72 0%, #e5775c 100%);
+    color: #171411;
+    font: 600 0.96rem/1 var(--sans);
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    box-shadow:
+      0 14px 36px -10px rgb(239 115 90 / 0.56),
+      0 0 0 1px rgb(255 255 255 / 0.18) inset;
+    transition: transform 180ms var(--rc-ease), box-shadow 180ms ease, filter 180ms ease;
+    &:hover {
+      transform: translateY(-1px) scale(1.025);
+      box-shadow:
+        0 18px 42px -10px rgb(239 115 90 / 0.72),
+        0 0 0 1px rgb(255 255 255 / 0.26) inset;
+      filter: brightness(1.04);
+    }
+    &:active { transform: scale(0.98); }
+    &:focus-visible { outline: 2px solid var(--rc-amber); outline-offset: 4px; }
+  }
+
+  /* Quiet, unobtrusive dashboard link in its own bottom grid row (never overlaps Enter) */
+  & .rc-gate-skip {
+    grid-row: 2;
+    grid-column: 1;
+    justify-self: end;
+    position: relative;
+    z-index: 8;
+    margin: 0 calc(12px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+    border: 0;
+    background: transparent;
+    color: rgb(244 239 230 / 0.58);
+    font: 400 0.74rem/1 var(--sans);
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: color 160ms ease, opacity 180ms ease;
+    &:hover, &:focus-visible { color: rgb(244 239 230 / 0.86); }
+    &[data-hidden] { opacity: 0; pointer-events: none; }
+  }
+}
+
+@keyframes rc-warp-fly {
+  0% {
+    opacity: var(--wo, 0.45);
+    transform:
+      translate3d(calc(var(--wx, 0) * 1vw), calc(var(--wy, 0) * 1vh), var(--wz, -400px))
+      rotate(var(--wr, 0deg))
+      scale(var(--ws, 0.85));
+  }
+  42% {
+    opacity: 0.96;
+  }
+  100% {
+    opacity: 0;
+    transform:
+      translate3d(calc(var(--wx, 0) * 2.9vw), calc(var(--wy, 0) * 2.9vh), calc(var(--wz, -400px) + 1450px))
+      rotate(calc(var(--wr, 0deg) * 1.6))
+      scale(calc(var(--ws, 0.85) * 2.5));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .public-theme {
+    & .rc-warp-sleeve { animation: none !important; }
+    & .rc-gate[data-warping] .rc-warp-sleeve { animation: none !important; opacity: 0; transition: opacity 120ms ease; }
+    & .rc-warp-bloom { transform: none !important; transition: opacity 120ms ease !important; }
+    & .rc-gate-center { transition: opacity 120ms ease !important; }
+    & .rc-gate[data-warping] .rc-gate-center { transform: none !important; }
+    & .rc-enter-btn:hover, & .rc-enter-btn:active { transform: none !important; }
+  }
+}

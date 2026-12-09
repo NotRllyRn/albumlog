@@ -97,30 +97,85 @@ export function ListeningRoom({
   const [rpm, setRpm] = useState<33 | 45>(() => initialResume?.rpm ?? 33);
   const [selectedCrateIndex, setSelectedCrateIndex] = useState<number | null>(() => initialResume?.selectedCrateIndex ?? null);
   const [closing, setClosing] = useState(false);
-  const [audition, setAudition] = useState<BeatAudio | null>(() => initialResume?.audition ?? null);
+  const [audition, setAudition] = useState<BeatAudio | null>(() => initialResume?.resolvedClip ?? initialResume?.audition ?? null);
   const [auditionAlbumObj, setAuditionAlbumObj] = useState<RecapAlbum | null>(() => initialResume?.auditionAlbum ?? null);
   const [tappedSlug, setTappedSlug] = useState<string | null>(null);
   const [flashedKey, setFlashedKey] = useState<string | null>(null);
   const [sampledWash, setSampledWash] = useState<{ slug: string; hue: number } | null>(null);
   const [skipArrivalCountUp, setSkipArrivalCountUp] = useState<boolean>(() => Boolean(initialResume));
-
-  const roomRef = useRef<HTMLDialogElement>(null);
-  const flashTimerRef = useRef<number>(0);
-  const resumeClipTimeRef = useRef<number>(initialResume?.clipTimeSec ?? 0);
-
+  const [resumeOffset, setResumeOffset] = useState<{ url: string; sec: number } | null>(() => {
+    const sec = initialResume?.clipTimeSec ?? 0;
+    const url = initialResume?.resolvedClip?.url ?? initialResume?.audition?.url ?? beats[Math.max(0, Math.min(startBeatIndex, last))]?.audio?.url;
+    return sec > 0 && url ? { url, sec } : null;
+  });
   const reduced = useReducedMotion();
   const controller = useSiteAudio();
   const audio = useSiteAudioSnapshot();
 
+  const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(() => {
+    const initial = new Set(initialResume?.failedUrls ?? []);
+    const snap = controller.getSnapshot();
+    if (snap.owner === owner && snap.status === "error" && snap.errorKind !== "timeout" && snap.clip?.url) {
+      initial.add(snap.clip.url);
+    }
+    return initial;
+  });
+  const [timedOutUrls, setTimedOutUrls] = useState<ReadonlySet<string>>(() => new Set(initialResume?.timedOutUrls ?? []));
+
+  const roomRef = useRef<HTMLDialogElement>(null);
+  const flashTimerRef = useRef<number>(0);
+
+  const resolveAudio = useCallback((clip: BeatAudio | null, ignoreTimeouts = false): BeatAudio | null => {
+    if (!clip) return null;
+    const candidates = clip.candidates?.length ? clip.candidates : [{ url: clip.url, title: clip.trackTitle }];
+    const playable = candidates.find((candidate) => !failedUrls.has(candidate.url) && (ignoreTimeouts || !timedOutUrls.has(candidate.url)));
+    if (!playable) return null;
+    if (playable.url === clip.url) return clip;
+    return {
+      ...clip,
+      url: playable.url,
+      trackTitle: playable.title || clip.trackTitle,
+    };
+  }, [failedUrls, timedOutUrls]);
+
   const beat = beats[index] ?? beats[0];
   const nextBeat = beats[index + 1] ?? null;
-  const activeAudio = audition ?? beat.audio;
-  const rackQueue = useMemo(() => beat.rackAudio?.map((track) => ({ id: track.url, url: track.url })), [beat.rackAudio]);
+  const resolvedRackAudio = useMemo(
+    () => beat.rackAudio
+      ?.map((track) => resolveAudio(track))
+      .filter((track): track is BeatAudio => track !== null),
+    [beat.rackAudio, resolveAudio],
+  );
+  const stageFallbackAudio = useMemo(() => {
+    for (const album of stageAlbums) {
+      const playable = resolveAudio(albumAudio(album));
+      if (playable) return playable;
+    }
+    return null;
+  }, [stageAlbums, resolveAudio]);
+  const expectsAudio = Boolean(audition || beat.audio || beat.rackAudio?.length);
+  const activeAudio = useMemo(() => {
+    return resolveAudio(audition)
+      ?? resolveAudio(beat.audio)
+      ?? resolvedRackAudio?.[0]
+      ?? (expectsAudio ? stageFallbackAudio : null);
+  }, [resolveAudio, audition, beat.audio, resolvedRackAudio, expectsAudio, stageFallbackAudio]);
+  const rackQueue = useMemo(() => {
+    if (!resolvedRackAudio?.length) return undefined;
+    const seen = new Set<string>();
+    const unique: { id: string; url: string }[] = [];
+    for (const track of resolvedRackAudio) {
+      if (seen.has(track.url)) continue;
+      seen.add(track.url);
+      unique.push({ id: track.url, url: track.url });
+    }
+    return unique;
+  }, [resolvedRackAudio]);
   const playbackQueue = useMemo(
     () => (rackQueue?.length ? rackQueue : activeAudio ? [{ id: activeAudio.url, url: activeAudio.url }] : []),
     [rackQueue, activeAudio],
   );
-  const nowPlaying = beat.rackAudio?.find((track) => track.url === audio.clip?.url) ?? activeAudio;
+  const nowPlaying = resolvedRackAudio?.find((track) => track.url === audio.clip?.url) ?? activeAudio;
 
   const washAlbum = auditionAlbumObj ?? beat.heroAlbum;
   const activeWashSlug = nowPlaying?.albumSlug || washAlbum?.slug || "default";
@@ -141,10 +196,10 @@ export function ListeningRoom({
   const audioBlocked = (audio.owner === owner && audio.status === "blocked") || audioInterrupted;
   const audioFailed = audio.owner === owner && audio.status === "error";
 
-  const audioAction: "retry" | "play" | null = !muted && !audioPaused
+  const retryTarget = nowPlaying ?? activeAudio ?? audition ?? beat.audio;
+  const audioAction: "retry" | "play" | null = !muted && !audioPaused && retryTarget
     ? (audioFailed ? "retry" : audioBlocked ? "play" : null)
     : null;
-  const retryTarget = nowPlaying ?? activeAudio;
   const playingNow = audio.owner === owner && !muted && audio.status === "playing" && audio.clip?.url === nowPlaying?.url;
   const activeAudioSlug = playingNow ? nowPlaying?.albumSlug ?? null : null;
   const isFinale = index === last || Boolean(beat.interactive);
@@ -157,13 +212,9 @@ export function ListeningRoom({
 
   useEffect(() => () => window.clearTimeout(flashTimerRef.current), []);
 
-  // Claim audio ownership and release cleanly if unmounted without fadeOut.
+  // Claim audio ownership without releasing on Strict Mode re-mount (VisitorRecap releases on close/exit).
   useEffect(() => {
     controller.claim(owner);
-    return () => {
-      controller.setPlaybackRate(owner, 1);
-      controller.release(owner);
-    };
   }, [controller, owner]);
 
   // Dual-deck equal-power crossfade between beats + preload only the single next beat's clip.
@@ -172,18 +223,65 @@ export function ListeningRoom({
     if (audioPaused) {
       controller.pause(owner, 180);
     } else if (activeAudio) {
-      const startTimeSec = resumeClipTimeRef.current;
-      resumeClipTimeRef.current = 0;
+      const startTimeSec = resumeOffset && resumeOffset.url === activeAudio.url ? resumeOffset.sec : undefined;
       controller.crossfade(owner, { id: activeAudio.url, url: activeAudio.url }, {
         durationMs: beat.interactive ? 520 : crossfadeMs,
         playlist: playbackQueue,
         preloadUrl: nextBeat?.audio?.url,
-        startTimeSec: startTimeSec > 0 ? startTimeSec : undefined,
+        startTimeSec,
       });
-    } else {
+    } else if (controller.getSnapshot().status !== "error") {
       controller.clear(owner);
     }
-  }, [controller, owner, activeAudio, audioPaused, beat.interactive, nextBeat, playbackQueue, closing]);
+  }, [controller, owner, activeAudio, audioPaused, beat.interactive, nextBeat, playbackQueue, closing, resumeOffset]);
+
+  // Subscribe to audio transitions: clear saved resume playhead once playing, and fall back / advance on media error.
+  useEffect(() => {
+    const unsubscribe = controller.subscribe(() => {
+      const snap = controller.getSnapshot();
+      if (snap.owner !== owner) return;
+      if (snap.status === "playing") {
+        setResumeOffset((current) => (current ? null : current));
+      } else if (snap.status === "error" && snap.clip?.url) {
+        const failedUrl = snap.clip.url;
+        const isTimeout = snap.errorKind === "timeout";
+        const setter = isTimeout ? setTimedOutUrls : setFailedUrls;
+        setter((current) => {
+          if (current.has(failedUrl)) return current;
+          const next = new Set(current);
+          next.add(failedUrl);
+
+          // If a queued Finale/rack track failed, advance immediately to its next candidate or the next rack track
+          // instead of restarting the chapter's opening track.
+          if (beat.rackAudio?.length) {
+            const failedIdx = beat.rackAudio.findIndex((t) =>
+              t.url === failedUrl || t.candidates?.some((c) => c.url === failedUrl),
+            );
+            if (failedIdx >= 0) {
+              const ordered = [
+                ...beat.rackAudio.slice(failedIdx),
+                ...beat.rackAudio.slice(0, failedIdx),
+              ];
+              for (const entry of ordered) {
+                const cands = entry.candidates?.length ? entry.candidates : [{ url: entry.url, title: entry.trackTitle }];
+                const replacement = cands.find((c) => !next.has(c.url) && !(isTimeout ? failedUrls : timedOutUrls).has(c.url));
+                if (replacement) {
+                  setAudition({
+                    ...entry,
+                    url: replacement.url,
+                    trackTitle: replacement.title || entry.trackTitle,
+                  });
+                  break;
+                }
+              }
+            }
+          }
+          return next;
+        });
+      }
+    });
+    return () => { unsubscribe(); };
+  }, [controller, owner, beat.rackAudio, failedUrls, timedOutUrls]);
 
   // Keep audio playback speed synced with 33/45 RPM turntable switch (true 1.35× analog pitch ratio).
   useEffect(() => {
@@ -244,16 +342,20 @@ export function ListeningRoom({
     if (closing || muted || audioPaused || !retryTarget) return;
     const snap = controller.getSnapshot();
     if (snap.owner !== owner || (snap.status !== "blocked" && snap.status !== "paused" && snap.status !== "error")) return;
-    if (target instanceof HTMLElement && target.closest(".rc-exit-btn, .rc-audio-pill, .rc-mute-compact, .rc-mobile-audio, .rc-audio-action, .rc-mobile-audio-action")) {
+    if (target instanceof Element && target.closest(
+      "button, a, [role='button'], [role='slider'], input, .rc-sleeve, .rc-deck-card, .rc-rack-item, .rc-turntable",
+    )) {
       return;
     }
     controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
       durationMs: beat.interactive ? 520 : crossfadeMs,
       playlist: playbackQueue,
       preloadUrl: nextBeat?.audio?.url,
+      startTimeSec: resumeOffset && resumeOffset.url === retryTarget.url ? resumeOffset.sec : undefined,
+      immediate: true,
     });
     if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
-  }, [closing, muted, audioPaused, retryTarget, controller, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
+  }, [closing, muted, audioPaused, retryTarget, controller, owner, beat.interactive, playbackQueue, nextBeat, rpm, resumeOffset]);
 
   const closeWithFade = useCallback(() => {
     if (closing) return;
@@ -281,8 +383,11 @@ export function ListeningRoom({
           rpm,
           tonearmCued,
           selectedCrateIndex,
-          audition,
+          audition: audition,
           auditionAlbum: auditionAlbumObj,
+          resolvedClip: nowPlaying ?? activeAudio,
+          failedUrls: [...failedUrls],
+          timedOutUrls: [...timedOutUrls],
           clipTimeSec,
         }
       : null;
@@ -300,25 +405,65 @@ export function ListeningRoom({
     selectedCrateIndex,
     audition,
     auditionAlbumObj,
+    nowPlaying,
+    activeAudio,
+    failedUrls,
+    timedOutUrls,
     onOpenAlbum,
   ]);
 
+  const clearClipFailures = useCallback((clip: BeatAudio) => {
+    const urls = new Set((clip.candidates?.length ? clip.candidates : [{ url: clip.url }]).map((c) => c.url));
+    urls.add(clip.url);
+    setFailedUrls((current) => {
+      let changed = false;
+      const next = new Set(current);
+      for (const u of urls) if (next.delete(u)) changed = true;
+      return changed ? next : current;
+    });
+    setTimedOutUrls((current) => {
+      let changed = false;
+      const next = new Set(current);
+      for (const u of urls) if (next.delete(u)) changed = true;
+      return changed ? next : current;
+    });
+  }, []);
+
   const auditionAlbum = useCallback((album: RecapAlbum) => {
-    const clip = albumAudio(album);
-    if (clip) {
-      setAudition(clip);
-      setAuditionAlbumObj(album);
-      if (!tonearmCued) setTonearmCued(true);
-      if (!closing && !tourPaused && !platterHeld) {
-        controller.crossfade(owner, { id: clip.url, url: clip.url }, {
-          durationMs: beat.interactive ? 520 : crossfadeMs,
-          playlist: rackQueue?.length ? rackQueue : [{ id: clip.url, url: clip.url }],
-          preloadUrl: nextBeat?.audio?.url,
-        });
-        if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
-      }
+    const raw = albumAudio(album);
+    if (!raw) return;
+    let clip = resolveAudio(raw, true);
+    let shouldReload = false;
+    if (!clip) {
+      // Explicit cover tap retries an album even if all candidates previously failed.
+      clearClipFailures(raw);
+      clip = raw;
+      shouldReload = true;
+    } else if (timedOutUrls.has(clip.url)) {
+      const retryUrl = clip.url;
+      shouldReload = true;
+      setTimedOutUrls((current) => {
+        if (!current.has(retryUrl)) return current;
+        const next = new Set(current);
+        next.delete(retryUrl);
+        return next;
+      });
     }
-  }, [tonearmCued, closing, tourPaused, platterHeld, controller, owner, beat.interactive, rackQueue, nextBeat, rpm]);
+    setResumeOffset(null);
+    setAudition(clip);
+    setAuditionAlbumObj(album);
+    if (!tonearmCued) setTonearmCued(true);
+    if (!closing && !tourPaused && !platterHeld) {
+      controller.crossfade(owner, { id: clip.url, url: clip.url }, {
+        durationMs: beat.interactive ? 520 : crossfadeMs,
+        playlist: rackQueue?.length ? rackQueue : [{ id: clip.url, url: clip.url }],
+        preloadUrl: nextBeat?.audio?.url,
+        immediate: true,
+        forceReload: shouldReload,
+      });
+      if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
+    }
+  }, [resolveAudio, clearClipFailures, timedOutUrls, tonearmCued, closing, tourPaused, platterHeld, controller, owner, beat.interactive, rackQueue, nextBeat, rpm]);
 
   const onSleeveTap = useCallback((album: RecapAlbum) => {
     // Cover-only sleeves open immediately on first tap, even on touch devices.
@@ -332,27 +477,41 @@ export function ListeningRoom({
 
   const retryAudio = useCallback(() => {
     if (closing || !retryTarget || audioPaused) return;
-    controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
+    const isMediaRetry = audioAction === "retry";
+    if (isMediaRetry) clearClipFailures(retryTarget);
+    const targetUrl = isMediaRetry
+      ? (retryTarget.candidates?.[0]?.url ?? retryTarget.url)
+      : (audio.owner === owner && audio.clip?.url ? audio.clip.url : retryTarget.url);
+    controller.crossfade(owner, { id: targetUrl, url: targetUrl }, {
       durationMs: beat.interactive ? 520 : crossfadeMs,
       playlist: playbackQueue,
       preloadUrl: nextBeat?.audio?.url,
+      startTimeSec: resumeOffset && resumeOffset.url === targetUrl ? resumeOffset.sec : undefined,
+      immediate: true,
+      forceReload: isMediaRetry,
     });
     if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
-  }, [closing, retryTarget, audioPaused, controller, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
+  }, [closing, retryTarget, audioPaused, audioAction, clearClipFailures, audio.owner, audio.clip, owner, controller, beat.interactive, playbackQueue, nextBeat, rpm, resumeOffset]);
 
   const toggleMute = useCallback(() => {
     if (closing) return;
     const nextMuted = !audio.muted;
     controller.setMuted(nextMuted);
     if (!nextMuted && retryTarget && !audioPaused && audio.status !== "playing") {
-      controller.crossfade(owner, { id: retryTarget.url, url: retryTarget.url }, {
+      const wasError = audio.status === "error";
+      if (wasError) clearClipFailures(retryTarget);
+      const targetUrl = wasError ? (retryTarget.candidates?.[0]?.url ?? retryTarget.url) : retryTarget.url;
+      controller.crossfade(owner, { id: targetUrl, url: targetUrl }, {
         durationMs: beat.interactive ? 520 : crossfadeMs,
         playlist: playbackQueue,
         preloadUrl: nextBeat?.audio?.url,
+        startTimeSec: resumeOffset && resumeOffset.url === targetUrl ? resumeOffset.sec : undefined,
+        immediate: true,
+        forceReload: wasError,
       });
       if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
     }
-  }, [closing, audio.muted, audio.status, controller, retryTarget, audioPaused, owner, beat.interactive, playbackQueue, nextBeat, rpm]);
+  }, [closing, audio.muted, audio.status, controller, retryTarget, audioPaused, clearClipFailures, owner, beat.interactive, playbackQueue, nextBeat, rpm, resumeOffset]);
 
   const onTonearmToggle = useCallback(() => {
     if (closing) return;
@@ -361,15 +520,34 @@ export function ListeningRoom({
     if (!nextCued) {
       controller.pause(owner, 180);
     } else if (activeAudio && !tourPaused && !platterHeld) {
-      if (controller.getSnapshot().status === "blocked") controller.unlockDecks(owner);
       controller.crossfade(owner, { id: activeAudio.url, url: activeAudio.url }, {
         durationMs: 180,
         playlist: playbackQueue,
         preloadUrl: nextBeat?.audio?.url,
+        startTimeSec: resumeOffset && resumeOffset.url === activeAudio.url ? resumeOffset.sec : undefined,
+        immediate: true,
       });
       if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
     }
-  }, [closing, tonearmCued, controller, owner, activeAudio, tourPaused, platterHeld, playbackQueue, nextBeat, rpm]);
+  }, [closing, tonearmCued, controller, owner, activeAudio, tourPaused, platterHeld, playbackQueue, nextBeat, rpm, resumeOffset]);
+
+  const toggleTourPause = useCallback(() => {
+    if (closing || !canAutoAdvance) return;
+    const nextPaused = !paused;
+    setPaused(nextPaused);
+    if (nextPaused) {
+      controller.pause(owner, 180);
+    } else if (activeAudio && tonearmCued && !platterHeld) {
+      controller.crossfade(owner, { id: activeAudio.url, url: activeAudio.url }, {
+        durationMs: 180,
+        playlist: playbackQueue,
+        preloadUrl: nextBeat?.audio?.url,
+        startTimeSec: resumeOffset && resumeOffset.url === activeAudio.url ? resumeOffset.sec : undefined,
+        immediate: true,
+      });
+      if (rpm === 45) controller.setPlaybackRate(owner, rpm45Ratio);
+    }
+  }, [closing, canAutoAdvance, paused, controller, owner, activeAudio, tonearmCued, platterHeld, playbackQueue, nextBeat, resumeOffset, rpm]);
 
   const onRpmToggle = useCallback(() => {
     if (closing) return;
@@ -378,11 +556,12 @@ export function ListeningRoom({
     controller.setPlaybackRate(owner, nextRpm === 45 ? rpm45Ratio : 1);
   }, [closing, rpm, controller, owner]);
 
-  const go = useCallback((next: number) => {
+  const go = useCallback((next: number, fromGesture = true) => {
     const clamped = Math.max(0, Math.min(next, last));
     if (clamped === index || closing) return;
     setSkipArrivalCountUp(false);
-    resumeClipTimeRef.current = 0;
+    setResumeOffset(null);
+    setTimedOutUrls((current) => (current.size ? new Set() : current));
     setIndex(clamped);
     setAudition(null);
     setAuditionAlbumObj(null);
@@ -395,19 +574,23 @@ export function ListeningRoom({
     setRpm(33);
     controller.setPlaybackRate(owner, 1);
     const targetBeat = beats[clamped];
+    const targetAudio = resolveAudio(targetBeat?.audio ?? null, true);
     const targetCanAuto = !targetBeat?.interactive && !reduced;
     const targetPaused = targetCanAuto && paused;
-    if (targetBeat?.audio && !targetPaused) {
+    if (targetAudio && !targetPaused) {
       const targetQueue = targetBeat.rackAudio?.length
         ? targetBeat.rackAudio.map((track) => ({ id: track.url, url: track.url }))
-        : [{ id: targetBeat.audio.url, url: targetBeat.audio.url }];
-      controller.crossfade(owner, { id: targetBeat.audio.url, url: targetBeat.audio.url }, {
+        : [{ id: targetAudio.url, url: targetAudio.url }];
+      controller.crossfade(owner, { id: targetAudio.url, url: targetAudio.url }, {
         durationMs: targetBeat.interactive ? 520 : crossfadeMs,
         playlist: targetQueue,
         preloadUrl: beats[clamped + 1]?.audio?.url,
+        immediate: fromGesture,
       });
+    } else if (!targetAudio) {
+      controller.clear(owner);
     }
-  }, [index, last, closing, controller, owner, beats, reduced, paused]);
+  }, [index, last, closing, controller, owner, beats, resolveAudio, reduced, paused]);
 
   useEffect(() => {
     const dialog = roomRef.current;
@@ -446,7 +629,7 @@ export function ListeningRoom({
       event.preventDefault();
       if (!event.repeat && !closing) {
         flashKeycap("space");
-        setPaused((current) => !current);
+        toggleTourPause();
       }
     }
   };
@@ -478,7 +661,7 @@ export function ListeningRoom({
         event.currentTarget.style.removeProperty("--px");
         event.currentTarget.style.removeProperty("--py");
       }}
-      onPointerDownCapture={(event) => unlockBlockedOnInteract(event.target)}
+      onClickCapture={(event) => unlockBlockedOnInteract(event.target)}
       onKeyDownCapture={(event) => {
         if (event.key === "Enter" || event.key === " ") unlockBlockedOnInteract(event.target);
       }}
@@ -530,7 +713,7 @@ export function ListeningRoom({
                   }
                   onAnimationEnd={
                     state === "run" && !reduced && !tourPaused && !closing
-                      ? () => go(index + 1)
+                      ? () => go(index + 1, false)
                       : undefined
                   }
                 />
@@ -595,7 +778,7 @@ export function ListeningRoom({
             <button
               type="button"
               className="rc-ctrl-btn rc-pause-btn"
-              onClick={() => setPaused((current) => !current)}
+              onClick={toggleTourPause}
               aria-label={paused ? "Resume tour (Space)" : "Pause tour (Space)"}
               aria-pressed={paused}
             >
