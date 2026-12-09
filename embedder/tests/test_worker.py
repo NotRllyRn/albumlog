@@ -41,6 +41,7 @@ def queue(monkeypatch):
         return result
 
     conn.execute.side_effect = execute
+    db.Error = psycopg.Error
     monkeypatch.setattr(worker, "psycopg", db)
     monkeypatch.setattr(previews, "fetch_previews", AsyncMock(return_value=[b"clip"]))
     model = MagicMock()
@@ -75,7 +76,7 @@ def test_claim_and_complete_audio_job(queue):
 
 @pytest.mark.parametrize("status,hidden,stores", [
     ("reviewed", False, True), ("pending_review", False, True), ("in_progress", False, True),
-    ("reviewed", True, False), ("listen_to", False, False),
+    ("listen_to", False, True), ("reviewed", True, False),
 ])
 def test_manual_source_only_stores_previews_for_logged_visible_albums(queue, monkeypatch, status, hidden, stores):
     consumer, conn, _, results, _, album_id = queue
@@ -131,7 +132,7 @@ def test_embeds_and_saves_all_matched_tracks_in_track_order(queue, monkeypatch, 
     assert consumer.process_next()
     consumer.models.embed_album_with_genres.assert_called_once_with([b"0", b"stored", b"2", b"3", b"4", b"5", b"6", b"7"])
     assert [call.args[1] for call in download.await_args_list] == [f"{apple}/{n}" for n in (0, 2, 3, 4, 5, 6, 7)]
-    assert publish.await_count == (len(rows) - 1 if status == "reviewed" else 0)
+    assert publish.await_count == len(rows) - 1
     previews.fetch_previews.assert_not_awaited()
     assert [
         args for sql, args in statements if sql == worker.SAVE_TRACK_VECTORS
@@ -210,6 +211,7 @@ def test_manual_youtube_error_does_not_fall_back(queue, monkeypatch):
     consumer, _, statements, results, _, _ = queue
     results[worker.FETCH_ALBUM]["audio_source_url"] = "https://www.youtube.com/watch?v=abc123DEF_9"
     monkeypatch.setattr(previews, "fetch_youtube_url", AsyncMock(side_effect=ValueError("Pick another video.")))
+    monkeypatch.setattr(stored_previews, "save_album_previews", AsyncMock(return_value=None))
 
     assert consumer.process_next()
     previews.fetch_previews.assert_not_awaited()

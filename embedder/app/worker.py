@@ -17,7 +17,9 @@ from psycopg.rows import dict_row
 from . import previews, stored_previews
 from .config import Settings
 from .previews import AlbumCatalogs, PreviewCatalogUnavailable
-from .stored_previews import BACKFILL_ALBUM_DELAY_SECONDS, BACKFILL_ALBUMS, LOGGED_ALBUM, LOGGED_STATUSES, Track
+from .stored_previews import (
+    BACKFILL_ALBUM_DELAY_SECONDS, BACKFILL_ALBUMS, LOGGED_ALBUM, PREVIEW_STATUSES, Track,
+)
 
 if TYPE_CHECKING:
     from .models import AlbumEmbedding, Models
@@ -296,7 +298,7 @@ class Worker:
     ) -> dict[Track, bytes]:
         directory = self.settings.previews_dir
         clips = await stored_previews.load_stored_clips(directory, tracks)
-        store = album["status"] in LOGGED_STATUSES and not album["hidden"]
+        store = album["status"] in PREVIEW_STATUSES and not album["hidden"]
 
         async def publish(track: Track, source: Path | None = None) -> None:
             try:
@@ -336,7 +338,7 @@ class Worker:
         try:
             self._embed_album(conn, job, album_id, album)
         finally:
-            if album["audio_source_url"] and album["status"] in LOGGED_STATUSES and not album["hidden"]:
+            if album["audio_source_url"] and album["status"] in PREVIEW_STATUSES and not album["hidden"]:
                 try:
                     asyncio.run(self._save_previews(conn, album_id, album, {}))
                 except (OSError, psycopg.Error):

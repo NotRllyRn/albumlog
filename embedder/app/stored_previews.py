@@ -21,6 +21,8 @@ log = logging.getLogger(__name__)
 
 LOGGED_STATUSES = ("reviewed", "pending_review", "in_progress")
 LOGGED_ALBUM = "albums.status IN ('reviewed', 'pending_review', 'in_progress') AND NOT albums.hidden"
+PREVIEW_STATUSES = (*LOGGED_STATUSES, "listen_to")
+PREVIEW_ALBUM = "albums.status IN ('reviewed', 'pending_review', 'in_progress', 'listen_to') AND NOT albums.hidden"
 BACKFILL_ALBUMS = f"""
 SELECT id FROM albums WHERE {LOGGED_ALBUM}
 AND EXISTS (SELECT 1 FROM tracks WHERE tracks.album_id = albums.id)
@@ -29,10 +31,10 @@ ORDER BY id
 FETCH_TRACKS = f"""
 SELECT tracks.id, tracks.title, disc_number, track_number, preview_url
 FROM tracks JOIN albums ON albums.id = tracks.album_id
-WHERE albums.id = %s AND {LOGGED_ALBUM}
+WHERE albums.id = %s AND {PREVIEW_ALBUM}
 ORDER BY disc_number, track_number, tracks.id
 """
-LOCK_ALBUM = f"SELECT id FROM albums WHERE id = %s AND {LOGGED_ALBUM} FOR UPDATE"
+LOCK_ALBUM = f"SELECT id FROM albums WHERE id = %s AND {PREVIEW_ALBUM} FOR UPDATE"
 UPDATE_TRACK = """
 UPDATE tracks SET preview_url = %s
 WHERE id = %s AND album_id = %s AND title = %s AND disc_number = %s AND track_number = %s
