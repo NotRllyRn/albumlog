@@ -43,9 +43,19 @@ const selectClass = "h-11 w-full rounded-md border border-input bg-card px-3 tex
 
 export function AlbumEditor({ album }: { album?: AlbumDetail }) {
   const router = useRouter();
+  const [prevAlbum, setPrevAlbum] = useState(album);
   const [saved, setSaved] = useState(album ?? emptyAlbum);
   const [draft, setDraft] = useState(() => toAlbumDraft(album ?? emptyAlbum));
   const [unlockAll, setUnlockAll] = useState(false);
+  if (album && album !== prevAlbum) {
+    setPrevAlbum(album);
+    const wasDirty = Object.keys(albumPatch(saved, draft, unlockAll)).length > 0;
+    setSaved(album);
+    if (!wasDirty) {
+      setDraft(toAlbumDraft(album));
+      setUnlockAll(false);
+    }
+  }
   const [tab, setTab] = useState("review");
   const [action, setAction] = useState<"save" | "refresh" | "delete" | null>(null);
   const [uploading, setUploading] = useState(false);

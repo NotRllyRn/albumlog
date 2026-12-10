@@ -4,10 +4,15 @@ import {
   Disc3, ExternalLink, FileText, Heart, Layers2, LayoutDashboard, List, LogOut, PanelsTopLeft, Plus, Tags, UsersRound,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { useState, type ReactNode } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { AdminBrand } from "@/components/admin/admin-brand";
+import {
+  applyAdminViewSnapshot,
+  captureAdminViewSnapshot,
+  loadAdminViewSnapshot,
+} from "@/components/admin/admin-nav-state";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -32,10 +37,92 @@ export function AdminShell({
   pollerLive: boolean;
 }) {
   const pathname = usePathname();
+  const router = useRouter();
+  const mainRef = useRef<HTMLElement>(null);
+  const activeRouteKeyRef = useRef(pathname);
+  const pendingPopstateRef = useRef(false);
+  const [popTick, setPopTick] = useState(0);
   const [signingOut, setSigningOut] = useState(false);
   const [error, setError] = useState("");
   const isActive = (href: string) => pathname === href ||
     (href !== "/admin" && pathname.startsWith(href + "/"));
+
+  // Continuously record scroll position, inner scrollbars, and open <details> for the current admin route.
+  useEffect(() => {
+    const currentKey = window.location.pathname + window.location.search;
+    activeRouteKeyRef.current = currentKey;
+    const mainEl = mainRef.current;
+    if (!mainEl) return;
+
+    let rafId = 0;
+    const scheduleCapture = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        captureAdminViewSnapshot(activeRouteKeyRef.current, mainEl);
+      });
+    };
+    const captureNow = () => {
+      captureAdminViewSnapshot(activeRouteKeyRef.current, mainEl);
+    };
+
+    window.addEventListener("scroll", scheduleCapture, { passive: true });
+    mainEl.addEventListener("scroll", scheduleCapture, { capture: true, passive: true });
+    mainEl.addEventListener("toggle", captureNow, { capture: true });
+    mainEl.addEventListener("click", captureNow, { capture: true });
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("scroll", scheduleCapture);
+      mainEl.removeEventListener("scroll", scheduleCapture, { capture: true });
+      mainEl.removeEventListener("toggle", captureNow, { capture: true });
+      mainEl.removeEventListener("click", captureNow, { capture: true });
+    };
+  }, [pathname]);
+
+  // On Back/Forward navigation anywhere in /admin, refresh fresh server data AND restore scroll + open <details>.
+  useEffect(() => {
+    const onPopState = () => {
+      pendingPopstateRef.current = true;
+      setPopTick((n) => n + 1);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingPopstateRef.current) return;
+    pendingPopstateRef.current = false;
+
+    const targetKey = window.location.pathname + window.location.search;
+    const snapshot = loadAdminViewSnapshot(targetKey);
+    const mainEl = mainRef.current;
+
+    router.refresh();
+
+    if (!snapshot || !mainEl) return;
+    let userInteracted = false;
+    const cancelRestore = () => { userInteracted = true; };
+    window.addEventListener("wheel", cancelRestore, { passive: true, once: true });
+    window.addEventListener("touchstart", cancelRestore, { passive: true, once: true });
+    window.addEventListener("keydown", cancelRestore, { once: true });
+
+    const restore = () => {
+      if (!userInteracted) applyAdminViewSnapshot(snapshot, mainRef.current);
+    };
+    const raf = window.requestAnimationFrame(restore);
+    const t1 = window.setTimeout(restore, 160);
+    const t2 = window.setTimeout(restore, 420);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.removeEventListener("wheel", cancelRestore);
+      window.removeEventListener("touchstart", cancelRestore);
+      window.removeEventListener("keydown", cancelRestore);
+    };
+  }, [pathname, popTick, router]);
 
   async function signOut() {
     setSigningOut(true);
@@ -93,7 +180,7 @@ export function AdminShell({
             <Link href="/admin/albums/new"><Plus aria-hidden />Add</Link>
           </Button>
         </header>
-        <main className="admin-main mx-auto max-w-[78rem] px-4 pt-6 sm:px-6 md:pt-8 xl:px-9">
+        <main ref={mainRef} className="admin-main mx-auto max-w-[78rem] px-4 pt-6 sm:px-6 md:pt-8 xl:px-9">
           {error && <p role="alert" className="mb-4 text-destructive">{error}</p>}
           {children}
         </main>

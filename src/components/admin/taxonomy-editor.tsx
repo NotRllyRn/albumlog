@@ -56,7 +56,12 @@ function editedItem(draft: Item, original: Item) {
 }
 
 export function TaxonomyEditor({ kind, items }: { kind: "artist" | "genre"; items: Item[] }) {
+  const [prevItems, setPrevItems] = useState(items);
   const [rows, setRows] = useState(items);
+  if (items !== prevItems) {
+    setPrevItems(items);
+    setRows(items);
+  }
   const [original, setOriginal] = useState<Item | null>(null);
   const [draft, setDraft] = useState<Item | null>(null);
   const [search, setSearch] = useState("");

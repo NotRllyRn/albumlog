@@ -14,7 +14,12 @@ export function useEditorialManager<T extends EditorialDraft>(
   initial: EditorialSummary[],
   empty: T,
 ) {
+  const [prevInitial, setPrevInitial] = useState(initial);
   const [records, setRecords] = useState(initial);
+  if (initial !== prevInitial) {
+    setPrevInitial(initial);
+    setRecords(initial);
+  }
   const [id, setId] = useState<string | null>(null);
   const [draft, setDraft] = useState(empty);
   const [saved, setSaved] = useState(empty);

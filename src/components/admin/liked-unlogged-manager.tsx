@@ -327,7 +327,12 @@ function PublishDialog({
 }
 
 export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUnloggedReport }) {
+  const [prevInitial, setPrevInitial] = useState(initialReport);
   const [report, setReport] = useState(initialReport);
+  if (initialReport !== prevInitial) {
+    setPrevInitial(initialReport);
+    setReport(initialReport);
+  }
   const hash = useSyncExternalStore(subscribeToHash, getHash, getServerHash);
   const [override, setOverride] = useState<(LikedView & { hash: string }) | null>(null);
   const anchorView = likedAnchorView(report, hash);

@@ -260,7 +260,12 @@ function LikedMatches({ items, busy, onDismiss }: {
 }
 
 export function DuplicatesManager({ initialReview }: { initialReview: DuplicateReview }) {
+  const [prevInitial, setPrevInitial] = useState(initialReview);
   const [review, setReview] = useState(initialReview);
+  if (initialReview !== prevInitial) {
+    setPrevInitial(initialReview);
+    setReview(initialReview);
+  }
   const [ignored, setIgnored] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
