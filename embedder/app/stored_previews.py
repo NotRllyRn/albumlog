@@ -24,9 +24,9 @@ LOGGED_ALBUM = "albums.status IN ('reviewed', 'pending_review', 'in_progress') A
 PREVIEW_STATUSES = (*LOGGED_STATUSES, "listen_to")
 PREVIEW_ALBUM = "albums.status IN ('reviewed', 'pending_review', 'in_progress', 'listen_to') AND NOT albums.hidden"
 BACKFILL_ALBUMS = f"""
-SELECT id FROM albums WHERE {LOGGED_ALBUM}
+SELECT id FROM albums WHERE {PREVIEW_ALBUM}
 AND EXISTS (SELECT 1 FROM tracks WHERE tracks.album_id = albums.id)
-ORDER BY id
+ORDER BY CASE WHEN albums.status = 'listen_to' THEN 1 ELSE 0 END, id
 """
 FETCH_TRACKS = f"""
 SELECT tracks.id, tracks.title, disc_number, track_number, preview_url

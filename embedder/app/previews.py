@@ -934,34 +934,106 @@ async def _download_youtube_section(
         return await decode_audio(files[0], min(span, settings.ytdlp_max_seconds))
 
 
+_YT_TRACK_PREFIX_RE = re.compile(r"^\s*(?:\d{1,2}\s*[.\-)\]:]+\s*|\d{1,2}\s+(?=[A-Za-z\u00c0-\u024f\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff]))")
+_YT_NOISE_RE = re.compile(
+    r"\s*[\(\[]\s*(?:official(?:\s+music)?\s+(?:audio|video)|audio|lyrics?(?:\s+video)?|"
+    r"visuali[sz]er|hd|hq|4k|full(?:\s+version)?|complete(?:\s+version)?|original(?:\s+mix)?|"
+    r"explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|topic|music\s+video)\s*[\)\]]",
+    re.IGNORECASE,
+)
+
+
+def _clean_yt_segment_variants(title: str) -> list[str]:
+    text = _YT_NOISE_RE.sub("", _clean_query(title)).strip()
+    text = _YOUTUBE_LABEL_RE.sub("", text).strip()
+    variants = [text]
+    stripped = _YT_TRACK_PREFIX_RE.sub("", text).strip()
+    if stripped and stripped != text:
+        variants.append(stripped)
+    for sep in (" - ", " – ", " — ", " | ", ": "):
+        for v in list(variants):
+            if sep in v:
+                parts = [p.strip() for p in v.split(sep) if p.strip()]
+                if len(parts) >= 2:
+                    for p in parts:
+                        variants.append(_YT_TRACK_PREFIX_RE.sub("", p).strip() or p)
+    keys = []
+    for v in variants:
+        k = _track_key(v)
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def _fuzzy_title_score(track_key: str, seg_keys: list[str]) -> float:
+    if not track_key or not seg_keys:
+        return 0.0
+    best = 0.0
+    t_tokens = set(track_key.split())
+    for sk in seg_keys:
+        if sk == track_key:
+            return 1.0
+        if len(track_key) >= 4 and len(sk) >= 4 and (track_key in sk or sk in track_key):
+            ratio = min(len(track_key), len(sk)) / max(len(track_key), len(sk))
+            best = max(best, 0.80 + 0.14 * ratio)
+            continue
+        s_tokens = set(sk.split())
+        if t_tokens and s_tokens:
+            inter = len(t_tokens & s_tokens)
+            if inter:
+                jaccard = inter / len(t_tokens | s_tokens)
+                coverage = inter / len(t_tokens)
+                score = 0.55 * jaccard + 0.45 * coverage
+                best = max(best, score)
+        # Character bigram Dice similarity for single-word / CJK / spelling diffs
+        if len(track_key) >= 3 and len(sk) >= 3:
+            tb = {track_key[i:i + 2] for i in range(len(track_key) - 1)}
+            sb = {sk[i:i + 2] for i in range(len(sk) - 1)}
+            if tb and sb:
+                dice = 2 * len(tb & sb) / (len(tb) + len(sb))
+                best = max(best, dice * 0.92)
+    return best
+
+
 def _match_youtube_segments(segments: list[tuple[str, object]], tracks: list) -> dict:
-    """Match playlist items or video chapters to DB tracks by title, falling back to 1:1 position if counts match."""
+    """Fuzzy-match playlist items or video chapters to DB tracks (1-to-1 greedy best match)."""
     if not tracks or not segments:
         return {}
-    by_key = {}
-    for seg_title, payload in segments:
-        k = _track_key(seg_title)
-        if k:
-            by_key.setdefault(k, payload)
+    seg_variants = [_clean_yt_segment_variants(seg_title) for seg_title, _ in segments]
+    scored: list[tuple[float, int, int]] = []
+    for t_idx, track in enumerate(tracks):
+        tk = _track_key(track.title)
+        if not tk:
+            continue
+        for s_idx, variants in enumerate(seg_variants):
+            score = _fuzzy_title_score(tk, variants)
+            if score >= 0.55:
+                bonus = 0.04 if t_idx == s_idx else 0.0
+                scored.append((score + bonus, t_idx, s_idx))
+    scored.sort(key=lambda item: item[0], reverse=True)
     matched = {}
-    for track in tracks:
-        k = _track_key(track.title)
-        if k in by_key:
-            matched[track] = by_key[k]
-    if len(matched) == len(tracks):
-        return matched
+    used_tracks: set[int] = set()
+    used_segs: set[int] = set()
+    for _, t_idx, s_idx in scored:
+        if t_idx in used_tracks or s_idx in used_segs:
+            continue
+        used_tracks.add(t_idx)
+        used_segs.add(s_idx)
+        matched[tracks[t_idx]] = segments[s_idx][1]
     if len(segments) == len(tracks) and len(matched) < len(tracks):
-        for track, (_, payload) in zip(tracks, segments):
-            matched.setdefault(track, payload)
+        for idx, (track, (_, payload)) in enumerate(zip(tracks, segments)):
+            if idx not in used_tracks and idx not in used_segs:
+                matched[track] = payload
     return matched
 
 
 async def fetch_youtube_source(
-    source_url: str, tracks: list, settings: Settings, *, on_track_file=None,
+    source_url: str, tracks: list, settings: Settings, *, on_track_file=None, track_map=None,
 ) -> tuple[list[bytes], dict]:
     """Fetch audio clips from a YouTube video or playlist URL.
 
     Returns (album_clips, track_clips_dict).
+    - Honors explicit manual overrides in `track_map` ({trackId: {kind, videoId} | {kind, startSeconds, endSeconds}}).
     - Playlist URL: 30s clip per matched track (or up to max_preview_tracks if no DB tracks).
     - Chaptered video (>= 2 chapters): 30s clip per matched chapter (or up to max_preview_tracks).
     - Short unchaptered video (< 6 min): 1 clip (and maps to single track if len(tracks) == 1).
@@ -970,12 +1042,27 @@ async def fetch_youtube_source(
     info = await inspect_youtube(source_url)
     album_clips: list[bytes] = []
     track_clips: dict = {}
+    manual_map = track_map if isinstance(track_map, dict) else {}
 
     if info["kind"] == "playlist":
         items = info["items"]
         if not items:
             raise ValueError("YouTube playlist has no playable videos.")
-        matched = _match_youtube_segments([(item["title"], item) for item in items], tracks)
+        by_video_id = {item["videoId"]: item for item in items}
+        matched = {}
+        remaining_tracks = []
+        used_vids = set()
+        for track in tracks:
+            override = manual_map.get(str(track.id))
+            if isinstance(override, dict) and override.get("kind") == "video":
+                vid = override.get("videoId")
+                if isinstance(vid, str) and vid in by_video_id:
+                    matched[track] = by_video_id[vid]
+                    used_vids.add(vid)
+                    continue
+            remaining_tracks.append(track)
+        remaining_items = [(item["title"], item) for item in items if item["videoId"] not in used_vids]
+        matched.update(_match_youtube_segments(remaining_items, remaining_tracks))
         if matched:
             for track in tracks:
                 item = matched.get(track)
@@ -1010,7 +1097,23 @@ async def fetch_youtube_source(
     duration = info["durationSeconds"] or 0
 
     if len(chapters) >= 2:
-        matched = _match_youtube_segments([(ch["title"], ch) for ch in chapters], tracks)
+        matched = {}
+        remaining_tracks = []
+        used_starts = set()
+        for track in tracks:
+            override = manual_map.get(str(track.id))
+            if isinstance(override, dict) and override.get("kind") == "chapter":
+                st = override.get("startSeconds")
+                en = override.get("endSeconds")
+                if type(st) in (int, float) and type(en) in (int, float) and 0 <= st < en:
+                    matched[track] = {"startSeconds": float(st), "endSeconds": float(en), "title": track.title}
+                    used_starts.add(round(float(st), 1))
+                    continue
+            remaining_tracks.append(track)
+        remaining_chapters = [
+            (ch["title"], ch) for ch in chapters if round(float(ch["startSeconds"]), 1) not in used_starts
+        ]
+        matched.update(_match_youtube_segments(remaining_chapters, remaining_tracks))
         if matched:
             for track in tracks:
                 ch = matched.get(track)

@@ -6,8 +6,10 @@ import { Fragment, useState } from "react";
 import { cmsRequest, Field } from "@/components/admin/cms-controls";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import type { AudioSourceTrackMap } from "@/lib/admin-cms";
 import { cn } from "@/lib/utils";
 import type { YouTubeInspectResult, YouTubeSearchResult } from "@/lib/youtube";
+import { fuzzyMatchSegmentsToTracks, type MatchableTrack } from "@/lib/youtube-match";
 
 const singleMaxSeconds = 360; // 6 minutes
 
@@ -18,16 +20,6 @@ function formatDuration(seconds: number | null) {
   const remainder = String(whole % 60).padStart(2, "0");
   if (minutes < 60) return `${minutes}:${remainder}`;
   return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}:${remainder}`;
-}
-
-function normTitle(value: string) {
-  return value.toLowerCase().replace(/[^a-z0-9\u00c0-\u024f\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff]+/g, " ").trim();
-}
-
-function countTitleMatches(candidateTitles: readonly string[], existingTitles: readonly string[]) {
-  if (!existingTitles.length || !candidateTitles.length) return 0;
-  const set = new Set(candidateTitles.map(normTitle).filter(Boolean));
-  return existingTitles.filter((t) => set.has(normTitle(t))).length;
 }
 
 type ImportTrack = { title: string; durationMs: number | null };
@@ -51,12 +43,35 @@ function candidateTracksFromInspect(inspect: YouTubeInspectResult, albumTitle: s
   return [];
 }
 
+function buildTrackMapPayload(
+  inspect: YouTubeInspectResult,
+  segToTrackId: Record<number, string>,
+): AudioSourceTrackMap | undefined {
+  const out: AudioSourceTrackMap = {};
+  if (inspect.kind === "playlist") {
+    for (const [segIdxStr, trackId] of Object.entries(segToTrackId)) {
+      if (!trackId) continue;
+      const item = inspect.items[Number(segIdxStr)];
+      if (item) out[trackId] = { kind: "video", videoId: item.videoId };
+    }
+  } else if (inspect.chapters.length >= 2) {
+    for (const [segIdxStr, trackId] of Object.entries(segToTrackId)) {
+      if (!trackId) continue;
+      const ch = inspect.chapters[Number(segIdxStr)];
+      if (ch && ch.endSeconds > ch.startSeconds) {
+        out[trackId] = { kind: "chapter", startSeconds: ch.startSeconds, endSeconds: ch.endSeconds };
+      }
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export function YouTubeAudioPicker({
-  endpoint, albumTitle, existingTrackTitles, initialQuery, initialAudioSourceUrl, disabled,
+  endpoint, albumTitle, existingTracks, initialQuery, initialAudioSourceUrl, disabled,
 }: {
   endpoint: string;
   albumTitle: string;
-  existingTrackTitles: string[];
+  existingTracks: MatchableTrack[];
   initialQuery: string;
   initialAudioSourceUrl: string | null;
   disabled: boolean;
@@ -67,17 +82,47 @@ export function YouTubeAudioPicker({
   const [results, setResults] = useState<YouTubeSearchResult[] | null>(null);
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [inspectByUrl, setInspectByUrl] = useState<Record<string, YouTubeInspectResult>>({});
+  const [assignmentsByUrl, setAssignmentsByUrl] = useState<Record<string, Record<number, string>>>({});
   const [inspectingUrl, setInspectingUrl] = useState<string | null>(null);
   const [directInspect, setDirectInspect] = useState<YouTubeInspectResult | null>(null);
   const [embedTarget, setEmbedTarget] = useState<{ videoId: string; startSec?: number } | null>(null);
-  const [importEnabled, setImportEnabled] = useState(existingTrackTitles.length === 0);
+  const [importEnabled, setImportEnabled] = useState(existingTracks.length === 0);
   const [action, setAction] = useState<"search" | "save" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const busy = disabled || action !== null;
 
+  function initAssignments(url: string, inspect: YouTubeInspectResult) {
+    if (!existingTracks.length) return;
+    const titles = inspect.kind === "playlist"
+      ? inspect.items.map((i) => i.title)
+      : inspect.chapters.length >= 2
+        ? inspect.chapters.map((c) => c.title)
+        : [];
+    if (!titles.length) return;
+    const autoMap = fuzzyMatchSegmentsToTracks(titles, existingTracks);
+    setAssignmentsByUrl((prev) => (prev[url] ? prev : { ...prev, [url]: autoMap }));
+  }
+
+  function assignSegment(url: string, segIdx: number, trackId: string) {
+    setAssignmentsByUrl((prev) => {
+      const current = { ...(prev[url] ?? {}) };
+      // Keep 1-to-1 assignment: clear this trackId from any other segment.
+      if (trackId) {
+        for (const [k, v] of Object.entries(current)) {
+          if (v === trackId) delete current[Number(k)];
+        }
+        current[segIdx] = trackId;
+      } else {
+        delete current[segIdx];
+      }
+      return { ...prev, [url]: current };
+    });
+  }
+
   async function inspectUrl(url: string, forDirect = false) {
     if (inspectByUrl[url]) {
+      initAssignments(url, inspectByUrl[url]);
       if (forDirect) setDirectInspect(inspectByUrl[url]);
       return inspectByUrl[url];
     }
@@ -86,6 +131,7 @@ export function YouTubeAudioPicker({
     try {
       const data = await cmsRequest<{ inspect: YouTubeInspectResult }>(`${endpoint}/youtube-inspect`, "POST", { url });
       setInspectByUrl((prev) => ({ ...prev, [url]: data.inspect }));
+      initAssignments(url, data.inspect);
       if (forDirect) setDirectInspect(data.inspect);
       return data.inspect;
     } catch (err) {
@@ -120,13 +166,19 @@ export function YouTubeAudioPicker({
     setError("");
     setNotice("");
     try {
-      const importTracks = url && importEnabled && existingTrackTitles.length === 0 && inspect
+      const importTracks = url && importEnabled && existingTracks.length === 0 && inspect
         ? candidateTracksFromInspect(inspect, albumTitle)
         : undefined;
+      const trackMap = url && inspect && existingTracks.length > 0 && assignmentsByUrl[url]
+        ? buildTrackMapPayload(inspect, assignmentsByUrl[url])
+        : undefined;
+      const body: Record<string, unknown> = { url };
+      if (importTracks?.length) body.importTracks = importTracks;
+      if (trackMap) body.trackMap = trackMap;
       const result = await cmsRequest<{ audioSourceUrl: string | null; queued: boolean; importedTracks?: number }>(
         `${endpoint}/audio-source`,
         "POST",
-        importTracks?.length ? { url, importTracks } : { url },
+        body,
       );
       setSourceUrl(result.audioSourceUrl);
       setDirectUrl("");
@@ -135,6 +187,8 @@ export function YouTubeAudioPicker({
         setNotice("Audio source cleared");
       } else if (result.importedTracks) {
         setNotice(`Saved, imported ${result.importedTracks} tracks, and queued audio embedding`);
+      } else if (trackMap) {
+        setNotice(`Saved with ${Object.keys(trackMap).length} assigned track previews and queued audio embedding`);
       } else {
         setNotice("Saved and queued audio embedding");
       }
@@ -145,17 +199,43 @@ export function YouTubeAudioPicker({
     }
   }
 
+  function renderTrackSelect(url: string, segIdx: number, segLabel: string) {
+    if (!existingTracks.length) return null;
+    const currentMap = assignmentsByUrl[url] ?? {};
+    const assignedId = currentMap[segIdx] ?? "";
+    const assignedElsewhere = new Set(
+      Object.entries(currentMap)
+        .filter(([k]) => Number(k) !== segIdx)
+        .map(([, v]) => v),
+    );
+    return (
+      <select
+        aria-label={`Assign ${segLabel} to album track`}
+        value={assignedId}
+        onChange={(e) => assignSegment(url, segIdx, e.target.value)}
+        className={cn(
+          "h-8 max-w-48 shrink-0 rounded border bg-card px-1.5 text-[11px] sm:max-w-56",
+          assignedId ? "border-emerald-600/40 text-foreground" : "border-input text-muted-foreground",
+        )}
+      >
+        <option value="">— Unassigned —</option>
+        {existingTracks.map((t) => (
+          <option key={t.id} value={t.id}>
+            {t.discNumber > 1 ? `${t.discNumber}.` : ""}{t.trackNumber}. {t.title}
+            {assignedElsewhere.has(t.id) ? " (assigned)" : ""}
+          </option>
+        ))}
+      </select>
+    );
+  }
+
   function renderInspectPanel(inspect: YouTubeInspectResult | undefined, url: string, defaultVideoId: string | null) {
     const isLoading = inspectingUrl === url;
     const activeVideoId = embedTarget?.videoId ?? defaultVideoId ?? (inspect?.kind === "playlist" ? inspect.items[0]?.videoId ?? null : null);
     const startParam = embedTarget?.startSec !== undefined ? `?start=${Math.floor(embedTarget.startSec)}&autoplay=1` : "";
     const candidateTracks = inspect ? candidateTracksFromInspect(inspect, albumTitle) : [];
-    const matchCount = inspect
-      ? countTitleMatches(
-          inspect.kind === "playlist" ? inspect.items.map((i) => i.title) : inspect.chapters.map((c) => c.title),
-          existingTrackTitles,
-        )
-      : 0;
+    const currentMap = assignmentsByUrl[url] ?? {};
+    const assignedCount = Object.values(currentMap).filter(Boolean).length;
     const isLongUnchaptered = inspect?.kind === "video"
       && inspect.chapters.length < 2
       && inspect.durationSeconds !== null
@@ -186,18 +266,18 @@ export function YouTubeAudioPicker({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium">
                     Playlist · {inspect.items.length} videos
-                    {existingTrackTitles.length > 0 && ` · matches ${matchCount}/${existingTrackTitles.length} tracks`}
+                    {existingTracks.length > 0 && ` · ${assignedCount}/${existingTracks.length} tracks assigned`}
                   </span>
-                  {existingTrackTitles.length === 0 && candidateTracks.length > 0 && (
+                  {existingTracks.length === 0 && candidateTracks.length > 0 && (
                     <label className="flex cursor-pointer items-center gap-1.5 font-medium">
                       <input type="checkbox" checked={importEnabled} onChange={(e) => setImportEnabled(e.target.checked)} />
                       Save {candidateTracks.length} tracks as album tracklist
                     </label>
                   )}
                 </div>
-                <ol className="max-h-56 divide-y divide-border overflow-y-auto rounded border border-border bg-background">
+                <ol className="max-h-64 divide-y divide-border overflow-y-auto rounded border border-border bg-background">
                   {inspect.items.map((item, idx) => (
-                    <li key={`${item.videoId}-${idx}`} className="flex items-center justify-between gap-2 px-2 py-1.5">
+                    <li key={`${item.videoId}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5">
                       <button
                         type="button"
                         className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-primary"
@@ -208,6 +288,7 @@ export function YouTubeAudioPicker({
                         <span className="truncate">{item.title}</span>
                       </button>
                       <span className="shrink-0 tabular-nums text-muted-foreground">{formatDuration(item.durationSeconds)}</span>
+                      {renderTrackSelect(url, idx, item.title)}
                     </li>
                   ))}
                 </ol>
@@ -219,18 +300,18 @@ export function YouTubeAudioPicker({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium">
                     {inspect.chapters.length} chapters detected
-                    {existingTrackTitles.length > 0 && ` · matches ${matchCount}/${existingTrackTitles.length} tracks`}
+                    {existingTracks.length > 0 && ` · ${assignedCount}/${existingTracks.length} tracks assigned`}
                   </span>
-                  {existingTrackTitles.length === 0 && candidateTracks.length > 0 && (
+                  {existingTracks.length === 0 && candidateTracks.length > 0 && (
                     <label className="flex cursor-pointer items-center gap-1.5 font-medium">
                       <input type="checkbox" checked={importEnabled} onChange={(e) => setImportEnabled(e.target.checked)} />
                       Save {candidateTracks.length} chapters as album tracklist
                     </label>
                   )}
                 </div>
-                <ol className="max-h-56 divide-y divide-border overflow-y-auto rounded border border-border bg-background">
+                <ol className="max-h-64 divide-y divide-border overflow-y-auto rounded border border-border bg-background">
                   {inspect.chapters.map((ch, idx) => (
-                    <li key={`${ch.startSeconds}-${idx}`} className="flex items-center justify-between gap-2 px-2 py-1.5">
+                    <li key={`${ch.startSeconds}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5">
                       <button
                         type="button"
                         className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-primary"
@@ -243,6 +324,7 @@ export function YouTubeAudioPicker({
                       <span className="shrink-0 tabular-nums text-muted-foreground">
                         {formatDuration(ch.endSeconds - ch.startSeconds)}
                       </span>
+                      {renderTrackSelect(url, idx, ch.title)}
                     </li>
                   ))}
                 </ol>
@@ -256,7 +338,7 @@ export function YouTubeAudioPicker({
                     ? "No chapters (≥ 6 min) — will embed 5 evenly spaced 30s slices across the album (no fake tracks)."
                     : `Single video (${formatDuration(inspect.durationSeconds)}, < 6 min) — will embed as a single track.`}
                 </span>
-                {!isLongUnchaptered && existingTrackTitles.length === 0 && candidateTracks.length === 1 && (
+                {!isLongUnchaptered && existingTracks.length === 0 && candidateTracks.length === 1 && (
                   <label className="flex cursor-pointer items-center gap-1.5 font-medium text-foreground">
                     <input type="checkbox" checked={importEnabled} onChange={(e) => setImportEnabled(e.target.checked)} />
                     Add as single track ({formatDuration(inspect.durationSeconds)})

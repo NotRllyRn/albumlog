@@ -18,7 +18,7 @@ from . import previews, stored_previews
 from .config import Settings
 from .previews import AlbumCatalogs, PreviewCatalogUnavailable
 from .stored_previews import (
-    BACKFILL_ALBUM_DELAY_SECONDS, BACKFILL_ALBUMS, LOGGED_ALBUM, PREVIEW_STATUSES, Track,
+    BACKFILL_ALBUM_DELAY_SECONDS, BACKFILL_ALBUMS, LOGGED_ALBUM, PREVIEW_ALBUM, PREVIEW_STATUSES, Track,
 )
 
 if TYPE_CHECKING:
@@ -82,7 +82,9 @@ SELECT albums.title, albums.status, albums.hidden, coalesce(
      JOIN artists ON artists.id = album_artists.artist_id
      WHERE album_artists.album_id = albums.id),
     ''
-) AS artist, nullif(albums.provider_meta->>'audioSourceUrl', '') AS audio_source_url
+) AS artist,
+nullif(albums.provider_meta->>'audioSourceUrl', '') AS audio_source_url,
+albums.provider_meta->'audioSourceTrackMap' AS audio_source_track_map
 FROM albums WHERE albums.id = %s
 """
 
@@ -93,9 +95,9 @@ FROM tracks WHERE album_id = %s ORDER BY disc_number, track_number, id
 
 MISSING_TRACK_VECTORS = "SELECT id FROM tracks WHERE album_id = %s AND effnet_vec IS NULL"
 BACKFILL_TRACK_ALBUMS = f"""
-SELECT id FROM albums WHERE {LOGGED_ALBUM}
+SELECT id FROM albums WHERE {PREVIEW_ALBUM}
 AND EXISTS (SELECT 1 FROM tracks WHERE tracks.album_id = albums.id AND tracks.effnet_vec IS NULL)
-ORDER BY id
+ORDER BY CASE WHEN albums.status = 'listen_to' THEN 1 ELSE 0 END, id
 """
 
 LOCK_AUDIO_SOURCE = """
@@ -360,7 +362,11 @@ class Worker:
                         log.exception("Could not store YouTube preview for track %s", track.id)
 
             clips, track_clips = asyncio.run(previews.fetch_youtube_source(
-                audio_source_url, tracks, self.settings, on_track_file=on_track_file if store else None,
+                audio_source_url,
+                tracks,
+                self.settings,
+                on_track_file=on_track_file if store else None,
+                track_map=album.get("audio_source_track_map"),
             ))
             if track_clips:
                 matched = [track for track in tracks if track in track_clips]

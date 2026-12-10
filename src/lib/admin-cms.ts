@@ -173,20 +173,30 @@ export function getAlbum(id: string) {
   });
 }
 
+export type AudioSourceTrackAssignment =
+  | { kind: "video"; videoId: string }
+  | { kind: "chapter"; startSeconds: number; endSeconds: number };
+export type AudioSourceTrackMap = Record<string, AudioSourceTrackAssignment>;
+
 export async function saveAlbumAudioSource(
   id: string,
   audioSourceUrl: string | null,
   reembed: boolean,
   importTracks?: ReadonlyArray<{ title: string; durationMs: number | null }>,
+  trackMap?: AudioSourceTrackMap,
 ) {
   const { db } = getDatabase();
   return db.transaction(async (tx) => {
     const now = new Date();
+    const hasTrackMap = Boolean(audioSourceUrl && trackMap && Object.keys(trackMap).length > 0);
     // Updating the album locks its row and serializes concurrent requests for this album.
+    const providerMetaExpr = audioSourceUrl
+      ? hasTrackMap
+        ? sql`jsonb_set(jsonb_set(${albums.providerMeta}, '{audioSourceUrl}', to_jsonb(${audioSourceUrl}::text)), '{audioSourceTrackMap}', ${JSON.stringify(trackMap)}::jsonb)`
+        : sql`jsonb_set(${albums.providerMeta} - 'audioSourceTrackMap', '{audioSourceUrl}', to_jsonb(${audioSourceUrl}::text))`
+      : sql`${albums.providerMeta} - 'audioSourceUrl' - 'audioSourceTrackMap'`;
     const [album] = await tx.update(albums).set({
-      providerMeta: audioSourceUrl
-        ? sql`jsonb_set(${albums.providerMeta}, '{audioSourceUrl}', to_jsonb(${audioSourceUrl}::text))`
-        : sql`${albums.providerMeta} - 'audioSourceUrl'`,
+      providerMeta: providerMetaExpr,
       updatedAt: now,
     }).where(eq(albums.id, id)).returning({ id: albums.id, lengthMs: albums.lengthMs });
     if (!album) throw new CmsError("Album not found.", 404);

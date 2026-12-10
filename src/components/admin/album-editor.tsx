@@ -417,7 +417,9 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
           <YouTubeAudioPicker
             endpoint={endpoint}
             albumTitle={saved.title}
-            existingTrackTitles={saved.tracks.map(({ title }) => title)}
+            existingTracks={saved.tracks.map(({ id, discNumber, trackNumber, title }) => ({
+              id, discNumber, trackNumber, title,
+            }))}
             initialQuery={[saved.artists.find(({ role }) => role === "primary")?.name ?? saved.artists[0]?.name, saved.title]
               .filter(Boolean).join(" ")}
             initialAudioSourceUrl={saved.audioSourceUrl}
