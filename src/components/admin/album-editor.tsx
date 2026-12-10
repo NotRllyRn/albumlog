@@ -1,7 +1,6 @@
 "use client";
 
 import { ArrowLeft, Check, ChevronDown, Heart, LockKeyhole, RefreshCw, Save, X } from "lucide-react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
@@ -10,6 +9,7 @@ import {
   albumPatch, emptyAlbum, providerLabels, toAlbumDraft, type AlbumDraft, type AlbumProviderField, type DraftTrack,
 } from "@/components/admin/album-draft";
 import { AlbumLinksField, LastfmListenersField, RatingField, ReviewField, TracklistField } from "@/components/admin/album-editor-fields";
+import { AlbumStatusPanel } from "@/components/admin/album-status-panel";
 import { ArtworkField, cmsRequest, Field, LockButton } from "@/components/admin/cms-controls";
 import { YouTubeAudioPicker } from "@/components/admin/youtube-audio-picker";
 import { Button } from "@/components/ui/button";
@@ -54,6 +54,9 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
   const [toast, setToast] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [removeFromSpotify, setRemoveFromSpotify] = useState(false);
+  const [spotifyLibraryState, setSpotifyLibraryState] = useState<"idle" | "checking" | "in" | "out" | "unavailable">(
+    album?.id && album?.spotifyId ? "checking" : "idle",
+  );
   const form = useRef<HTMLFormElement>(null);
   const deleteDialog = useRef<HTMLDialogElement>(null);
   const nextTrack = useRef(0);
@@ -84,6 +87,23 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
     const timer = window.setTimeout(() => setToast(""), 8000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (creating || !saved.spotifyId) return;
+    const controller = new AbortController();
+    fetch(`/api/admin/albums/${saved.id}/library`, { cache: "no-store", signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { inLibrary?: boolean | null; checked?: boolean } | null) => {
+        if (controller.signal.aborted) return;
+        if (data?.checked && data.inLibrary === true) setSpotifyLibraryState("in");
+        else if (data?.checked && data.inLibrary === false) setSpotifyLibraryState("out");
+        else setSpotifyLibraryState("unavailable");
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSpotifyLibraryState("unavailable");
+      });
+    return () => controller.abort();
+  }, [creating, saved.id, saved.spotifyId]);
 
   function edit(values: Partial<AlbumDraft>, fields: readonly AlbumProviderField[] = []) {
     setDraft((current) => ({
@@ -221,6 +241,8 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
         updateTracks([...draft.tracks, {
           key: `new-track-${++nextTrack.current}`, title: "", discNumber, trackNumber,
           durationMs: null, explicit: false, spotifyId: null, previewUrl: null, highlight: false,
+          deezerRank: null, lastfmListeners: null, lastfmPlaycount: null, spotifyLiked: false,
+          hasEffnetVec: false, hasClapVec: false, effnetVecPreview: null, clapVecPreview: null,
         }]);
       }}
       onEdit={(key, values) => updateTracks(draft.tracks.map((track) => track.key === key ? { ...track, ...values } : track))}
@@ -336,9 +358,17 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
 
   return (
     <article>
-      <Link href="/admin/albums" className="mb-3 inline-flex min-h-11 items-center gap-2 text-muted-foreground hover:text-foreground">
-        <ArrowLeft size={16} aria-hidden />Albums
-      </Link>
+      <Button
+        type="button"
+        variant="ghost"
+        className="mb-3 -ml-2 inline-flex min-h-11 items-center gap-2 px-2 text-muted-foreground hover:text-foreground"
+        onClick={() => {
+          if (typeof window !== "undefined" && window.history.length > 1) router.back();
+          else router.push("/admin/albums");
+        }}
+      >
+        <ArrowLeft size={16} aria-hidden />Back
+      </Button>
       <header className="mb-6 flex flex-wrap items-center gap-4 border-b border-border pb-5 sm:gap-6">
         {!creating && (
           <AdminArtwork url={mediaUrl(draft.coverPath) ?? draft.coverUrl} className="w-16 sm:w-24" />
@@ -372,15 +402,18 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
         )}
       </header>
       {!creating && (
-        <YouTubeAudioPicker
-          endpoint={endpoint}
-          albumTitle={saved.title}
-          existingTrackTitles={saved.tracks.map(({ title }) => title)}
-          initialQuery={[saved.artists.find(({ role }) => role === "primary")?.name ?? saved.artists[0]?.name, saved.title]
-            .filter(Boolean).join(" ")}
-          initialAudioSourceUrl={saved.audioSourceUrl}
-          disabled={busy}
-        />
+        <>
+          <AlbumStatusPanel key={`${saved.id}-${saved.updatedAt}`} album={saved} disabled={busy} />
+          <YouTubeAudioPicker
+            endpoint={endpoint}
+            albumTitle={saved.title}
+            existingTrackTitles={saved.tracks.map(({ title }) => title)}
+            initialQuery={[saved.artists.find(({ role }) => role === "primary")?.name ?? saved.artists[0]?.name, saved.title]
+              .filter(Boolean).join(" ")}
+            initialAudioSourceUrl={saved.audioSourceUrl}
+            disabled={busy}
+          />
+        </>
       )}
       <form ref={form} noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
         <fieldset disabled={busy} className="min-w-0">
@@ -423,12 +456,21 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
                     </div>
                   </section>
                   <div className="admin-editor-panel">{tracklist}</div>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button type="button" variant="ghost" className="min-h-11 text-destructive" disabled={busy}
                       onClick={() => confirmDelete(false)}>Delete album</Button>
-                    {saved.spotifyId && (
+                    {saved.spotifyId && spotifyLibraryState === "in" && (
                       <Button type="button" variant="ghost" className="min-h-11 text-destructive" disabled={busy}
                         onClick={() => confirmDelete(true)}>Remove from Spotify Library &amp; Delete</Button>
+                    )}
+                    {saved.spotifyId && spotifyLibraryState === "out" && (
+                      <span className="px-2 text-xs text-muted-foreground">Not in your Spotify library</span>
+                    )}
+                    {saved.spotifyId && spotifyLibraryState === "checking" && (
+                      <span className="px-2 text-xs text-muted-foreground">Checking Spotify library…</span>
+                    )}
+                    {saved.spotifyId && spotifyLibraryState === "unavailable" && (
+                      <span className="px-2 text-xs text-muted-foreground">Spotify library status unavailable</span>
                     )}
                   </div>
                 </TabsContent>

@@ -446,6 +446,21 @@ export class SpotifyClient {
     }
   }
 
+  async containsSavedAlbum(spotifyId: string): Promise<boolean> {
+    if (!isSpotifyAlbumId(spotifyId)) {
+      throw new SpotifyError("Expected a single valid Spotify album ID.", 400);
+    }
+    try {
+      const result = await this.apiRequest<boolean[]>(`/me/albums/contains?${new URLSearchParams({ ids: spotifyId })}`);
+      return Array.isArray(result) && result[0] === true;
+    } catch (error) {
+      if (!isSpotifyError(error) || ![403, 404, 405, 410].includes(error.status)) throw error;
+      const uris = `spotify:album:${spotifyId}`;
+      const result = await this.apiRequest<boolean[]>(`/me/library/contains?${new URLSearchParams({ uris })}`);
+      return Array.isArray(result) && result[0] === true;
+    }
+  }
+
   saveAlbumsToLibrary(spotifyIds: string[]) {
     return this.updateLibrary("PUT", spotifyIds);
   }

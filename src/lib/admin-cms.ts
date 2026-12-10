@@ -24,15 +24,19 @@ const albumFields = {
   explicit: albums.explicit,
   totalTracks: albums.totalTracks,
   lengthMs: albums.lengthMs,
+  avgTrackMs: albums.avgTrackMs,
   coverUrl: albums.coverUrl,
   coverPath: albums.coverPath,
   spotifyId: albums.spotifyId,
   spotifyUrl: albums.spotifyUrl,
   lastfmUrl: albums.lastfmUrl,
+  lastfmListeners: albums.lastfmListeners,
   lastfmPlaycount: albums.lastfmPlaycount,
+  deezerFans: albums.deezerFans,
   mbid: albums.mbid,
   discogsId: albums.discogsId,
   appleMusicId: albums.appleMusicId,
+  wpPostId: albums.wpPostId,
   rating: albums.rating,
   favorite: albums.favorite,
   notes: albums.notes,
@@ -41,7 +45,21 @@ const albumFields = {
   hidden: albums.hidden,
   status: albums.status,
   lockedFields: albums.lockedFields,
+  providerMeta: albums.providerMeta,
   listenCount: albums.listenCount,
+  firstListenedAt: albums.firstListenedAt,
+  lastListenedAt: albums.lastListenedAt,
+  emptyDiscoveryFetchedAt: albums.emptyDiscoveryFetchedAt,
+  createdAt: albums.createdAt,
+  updatedAt: albums.updatedAt,
+  hasMetadataVec: sql<boolean>`${albums.metadataVec} is not null`,
+  hasEffnetVec: sql<boolean>`${albums.effnetVec} is not null`,
+  hasClapVec: sql<boolean>`${albums.clapVec} is not null`,
+  hasMertVec: sql<boolean>`${albums.mertVec} is not null`,
+  metadataVecPreview: sql<string | null>`left(${albums.metadataVec}::text, 96)`,
+  effnetVecPreview: sql<string | null>`left(${albums.effnetVec}::text, 96)`,
+  clapVecPreview: sql<string | null>`left(${albums.clapVec}::text, 96)`,
+  mertVecPreview: sql<string | null>`left(${albums.mertVec}::text, 96)`,
   audioSourceUrl: sql<string | null>`${albums.providerMeta}->>'audioSourceUrl'`,
 };
 
@@ -54,8 +72,22 @@ const trackFields = {
   explicit: tracks.explicit,
   spotifyId: tracks.spotifyId,
   previewUrl: tracks.previewUrl,
+  deezerRank: tracks.deezerRank,
+  lastfmListeners: tracks.lastfmListeners,
+  lastfmPlaycount: tracks.lastfmPlaycount,
+  spotifyLiked: tracks.spotifyLiked,
+  hasEffnetVec: sql<boolean>`${tracks.effnetVec} is not null`,
+  hasClapVec: sql<boolean>`${tracks.clapVec} is not null`,
+  effnetVecPreview: sql<string | null>`left(${tracks.effnetVec}::text, 72)`,
+  clapVecPreview: sql<string | null>`left(${tracks.clapVec}::text, 72)`,
   highlight: tracks.highlight,
 };
+
+function toSafeCount(value: bigint | null): number | string | null {
+  if (value === null) return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : value.toString();
+}
 
 export async function listAlbums({
   search, status, page, limit,
@@ -95,12 +127,40 @@ async function readAlbum(db: Transaction, id: string) {
     .where(eq(albumGenres.albumId, id)).orderBy(asc(genres.name), asc(genres.id));
   const tracklist = await db.select(trackFields).from(tracks).where(eq(tracks.albumId, id))
     .orderBy(asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id));
-  const count = album.lastfmPlaycount === null ? null : Number(album.lastfmPlaycount);
+  const albumJobs = await db.select({
+    id: jobs.id,
+    type: jobs.type,
+    status: jobs.status,
+    attempts: jobs.attempts,
+    lastError: jobs.lastError,
+    runAfter: jobs.runAfter,
+    createdAt: jobs.createdAt,
+    updatedAt: jobs.updatedAt,
+  }).from(jobs).where(sql`${jobs.payload}->>'albumId' = ${id}`).orderBy(desc(jobs.updatedAt)).limit(12);
+
   return {
     ...album,
     audioSourceUrl: album.audioSourceUrl ? normalizeYouTubeUrl(album.audioSourceUrl) : null,
-    lastfmPlaycount: Number.isSafeInteger(count) ? count : album.lastfmPlaycount?.toString() ?? null,
-    artists: artistLinks, genres: genreLinks, tracks: tracklist,
+    lastfmListeners: toSafeCount(album.lastfmListeners),
+    lastfmPlaycount: toSafeCount(album.lastfmPlaycount),
+    firstListenedAt: album.firstListenedAt?.toISOString() ?? null,
+    lastListenedAt: album.lastListenedAt?.toISOString() ?? null,
+    emptyDiscoveryFetchedAt: album.emptyDiscoveryFetchedAt?.toISOString() ?? null,
+    createdAt: album.createdAt.toISOString(),
+    updatedAt: album.updatedAt.toISOString(),
+    artists: artistLinks,
+    genres: genreLinks,
+    tracks: tracklist.map((track) => ({
+      ...track,
+      lastfmListeners: toSafeCount(track.lastfmListeners),
+      lastfmPlaycount: toSafeCount(track.lastfmPlaycount),
+    })),
+    jobs: albumJobs.map((job) => ({
+      ...job,
+      runAfter: job.runAfter.toISOString(),
+      createdAt: job.createdAt.toISOString(),
+      updatedAt: job.updatedAt.toISOString(),
+    })),
   };
 }
 

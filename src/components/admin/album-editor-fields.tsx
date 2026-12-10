@@ -1,7 +1,7 @@
 "use client";
 
-import { ArrowDown, ArrowUp, ChevronDown, Plus, Star, Trash2 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, ChevronDown, Pause, Play, Plus, Star, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 
 import { providerLabels, type DraftLink, type DraftTrack } from "@/components/admin/album-draft";
@@ -167,9 +167,39 @@ export function TracklistField({ items, lock, onAdd, onEdit, onHighlight, onRemo
   onRemove: (key: string) => void;
 }) {
   const highlighted = items.filter((track) => track.highlight).length;
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingKey, setPlayingKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    return () => {
+      el?.pause();
+    };
+  }, []);
+
+  function togglePreview(track: DraftTrack) {
+    const el = audioRef.current;
+    if (!el || !track.previewUrl) return;
+    if (playingKey === track.key && !el.paused) {
+      el.pause();
+      setPlayingKey(null);
+      return;
+    }
+    if (el.getAttribute("src") !== track.previewUrl) {
+      el.src = track.previewUrl;
+    }
+    setPlayingKey(track.key);
+    void el.play().catch(() => setPlayingKey(null));
+  }
 
   return (
     <section className="min-w-0 space-y-2">
+      <audio
+        ref={audioRef}
+        preload="none"
+        onEnded={() => setPlayingKey(null)}
+        onPause={() => setPlayingKey((cur) => (audioRef.current?.paused ? null : cur))}
+      />
       <div className="flex min-h-11 items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">Tracklist</h2>
         <div className="flex items-center gap-1.5">
@@ -181,6 +211,8 @@ export function TracklistField({ items, lock, onAdd, onEdit, onHighlight, onRemo
         <ol className="divide-y divide-border">
           {items.map((track) => {
             const label = track.title || `track ${track.trackNumber}`;
+            const isPlaying = playingKey === track.key;
+            const hasVectors = Boolean(track.hasEffnetVec || track.hasClapVec);
             return (
               <li key={track.key} className="grid grid-cols-[2rem_minmax(0,1fr)_auto] items-start gap-1 py-2">
                 <span className="pt-3 text-center font-mono text-xs tabular-nums text-muted-foreground">
@@ -194,8 +226,28 @@ export function TracklistField({ items, lock, onAdd, onEdit, onHighlight, onRemo
                     className="h-11"
                     onChange={(event) => onEdit(track.key, { title: event.target.value })}
                   />
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className={cn(
+                      "rounded px-1.5 py-0.5 font-mono",
+                      track.hasEffnetVec ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground",
+                    )}>
+                      EffNet {track.hasEffnetVec ? "✓" : "—"}
+                    </span>
+                    <span className={cn(
+                      "rounded px-1.5 py-0.5 font-mono",
+                      track.hasClapVec ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground",
+                    )}>
+                      CLAP {track.hasClapVec ? "✓" : "—"}
+                    </span>
+                    {track.previewUrl ? (
+                      <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">Preview saved</span>
+                    ) : (
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">No preview</span>
+                    )}
+                    {track.spotifyLiked && <span className="rounded bg-accent px-1.5 py-0.5 text-primary">Liked</span>}
+                  </div>
                   <details>
-                    <summary className="flex min-h-11 w-fit items-center gap-1.5 text-xs text-muted-foreground">
+                    <summary className="flex min-h-10 w-fit items-center gap-1.5 text-xs text-muted-foreground">
                       <ChevronDown size={14} aria-hidden />Track details
                     </summary>
                     <div className="grid grid-cols-2 gap-2 pb-2">
@@ -233,10 +285,33 @@ export function TracklistField({ items, lock, onAdd, onEdit, onHighlight, onRemo
                           onChange={(event) => onEdit(track.key, { previewUrl: event.target.value || null })}
                         />
                       </Field>
+                      <div className="col-span-2 space-y-1 rounded border border-border bg-muted/20 p-2 text-[11px] text-muted-foreground">
+                        <div className="flex flex-wrap gap-x-4 gap-y-1">
+                          <span>Deezer rank: <strong className="text-foreground">{track.deezerRank ?? "—"}</strong></span>
+                          <span>Last.fm listeners: <strong className="text-foreground">{track.lastfmListeners ?? "—"}</strong></span>
+                          <span>Last.fm plays: <strong className="text-foreground">{track.lastfmPlaycount ?? "—"}</strong></span>
+                        </div>
+                        {hasVectors && (
+                          <div className="space-y-0.5 font-mono break-all">
+                            {track.effnetVecPreview && <div><strong className="text-foreground">EffNet:</strong> {track.effnetVecPreview}…</div>}
+                            {track.clapVecPreview && <div><strong className="text-foreground">CLAP:</strong> {track.clapVecPreview}…</div>}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </details>
                 </div>
                 <div className="flex">
+                  {track.previewUrl && (
+                    <Button
+                      type="button" variant="ghost" size="icon" aria-pressed={isPlaying}
+                      aria-label={`${isPlaying ? "Pause" : "Play"} preview for ${label}`}
+                      className={cn("size-11", isPlaying && "text-primary")}
+                      onClick={() => togglePreview(track)}
+                    >
+                      {isPlaying ? <Pause aria-hidden /> : <Play aria-hidden />}
+                    </Button>
+                  )}
                   <Button
                     type="button" variant="ghost" size="icon" aria-pressed={track.highlight}
                     aria-label={`Highlight ${label}`} className="size-11"

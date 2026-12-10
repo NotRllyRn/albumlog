@@ -4,11 +4,15 @@ import { albumProviderFields, isProviderFieldLocked } from "@/lib/field-locks";
 
 export const emptyAlbum: AlbumDetail = {
   id: "", title: "", slug: "", sortTitle: null, releaseType: "album", status: "listen_to",
-  releaseDate: null, releaseYear: null, explicit: false, totalTracks: null, lengthMs: null,
-  coverUrl: null, coverPath: null, spotifyId: null, spotifyUrl: null, lastfmUrl: null, lastfmPlaycount: null, mbid: null,
-  discogsId: null, appleMusicId: null, rating: null, favorite: false, notes: null, reviewBody: null,
-  unreleased: false, hidden: false, lockedFields: {}, listenCount: 0, audioSourceUrl: null,
-  artists: [], genres: [], tracks: [],
+  releaseDate: null, releaseYear: null, explicit: false, totalTracks: null, lengthMs: null, avgTrackMs: null,
+  coverUrl: null, coverPath: null, spotifyId: null, spotifyUrl: null, lastfmUrl: null,
+  lastfmListeners: null, lastfmPlaycount: null, deezerFans: null, mbid: null,
+  discogsId: null, appleMusicId: null, wpPostId: null, rating: null, favorite: false, notes: null, reviewBody: null,
+  unreleased: false, hidden: false, lockedFields: {}, providerMeta: {}, listenCount: 0,
+  firstListenedAt: null, lastListenedAt: null, emptyDiscoveryFetchedAt: null, createdAt: "", updatedAt: "",
+  hasMetadataVec: false, hasEffnetVec: false, hasClapVec: false, hasMertVec: false,
+  metadataVecPreview: null, effnetVecPreview: null, clapVecPreview: null, mertVecPreview: null,
+  audioSourceUrl: null, artists: [], genres: [], tracks: [], jobs: [],
 };
 
 export const providerLabels = {

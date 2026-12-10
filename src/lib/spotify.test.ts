@@ -245,6 +245,21 @@ describe("Spotify requests", () => {
     ]);
   });
 
+  it("checks whether an album is in the Spotify library with /me/library/contains fallback", async () => {
+    const { request, spotify } = setup();
+    const id = "7oaL3NSaRM2b2shvafGB1w";
+    request.mockResolvedValueOnce(Response.json([true]));
+    expect(await spotify.containsSavedAlbum(id)).toBe(true);
+    request.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    request.mockResolvedValueOnce(Response.json([false]));
+    expect(await spotify.containsSavedAlbum(id)).toBe(false);
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [`https://api.spotify.com/v1/me/albums/contains?ids=${id}`, "GET"],
+      [`https://api.spotify.com/v1/me/albums/contains?ids=${id}`, "GET"],
+      [`https://api.spotify.com/v1/me/library/contains?uris=spotify%3Aalbum%3A${id}`, "GET"],
+    ]);
+  });
+
   it("rejects malformed and multiple Spotify album IDs before performing any library request", async () => {
     const { request, store, spotify } = setup();
     const id = "7oaL3NSaRM2b2shvafGB1w";
