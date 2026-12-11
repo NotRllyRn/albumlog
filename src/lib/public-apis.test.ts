@@ -486,7 +486,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
       isPlaying: true, isAlbumListening: false, contextType: null, shuffleState: false,
       updatedAt: updatedAt.toISOString(), track: {
         type: "track", title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: "ok-computer",
-        coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
+        spotifyAlbumId: null, coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
         spotifyUrl: "https://open.spotify.com/track/track-1", previewUrl: "https://example.test/preview.mp3",
         positionMs: 15_000, durationMs: 240_000,
       },
@@ -496,7 +496,7 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
       const payload = await (await nowPlaying()).json();
       expect(payload.track).toEqual({
         type: "track", title: "Airbag", artistName: "Radiohead", albumTitle: "OK Computer", albumSlug: null,
-        coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
+        spotifyAlbumId: null, coverUrl: "/api/media/ok-computer.jpg", spotifyTrackId: "track-1",
         spotifyUrl: "https://open.spotify.com/track/track-1", previewUrl: "https://example.test/preview.mp3",
         positionMs: 15_000, durationMs: 240_000,
       });

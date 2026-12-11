@@ -422,7 +422,7 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
     const fetch = vi.fn(async (spotifyId: string) => spotifyId === changed.spotifyId ? replacement :
       spotifyId === unchanged.spotifyId ? original : null);
     const first = await checkArtistArtworkUpdates(db, fetch);
-    expect(first).toEqual({ checked: 3, queued: 1, skippedLocked: 1, failed: 0 });
+    expect(first).toEqual({ checked: 3, queued: 1, autoApproved: 0, skippedLocked: 1, failed: 0 });
     expect(fetch).not.toHaveBeenCalledWith(locked.spotifyId);
 
     const [artist] = await db.select().from(artists).where(eq(artists.id, changed.id));
@@ -435,7 +435,7 @@ describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {
     expect(completed).toEqual(expect.arrayContaining([expect.objectContaining({ payload: first, updatedAt: expect.any(Date) })]));
 
     const second = await checkArtistArtworkUpdates(db, fetch, { artistId: changed.id });
-    expect(second).toEqual({ checked: 1, queued: 0, skippedLocked: 0, failed: 0 });
+    expect(second).toEqual({ checked: 1, queued: 0, autoApproved: 0, skippedLocked: 0, failed: 0 });
     const [same] = await db.select().from(artists).where(eq(artists.id, changed.id));
     expect(same.pendingImageDetectedAt).toEqual(artist.pendingImageDetectedAt);
   });

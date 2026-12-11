@@ -301,7 +301,7 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     });
 
     expect(await observe({ ...current(autoplay, 1, 500), context: staleContext ? previous.context : null }, elapsed))
-      .toEqual({ isPlaying: true, completedListens });
+      .toEqual({ isPlaying: true, completedListens, remainingMs: 239_500 });
     expect(await albumRow(album.id)).toMatchObject({ listenCount: completedListens });
     expect(await db.select().from(listenEvents)).toMatchObject(completedListens ? [
       { albumId: tracked.id, tracksPlayed: album.total_tracks, totalTracks: album.total_tracks },
@@ -342,7 +342,7 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
     album.tracks[0].artists = album.artists;
     servePlayback(album);
 
-    expect(await observe(current(album, 1, 2_000_000))).toEqual({ isPlaying: true, completedListens: 0 });
+    expect(await observe(current(album, 1, 2_000_000))).toEqual({ isPlaying: true, completedListens: 0, remainingMs: null });
     expect(await db.select().from(albums)).toEqual([]);
     expect(await db.select().from(playbackState)).toMatchObject([{
       positionMs: null, trackSpotifyId: "nul-album-track-1",
@@ -662,14 +662,18 @@ describe.skipIf(!dbUrl)("Spotify tracking with PostgreSQL and mocked HTTP", () =
   });
 
   it("stores active non-catalog playback and goes idle on 204", async () => {
-    const local = makeAlbum("local");
-    const { item } = current(local, 1, 75_000);
+    const casual = makeAlbum("casual-live");
+    const { item } = current(casual, 1, 75_000);
     if (item?.type !== "track") throw new Error("Expected a track fixture");
-    servePlayback(local);
-    await observe({ is_playing: true, progress_ms: 75_000, item: { ...item, is_local: true } });
+    servePlayback(casual);
+    await observe({ is_playing: true, progress_ms: 75_000, context: null, item });
     expect(await db.$count(albums)).toBe(0);
     expect(await db.select().from(appSettings).where(eq(appSettings.key, "live_playback"))).toMatchObject([{
       value: { albumId: null, trackTitle: "Track 1", artistName: artist.name, isPlaying: true },
+    }]);
+    await observe({ is_playing: true, progress_ms: 80_000, item: { ...item, is_local: true } });
+    expect(await db.select().from(appSettings).where(eq(appSettings.key, "live_playback"))).toMatchObject([{
+      value: { albumId: null, trackTitle: null, artistName: null, isPlaying: false },
     }]);
     await observe(null);
     expect(await db.select().from(playbackState)).toMatchObject([{

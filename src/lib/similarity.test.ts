@@ -279,10 +279,13 @@ describe.skipIf(!databaseUrl)("similarity with PostgreSQL", () => {
     vi.stubEnv("EMBEDDER_URL", "");
     const fetchText = vi.fn();
     vi.stubGlobal("fetch", fetchText);
-    for (const query of ["Coper Rooms", "Silver Brnch", "Desert Jaz"]) {
+    for (const query of ["Coper Rooms", "Desert Jaz"]) {
       const result = await searchByClapVibe(db, query, { limit: 1 });
       expect(result).toMatchObject({ fallback: true, matches: [{ id: unembedded }] });
     }
+    const artistResult = await searchByClapVibe(db, "Silver Brnch", { limit: 2 });
+    expect(artistResult.fallback).toBe(true);
+    expect(artistResult.matches.map(({ id }) => id).sort()).toEqual([unembedded, metadataOnly].sort());
     expect(fetchText).not.toHaveBeenCalled();
   });
 

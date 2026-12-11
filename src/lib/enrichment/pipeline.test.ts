@@ -224,7 +224,7 @@ describe.skipIf(!testDatabaseUrl)("album enrichment and discovery with PostgreSQ
     });
     const result = await enrichAlbum(db, album.id);
     expect(result.providersUsed).toEqual(["lastfm", "musicbrainz"]);
-    expect(result.appliedFields).toEqual(["lastfmUrl", "mbid"]);
+    expect(result.appliedFields).toEqual(["lastfmUrl", "mbid", "originalReleaseYear"]);
     expect(result.skippedLockedFields).toEqual(expect.arrayContaining([
       "releaseDate", "releaseYear", "releaseType", "coverUrl", "genres", "lastfmPlaycount",
     ]));
