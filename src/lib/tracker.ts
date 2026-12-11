@@ -576,7 +576,9 @@ export async function pollSpotifyPlayback(
       console.error("Spotify listen notification failed");
     }
   }
-  return { isPlaying: live.isPlaying, completedListens };
+  const remainingMs = live.isPlaying && live.durationMs != null && live.positionMs != null
+    ? Math.max(0, live.durationMs - live.positionMs) : null;
+  return { isPlaying: live.isPlaying, completedListens, remainingMs };
 }
 
 export async function overrideStartTracking(

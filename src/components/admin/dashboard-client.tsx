@@ -326,6 +326,17 @@ function CurrentlyPlayingCard({ nowPlaying, disabled, onStartTracking, onPublish
   onStartTracking: () => void;
   onPublish: () => void;
 }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const polledAtMs = nowPlaying.lastPolledAt ? Date.parse(nowPlaying.lastPolledAt) : NaN;
+  const elapsedMs = Number.isFinite(polledAtMs) ? Math.max(0, nowMs - polledAtMs) : 0;
+  const livePositionMs = nowPlaying.positionMs != null
+    ? Math.min(nowPlaying.durationMs ?? Infinity, nowPlaying.positionMs + elapsedMs)
+    : null;
   const skipReason = nowPlaying.shuffleState
     ? "shuffle on"
     : nowPlaying.albumType === "single"
@@ -334,8 +345,8 @@ function CurrentlyPlayingCard({ nowPlaying, disabled, onStartTracking, onPublish
         ? nowPlaying.contextType
         : "non-album context";
   const canPublish = nowPlaying.albumStatus !== "pending_review" && nowPlaying.albumStatus !== "reviewed";
-  const pct = nowPlaying.durationMs && nowPlaying.positionMs != null
-    ? Math.min(100, Math.round((nowPlaying.positionMs / nowPlaying.durationMs) * 100))
+  const pct = nowPlaying.durationMs && livePositionMs != null
+    ? Math.min(100, Math.round((livePositionMs / nowPlaying.durationMs) * 100))
     : 0;
 
   return (
@@ -359,7 +370,7 @@ function CurrentlyPlayingCard({ nowPlaying, disabled, onStartTracking, onPublish
               )}
               {nowPlaying.durationMs != null && (
                 <span className="font-mono tabular-nums text-muted-foreground">
-                  {formatDuration(nowPlaying.positionMs)} / {formatDuration(nowPlaying.durationMs)}
+                  {formatDuration(livePositionMs)} / {formatDuration(nowPlaying.durationMs)}
                 </span>
               )}
             </div>
@@ -539,12 +550,35 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
+  const nowPlaying = data.nowPlaying;
   useEffect(() => {
-    const interval = window.setInterval(() => {
+    const computeDelayMs = () => {
+      if (!nowPlaying?.isPlaying) return 15_000;
+      if (nowPlaying.durationMs != null && nowPlaying.positionMs != null) {
+        const polledAt = nowPlaying.lastPolledAt ? Date.parse(nowPlaying.lastPolledAt) : Date.now();
+        const elapsed = Number.isFinite(polledAt) ? Math.max(0, Date.now() - polledAt) : 0;
+        const remaining = Math.max(0, nowPlaying.durationMs - (nowPlaying.positionMs + elapsed));
+        return Math.min(10_000, Math.max(3_000, remaining + 1_500));
+      }
+      return 10_000;
+    };
+    let timer = 0;
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        if (!busy && document.visibilityState === "visible") router.refresh();
+        schedule();
+      }, computeDelayMs());
+    };
+    schedule();
+    const onVisibility = () => {
       if (!busy && document.visibilityState === "visible") router.refresh();
-    }, 20_000);
-    return () => window.clearInterval(interval);
-  }, [busy, router]);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [busy, data, nowPlaying, router]);
 
   async function decide(path: string, successMessage: string, body?: object) {
     if (busy || refreshing) return;

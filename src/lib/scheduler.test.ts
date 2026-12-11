@@ -6,6 +6,7 @@ import { queueMissingMetadataVectors, runCatalogJobs } from "./catalog-jobs";
 import { runDailyArtistArtworkCheck } from "./enrichment/artist-artwork";
 import { refreshCanonicalGenres } from "./enrichment/canonical-genres";
 import { getAlbumGraphJson, refreshAlbumSimilarityGraph } from "./similarity";
+import { nextSpotifyPollIntervalMs } from "./scheduler";
 import { pollSpotifyPlayback, runDailySpotifyLibrarySync, runManualSpotifyLibrarySync } from "./tracker";
 
 vi.mock("@/db", () => ({ getDatabase: () => ({ db: {} }) }));
@@ -62,4 +63,12 @@ it("checks Spotify library sync at startup and hourly", async () => {
   await vi.advanceTimersByTimeAsync(1);
   expect(runDailySpotifyLibrarySync).toHaveBeenCalledTimes(2);
   expect(runManualSpotifyLibrarySync).not.toHaveBeenCalled();
+});
+
+it("computes adaptive Spotify poll intervals from playback state and remaining time", () => {
+  expect(nextSpotifyPollIntervalMs({ isPlaying: false, remainingMs: null })).toBe(30_000);
+  expect(nextSpotifyPollIntervalMs({ isPlaying: true, remainingMs: 120_000 })).toBe(10_000);
+  expect(nextSpotifyPollIntervalMs({ isPlaying: true, remainingMs: 4_000 })).toBe(5_500);
+  expect(nextSpotifyPollIntervalMs({ isPlaying: true, remainingMs: 200 })).toBe(2_500);
+  expect(nextSpotifyPollIntervalMs({ isPlaying: true, remainingMs: null })).toBe(10_000);
 });

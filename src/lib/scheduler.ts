@@ -11,16 +11,52 @@ import { pollSpotifyPlayback, runDailySpotifyLibrarySync, runManualSpotifyLibrar
 const scheduler = globalThis as typeof globalThis & {
   albumlogSchedulerStarted?: boolean;
   albumlogSpotifyPoll?: ReturnType<typeof pollSpotifyPlayback>;
+  albumlogSpotifyLastPolledAt?: number;
   albumlogSpotifySync?: ReturnType<typeof runManualSpotifyLibrarySync>;
   albumlogSpotifyLibraryQueue?: Promise<void>;
 };
 
+const activePollIntervalMs = 10_000;
+const idlePollIntervalMs = 30_000;
+const minPollIntervalMs = 2_500;
+const trackEndGraceMs = 1_500;
+
+export function nextSpotifyPollIntervalMs(result?: { isPlaying?: boolean; remainingMs?: number | null } | null) {
+  if (!result?.isPlaying) return idlePollIntervalMs;
+  if (typeof result.remainingMs === "number" && Number.isFinite(result.remainingMs)) {
+    return Math.min(activePollIntervalMs, Math.max(minPollIntervalMs, result.remainingMs + trackEndGraceMs));
+  }
+  return activePollIntervalMs;
+}
+
 export function runSpotifyPoll() {
   if (!scheduler.albumlogSpotifyPoll) {
     scheduler.albumlogSpotifyPoll = pollSpotifyPlayback(getDatabase().db, getSpotifyClient(), notifyAlbumPendingReview)
-      .finally(() => { scheduler.albumlogSpotifyPoll = undefined; });
+      .finally(() => {
+        scheduler.albumlogSpotifyLastPolledAt = Date.now();
+        scheduler.albumlogSpotifyPoll = undefined;
+      });
   }
   return scheduler.albumlogSpotifyPoll;
+}
+
+export async function refreshSpotifyPlaybackIfStale(maxAgeMs = 5_000) {
+  if (process.env.SPOTIFY_POLLING_ENABLED !== "true") return;
+  if (Date.now() - (scheduler.albumlogSpotifyLastPolledAt ?? 0) < maxAgeMs) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      runSpotifyPoll(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 1_500);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {
+    // Best-effort on-demand refresh; the background loop handles retries/logging.
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 // Keep library mutations out of the middle of an offset-based sync.
@@ -42,12 +78,13 @@ export function runSpotifyLikedTracksSync(options?: { forceFull?: boolean }) {
   return syncLikedTracks(getDatabase().db, getSpotifyClient(), options);
 }
 
-function startLoop(label: string, run: () => Promise<unknown>, interval: number) {
+function startLoop<T>(label: string, run: () => Promise<T>, interval: number | ((result: T) => number)) {
   async function tick() {
     const startedAt = Date.now();
-    let nextRun = startedAt + interval;
+    let nextRun = startedAt + (typeof interval === "number" ? interval : idlePollIntervalMs);
     try {
-      await run();
+      const result = await run();
+      if (typeof interval === "function") nextRun = Date.now() + interval(result);
     } catch (error) {
       if (isSpotifyError(error) && error.retryAt) nextRun = Math.max(nextRun, error.retryAt);
       console.error(`${label} failed`, isSpotifyError(error) ? error.message : "Unexpected error");
@@ -72,7 +109,7 @@ export function startScheduler() {
   startLoop("Artist artwork check", () => runDailyArtistArtworkCheck(getDatabase().db), 15 * 60_000);
   startLoop("MusicBrainz genre refresh", () => refreshCanonicalGenres(getDatabase().db), 60 * 60_000);
   if (process.env.SPOTIFY_POLLING_ENABLED === "true") {
-    startLoop("Spotify playback poll", runSpotifyPoll, 30_000);
+    startLoop("Spotify playback poll", runSpotifyPoll, nextSpotifyPollIntervalMs);
     startLoop("Spotify library sync", () => runWithSpotifyLibrary((spotify) =>
       runDailySpotifyLibrarySync(getDatabase().db, spotify)), 60 * 60_000);
     startLoop("Spotify liked tracks sync", runSpotifyLikedTracksSync, 15 * 60_000);
