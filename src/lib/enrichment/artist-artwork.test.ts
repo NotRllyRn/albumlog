@@ -99,7 +99,7 @@ it("leaves same-name album credits unresolved even when Spotify search returns o
   expect(spotify.searchArtists).not.toHaveBeenCalled();
 });
 
-const testDatabaseUrl = process.env.ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL;
+const testDatabaseUrl = process.env.ALBUMLOG_TEST_ARTWORK_DATABASE_URL ?? process.env.ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL;
 const cursorKey = "artist_artwork_scan_cursor";
 const scheduledCheck = and(eq(jobs.type, "check_artist_artwork"), sql`${jobs.payload}->'scheduled' = 'true'::jsonb`);
 describe.skipIf(!testDatabaseUrl)("artwork review with PostgreSQL", () => {

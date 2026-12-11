@@ -9,6 +9,7 @@ const suiteDatabases = [
   ["ALBUMLOG_TEST_CMS_DATABASE_URL", "albumlog_test_cms"],
   ["ALBUMLOG_TEST_CONTENT_DATABASE_URL", "albumlog_test_content"],
   ["ALBUMLOG_TEST_DUPLICATES_DATABASE_URL", "albumlog_test_duplicates"],
+  ["ALBUMLOG_TEST_ARTWORK_DATABASE_URL", "albumlog_test_artwork"],
   ["ALBUMLOG_TEST_ENRICHMENT_DATABASE_URL", "albumlog_test_enrichment"],
   ["ALBUMLOG_TEST_LEGACY_DATABASE_URL", "albumlog_test_legacy"],
   ["ALBUMLOG_TEST_LIKED_TRACKS_DATABASE_URL", "albumlog_test_liked_tracks"],
@@ -47,6 +48,8 @@ async function prepareDatabases(baseUrl: string) {
   await Promise.all(suiteDatabases.map(async ([, dbName]) => {
     const pool = new Pool({ connectionString: withDatabase(baseUrl, dbName) });
     try {
+      await pool.query("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;");
+      await pool.query("DROP SCHEMA IF EXISTS drizzle CASCADE;");
       await migrate(drizzle(pool), { migrationsFolder: "./drizzle" });
     } finally {
       await pool.end();

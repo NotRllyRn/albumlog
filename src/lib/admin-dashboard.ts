@@ -312,9 +312,6 @@ export async function getDashboardData() {
     }).from(sql`(values (1)) as totals(n)`),
     db.select({
       total: sql<number>`count(*)::int`,
-      withStoredPreviews: sql<number>`count(*) filter (where exists (
-        select 1 from ${tracks} t where t.album_id = ${albums.id} and t.preview_url like '/api/previews/%'
-      ))::int`,
       withAudioVecs: sql<number>`count(*) filter (where ${albums.effnetVec} is not null and ${albums.clapVec} is not null)::int`,
       withAudioFeatures: sql<number>`count(*) filter (where ${albums.audioFeatures} is not null)::int`,
       withLabelOrYear: sql<number>`count(*) filter (where ${albums.originalReleaseYear} is not null or ${albums.recordLabel} is not null)::int`,
@@ -323,6 +320,7 @@ export async function getDashboardData() {
     db.select({
       total: sql<number>`count(*)::int`,
       withStoredPreview: sql<number>`count(*) filter (where ${tracks.previewUrl} like '/api/previews/%')::int`,
+      albumsWithStoredPreviews: sql<number>`count(distinct ${tracks.albumId}) filter (where ${tracks.previewUrl} like '/api/previews/%')::int`,
       withAudioVecs: sql<number>`count(*) filter (where ${tracks.effnetVec} is not null and ${tracks.clapVec} is not null)::int`,
       withAudioFeatures: sql<number>`count(*) filter (where ${tracks.audioFeatures} is not null)::int`,
     }).from(tracks).innerJoin(albums, eq(tracks.albumId, albums.id)).where(eq(albums.hidden, false)),
@@ -430,11 +428,19 @@ export async function getDashboardData() {
     backfills,
     nowPlaying,
     coverage: {
-      albums: albumCoverageRow ?? {
-        total: 0, withStoredPreviews: 0, withAudioVecs: 0, withAudioFeatures: 0, withLabelOrYear: 0, withMetadataVec: 0,
+      albums: {
+        total: albumCoverageRow?.total ?? 0,
+        withStoredPreviews: trackCoverageRow?.albumsWithStoredPreviews ?? 0,
+        withAudioVecs: albumCoverageRow?.withAudioVecs ?? 0,
+        withAudioFeatures: albumCoverageRow?.withAudioFeatures ?? 0,
+        withLabelOrYear: albumCoverageRow?.withLabelOrYear ?? 0,
+        withMetadataVec: albumCoverageRow?.withMetadataVec ?? 0,
       },
-      tracks: trackCoverageRow ?? {
-        total: 0, withStoredPreview: 0, withAudioVecs: 0, withAudioFeatures: 0,
+      tracks: {
+        total: trackCoverageRow?.total ?? 0,
+        withStoredPreview: trackCoverageRow?.withStoredPreview ?? 0,
+        withAudioVecs: trackCoverageRow?.withAudioVecs ?? 0,
+        withAudioFeatures: trackCoverageRow?.withAudioFeatures ?? 0,
       },
     },
     counts: {
