@@ -274,17 +274,30 @@ function playbackPosition(playback: SpotifyPlayback | null) {
     ? progress : null;
 }
 
+export const trackingOverrideKey = "spotify_tracking_override";
+const trackingOverrideTtlMs = 6 * 3_600_000;
+
 export function qualifiesForAlbumTracking(
   playback: SpotifyPlayback | null,
+  overrideSpotifyAlbumId?: string | null,
 ): playback is SpotifyPlayback & { item: AlbumPlaybackTrack & { id: string; album: SpotifyAlbumSummary } } {
   const item = playback?.item;
-  return playback?.is_playing === true &&
-    item?.type === "track" && !item.is_local && Boolean(stripNul(item.id)) && Boolean(stripNul(item.album?.id)) &&
-    (item.album.album_type === "album" || item.album.album_type === "compilation") &&
-    item.album.total_tracks != null && playback.shuffle_state === false &&
+  if (
+    playback?.is_playing !== true ||
+    item?.type !== "track" || item.is_local ||
+    !stripNul(item.id) || !stripNul(item.album?.id) ||
+    item.album.total_tracks == null ||
+    (playback.progress_ms != null && playbackPosition(playback) === null)
+  ) {
+    return false;
+  }
+  if (overrideSpotifyAlbumId && stripNul(item.album.id) === overrideSpotifyAlbumId) {
+    return true;
+  }
+  return (item.album.album_type === "album" || item.album.album_type === "compilation") &&
+    playback.shuffle_state === false &&
     playback.context?.type === "album" &&
-    playback.context.uri === (item.album.uri ?? `spotify:album:${item.album.id}`) &&
-    (playback.progress_ms == null || playbackPosition(playback) !== null);
+    playback.context.uri === (item.album.uri ?? `spotify:album:${item.album.id}`);
 }
 
 async function completedAlbumTail(readTracks: ReadPlaybackTracks, previous: PlaybackCursor, elapsed: number, positionMs: number) {
@@ -306,14 +319,19 @@ async function completedAlbumTail(readTracks: ReadPlaybackTracks, previous: Play
   return [{ ...previous, positionMs: previous.durationMs }, ...completedCatalogTracks(trailing, previous)];
 }
 
-function liveDetails(playback: SpotifyPlayback | null) {
+function liveDetails(playback: SpotifyPlayback | null, overrideSpotifyAlbumId?: string | null) {
   const rawItem = playback?.item;
   const suppressed = Boolean(playback?.device?.is_private_session) || (rawItem?.type === "track" && Boolean(rawItem.is_local));
   const item = suppressed ? null : rawItem;
   const isTrack = item?.type === "track";
+  const spotifyAlbumId = stripNul(isTrack ? item.album?.id : null);
+  const overridden = Boolean(!suppressed && overrideSpotifyAlbumId && spotifyAlbumId === overrideSpotifyAlbumId);
   return {
     isPlaying: Boolean(playback?.is_playing && item),
-    isAlbumListening: suppressed ? false : qualifiesForAlbumTracking(playback),
+    isAlbumListening: suppressed ? false : qualifiesForAlbumTracking(playback, overrideSpotifyAlbumId),
+    overridden,
+    spotifyAlbumId,
+    albumType: isTrack ? (item.album?.album_type ?? null) : null,
     contextType: stripNul(playback?.context?.type),
     shuffleState: Boolean(playback?.shuffle_state),
     itemType: item?.type ?? null,
@@ -366,6 +384,14 @@ async function preloadAlternateTracks(
   }
 }
 
+async function readActiveTrackingOverride(db: Database | Transaction, nowMs: number): Promise<string | null> {
+  const [row] = await db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, trackingOverrideKey));
+  const value = row?.value as { spotifyAlbumId?: unknown; expiresAt?: unknown } | undefined;
+  if (!value || typeof value.spotifyAlbumId !== "string" || !value.spotifyAlbumId) return null;
+  if (typeof value.expiresAt === "string" && Date.parse(value.expiresAt) <= nowMs) return null;
+  return value.spotifyAlbumId;
+}
+
 export async function pollSpotifyPlayback(
   db: Database,
   spotify: PollSpotify,
@@ -374,9 +400,10 @@ export async function pollSpotifyPlayback(
   const playback = await spotify.getCurrentlyPlaying();
   const polledAt = Date.now();
   const now = new Date(polledAt);
-  const live = liveDetails(playback);
+  const overrideSpotifyAlbumId = await readActiveTrackingOverride(db, polledAt);
+  const live = liveDetails(playback, overrideSpotifyAlbumId);
   const item = playback?.item;
-  const track = qualifiesForAlbumTracking(playback) ? playback.item : null;
+  const track = qualifiesForAlbumTracking(playback, overrideSpotifyAlbumId) ? playback.item : null;
   const sourceAlbumId = stripNul(item?.type === "track" ? item.album?.id : null);
   const alternate = await preloadAlternateTracks(db, spotify, track, live, polledAt);
 
@@ -536,6 +563,9 @@ export async function pollSpotifyPlayback(
     await tx.insert(appSettings).values({ key: livePlaybackKey, value }).onConflictDoUpdate({
       target: appSettings.key, set: { value, updatedAt: now },
     });
+    if (completedListens > 0 && overrideSpotifyAlbumId && sourceAlbumId === overrideSpotifyAlbumId) {
+      await tx.delete(appSettings).where(eq(appSettings.key, trackingOverrideKey));
+    }
     return { notices, completedListens };
   });
 
@@ -547,6 +577,104 @@ export async function pollSpotifyPlayback(
     }
   }
   return { isPlaying: live.isPlaying, completedListens };
+}
+
+export async function overrideStartTracking(
+  db: Database,
+  spotify: PollSpotify,
+  notifier: Notifier,
+): Promise<{ albumId: string | null; title: string; spotifyAlbumId: string }> {
+  const playback = await spotify.getCurrentlyPlaying();
+  const item = playback?.item;
+  const spotifyAlbumId = item?.type === "track" && !item.is_local ? stripNul(item.album?.id) : null;
+  if (!playback?.is_playing || item?.type !== "track" || !spotifyAlbumId) {
+    throw new SpotifyError("No eligible Spotify track is currently playing.", 409);
+  }
+  const now = new Date();
+  const value = {
+    spotifyAlbumId,
+    expiresAt: new Date(now.getTime() + trackingOverrideTtlMs).toISOString(),
+  };
+  await db.insert(appSettings).values({ key: trackingOverrideKey, value, updatedAt: now }).onConflictDoUpdate({
+    target: appSettings.key,
+    set: { value, updatedAt: now },
+  });
+  await pollSpotifyPlayback(db, spotify, notifier);
+  const [stored] = await db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, livePlaybackKey));
+  const albumId = (stored?.value as { albumId?: string | null } | undefined)?.albumId ?? null;
+  return { albumId, title: stripNul(item.album.name) || "Album", spotifyAlbumId };
+}
+
+export async function overridePublishCurrent(
+  db: Database,
+  spotify: PollSpotify,
+  notifier: Notifier,
+): Promise<{ albumId: string; title: string; alreadyPublished: boolean }> {
+  const playback = await spotify.getCurrentlyPlaying();
+  const item = playback?.item;
+  const spotifyAlbumId = item?.type === "track" && !item.is_local ? stripNul(item.album?.id) : null;
+  if (!playback?.is_playing || item?.type !== "track" || !spotifyAlbumId) {
+    throw new SpotifyError("No eligible Spotify track is currently playing.", 409);
+  }
+  const now = new Date();
+  const result = await db.transaction(async (tx) => {
+    await lockSpotifyCatalog(tx);
+    const aliases = await getMergedSpotifyAlbumAliases(tx);
+    let album = await findAlbum(tx, spotifyAlbumId, aliases.get(spotifyAlbumId), {
+      title: item.album.name,
+      credits: spotifyAlbumCredits(item.album.artists ?? []),
+    });
+    if (!album) {
+      album = (await importSpotifyAlbum(tx, {
+        ...item.album,
+        id: spotifyAlbumId,
+        album_type: item.album.album_type ?? "album",
+        total_tracks: item.album.total_tracks ?? 1,
+      })).album;
+    }
+    const alreadyPublished = album.status !== "listen_to" && album.status !== "in_progress";
+    if (alreadyPublished) {
+      return { albumId: album.id, title: album.title, alreadyPublished: true, notice: null };
+    }
+    const [updated] = await tx.update(albums).set({
+      status: "pending_review",
+      listenCount: sql`${albums.listenCount} + 1`,
+      firstListenedAt: sql`coalesce(${albums.firstListenedAt}, ${now.toISOString()}::timestamptz)`,
+      lastListenedAt: now,
+      updatedAt: now,
+    }).where(eq(albums.id, album.id)).returning({ coverUrl: albums.coverUrl });
+
+    await tx.insert(listenEvents).values({
+      albumId: album.id,
+      source: "manual",
+      listenedAt: now,
+      tracksPlayed: null,
+      totalTracks: album.totalTracks ?? item.album.total_tracks ?? null,
+      completionRatio: null,
+    });
+    await tx.delete(inProgressTracks).where(eq(inProgressTracks.albumId, album.id));
+    await tx.delete(appSettings).where(eq(appSettings.key, trackingOverrideKey));
+    const credits = await albumCredits(tx, album.id);
+    return {
+      albumId: album.id,
+      title: album.title,
+      alreadyPublished: false,
+      notice: {
+        albumId: album.id,
+        title: album.title,
+        coverUrl: updated?.coverUrl ?? null,
+        artistName: credits.map(({ name }) => name).join(", "),
+      },
+    };
+  });
+  if (result.notice) {
+    try {
+      await notifier(result.notice);
+    } catch {
+      console.error("Spotify listen notification failed");
+    }
+  }
+  return { albumId: result.albumId, title: result.title, alreadyPublished: result.alreadyPublished };
 }
 
 export async function syncSavedLibrary(db: Database, spotify: Pick<SpotifyClient, "getSavedAlbums">) {

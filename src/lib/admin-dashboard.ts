@@ -370,6 +370,33 @@ export async function getDashboardData() {
     jobsByType[row.type][row.status] = row.count;
   }
   const backfills = parseBackfillStatuses(backfillRows);
+  const rawLive = livePlayback?.value && typeof livePlayback.value === "object"
+    ? (livePlayback.value as Record<string, unknown>) : null;
+  const liveAlbumId = typeof rawLive?.albumId === "string" && isRecordId(rawLive.albumId) ? rawLive.albumId : null;
+  const [liveAlbumRow] = liveAlbumId
+    ? await db.select({ status: albums.status, coverPath: albums.coverPath }).from(albums).where(eq(albums.id, liveAlbumId))
+    : [];
+  const nowPlaying = rawLive && rawLive.isPlaying === true && rawLive.itemType === "track"
+    ? {
+      isPlaying: true,
+      isAlbumListening: rawLive.isAlbumListening === true,
+      overridden: rawLive.overridden === true,
+      albumId: liveAlbumId,
+      albumStatus: liveAlbumRow?.status ?? null,
+      spotifyAlbumId: typeof rawLive.spotifyAlbumId === "string" ? rawLive.spotifyAlbumId : null,
+      albumType: typeof rawLive.albumType === "string" ? rawLive.albumType : null,
+      albumTitle: typeof rawLive.albumTitle === "string" ? rawLive.albumTitle : null,
+      artistName: typeof rawLive.artistName === "string" ? rawLive.artistName : null,
+      trackTitle: typeof rawLive.trackTitle === "string" ? rawLive.trackTitle : null,
+      coverPath: liveAlbumRow?.coverPath ?? null,
+      coverUrl: typeof rawLive.coverUrl === "string" ? rawLive.coverUrl : null,
+      contextType: typeof rawLive.contextType === "string" ? rawLive.contextType : null,
+      shuffleState: rawLive.shuffleState === true,
+      positionMs: typeof rawLive.positionMs === "number" ? rawLive.positionMs : null,
+      durationMs: typeof rawLive.durationMs === "number" ? rawLive.durationMs : null,
+      lastPolledAt: typeof rawLive.lastPolledAt === "string" ? rawLive.lastPolledAt : null,
+    }
+    : null;
   const withTrackCount = (row: typeof albumRows[number]) => ({
     ...row,
     totalTracks: Math.max(row.totalTracks ?? 0, row.tracklistCount),
@@ -401,6 +428,7 @@ export async function getDashboardData() {
     },
     jobsByType,
     backfills,
+    nowPlaying,
     coverage: {
       albums: albumCoverageRow ?? {
         total: 0, withStoredPreviews: 0, withAudioVecs: 0, withAudioFeatures: 0, withLabelOrYear: 0, withMetadataVec: 0,

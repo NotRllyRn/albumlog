@@ -121,6 +121,17 @@ describe("album playback qualification", () => {
     expect(qualifiesForAlbumTracking({ ...playback, shuffle_state: undefined })).toBe(false);
     expect(qualifiesForAlbumTracking({ ...playback, progress_ms: 240_001 })).toBe(false);
   });
+
+  it("allows an explicit tracking override for singles, EPs, shuffle, or non-album contexts", () => {
+    const single = { ...makeAlbum("ep-1", 5), album_type: "single" as const };
+    const singlePlay = current(single, 1, 10_000);
+    expect(qualifiesForAlbumTracking(singlePlay)).toBe(false);
+    expect(qualifiesForAlbumTracking(singlePlay, "ep-1")).toBe(true);
+    expect(qualifiesForAlbumTracking({ ...singlePlay, shuffle_state: true }, "ep-1")).toBe(true);
+    expect(qualifiesForAlbumTracking({ ...singlePlay, context: { type: "playlist", uri: "spotify:playlist:mix" } }, "ep-1")).toBe(true);
+    expect(qualifiesForAlbumTracking(singlePlay, "other-album")).toBe(false);
+    expect(qualifiesForAlbumTracking({ ...singlePlay, is_playing: false }, "ep-1")).toBe(false);
+  });
 });
 
 // Use a dedicated empty, migrated database. These tests reset playback and library tables between cases.

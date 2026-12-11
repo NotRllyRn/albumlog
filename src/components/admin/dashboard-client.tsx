@@ -312,6 +312,105 @@ function PendingReviewRow({ album }: { album: PendingAlbum }) {
   );
 }
 
+function formatDuration(ms: number | null) {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "0:00";
+  const totalSeconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function CurrentlyPlayingCard({ nowPlaying, disabled, onStartTracking, onPublish }: {
+  nowPlaying: NonNullable<AdminDashboardData["nowPlaying"]>;
+  disabled: boolean;
+  onStartTracking: () => void;
+  onPublish: () => void;
+}) {
+  const skipReason = nowPlaying.shuffleState
+    ? "shuffle on"
+    : nowPlaying.albumType === "single"
+      ? "single / EP"
+      : nowPlaying.contextType && nowPlaying.contextType !== "album"
+        ? nowPlaying.contextType
+        : "non-album context";
+  const canPublish = nowPlaying.albumStatus !== "pending_review" && nowPlaying.albumStatus !== "reviewed";
+  const pct = nowPlaying.durationMs && nowPlaying.positionMs != null
+    ? Math.min(100, Math.round((nowPlaying.positionMs / nowPlaying.durationMs) * 100))
+    : 0;
+
+  return (
+    <section aria-label="Currently playing">
+      <div className={cn(panel, "flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center")}>
+        <div className="flex min-w-0 flex-1 items-start gap-3">
+          <AdminArtwork
+            url={mediaUrl(nowPlaying.coverPath) ?? nowPlaying.coverUrl}
+            className="w-14 shrink-0"
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className={cn(chip, nowPlaying.isAlbumListening ? readyChip : lockedChip)}>
+                <span aria-hidden className="size-1.5 rounded-full bg-current" />
+                {nowPlaying.isAlbumListening
+                  ? (nowPlaying.overridden ? "Tracking (override)" : "Tracking album")
+                  : `Not tracking · ${skipReason}`}
+              </span>
+              {nowPlaying.albumType && (
+                <span className={cn(chip, "font-mono uppercase")}>{nowPlaying.albumType}</span>
+              )}
+              {nowPlaying.durationMs != null && (
+                <span className="font-mono tabular-nums text-muted-foreground">
+                  {formatDuration(nowPlaying.positionMs)} / {formatDuration(nowPlaying.durationMs)}
+                </span>
+              )}
+            </div>
+            <div className="mt-1 font-semibold break-words">
+              {nowPlaying.trackTitle ?? "Unknown track"}
+            </div>
+            <div className="text-sm break-words text-muted-foreground">
+              {[nowPlaying.artistName, nowPlaying.albumTitle].filter(Boolean).join(" — ")}
+            </div>
+            {nowPlaying.durationMs != null && (
+              <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-muted">
+                <div className="h-full rounded-full bg-foreground" style={{ width: `${pct}%` }} />
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2 sm:shrink-0 sm:flex-col">
+          {!nowPlaying.isAlbumListening && (
+            <Button
+              type="button"
+              size="sm"
+              className="h-9"
+              disabled={disabled}
+              onClick={onStartTracking}
+            >
+              Start tracking
+            </Button>
+          )}
+          {canPublish && (
+            <Button
+              type="button"
+              variant={nowPlaying.isAlbumListening ? "default" : "outline"}
+              size="sm"
+              className="h-9"
+              disabled={disabled}
+              onClick={onPublish}
+            >
+              <Send aria-hidden />Publish
+            </Button>
+          )}
+          {nowPlaying.albumId && (
+            <Button type="button" variant="outline" size="sm" className="h-9" asChild>
+              <Link href={`/admin/albums/${nowPlaying.albumId}`}>Open album</Link>
+            </Button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function ListeningCard({ album, playback, disabled, publish }: {
   album: ProgressAlbum;
   playback: AdminDashboardData["jobsSummary"]["playback"];
@@ -518,6 +617,23 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
 
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,0.53fr)]">
         <div className="grid gap-7">
+          {jobsSummary.live && data.nowPlaying && (
+            <CurrentlyPlayingCard
+              nowPlaying={data.nowPlaying}
+              disabled={busy || refreshing}
+              onStartTracking={() => decide(
+                "/api/admin/spotify/track-override",
+                `Started tracking ${data.nowPlaying?.albumTitle ?? "current release"}.`,
+                { action: "start_tracking" },
+              )}
+              onPublish={() => decide(
+                "/api/admin/spotify/track-override",
+                `Moved ${data.nowPlaying?.albumTitle ?? "current release"} to Pending review.`,
+                { action: "publish" },
+              )}
+            />
+          )}
+
           <DashboardSection title="In progress" count={inProgress.length}>
             {inProgress.length ? (
               <div className="grid gap-3 sm:grid-cols-2">
