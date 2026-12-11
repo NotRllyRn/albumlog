@@ -43,6 +43,36 @@ describe("computeMetadataVector", () => {
     expect(cosine(vector(1999), vector(2000))).toBeGreaterThan(cosine(vector(1999), vector(1950)));
   });
 
+  it("prefers originalReleaseYear over remaster releaseYear for decade buckets", () => {
+    const original = computeMetadataVector({ releaseYear: 1973, releaseType: "album" });
+    const remaster = computeMetadataVector({
+      originalReleaseYear: 1973,
+      releaseYear: 2023,
+      releaseType: "album",
+    });
+    const modern = computeMetadataVector({ releaseYear: 2023, releaseType: "album" });
+    expect(remaster).toEqual(original);
+    expect(cosine(remaster, modern)).toBeLessThan(0.5);
+  });
+
+  it("includes normalized indie record labels and ignores generic majors/distributors", () => {
+    const base = { genres: [{ name: "electronic", weight: 1 }], releaseYear: 1995 };
+    const warpA = computeMetadataVector({ ...base, recordLabel: "Warp Records" });
+    const warpB = computeMetadataVector({
+      ...base,
+      recordLabel: "Warp Records, LLC, under exclusive license to Universal Music Group",
+    });
+    const ninja = computeMetadataVector({ ...base, recordLabel: "Ninja Tune" });
+    expect(warpA).toEqual(warpB);
+    expect(cosine(warpA, warpB)).toBeCloseTo(1, 10);
+    expect(cosine(warpA, ninja)).toBeLessThan(0.99);
+
+    const noLabel = computeMetadataVector(base);
+    for (const generic of ["Universal Music Group", "DistroKid", "Self-Released", "Columbia Records, Inc."]) {
+      expect(computeMetadataVector({ ...base, recordLabel: generic })).toEqual(noLabel);
+    }
+  });
+
   it("keeps text bigrams and filters stopwords from reviews and notes", () => {
     const review = computeMetadataVector({ reviewBody: "A bright and glassy sound" });
     expect(review).toEqual(computeMetadataVector({ notes: "bright glassy sound" }));

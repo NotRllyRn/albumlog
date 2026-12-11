@@ -9,11 +9,35 @@ export type AlbumMetadataInput = {
   genres?: readonly { name: string; weight?: number }[];
   artists?: readonly { id?: string; name?: string }[];
   releaseYear?: number | null;
+  originalReleaseYear?: number | null;
   releaseDate?: string | null;
   releaseType?: string | null;
+  recordLabel?: string | null;
   reviewBody?: string | null;
   notes?: string | null;
 };
+
+const genericLabels = new Set([
+  "not on label", "self released", "independent", "none", "unknown",
+  "distrokid", "tunecore", "cd baby", "cdbaby", "amuse", "awal", "unitedmasters", "ditto music",
+  "universal", "universal music", "universal music group", "umg", "umg recordings",
+  "sony", "sony music", "sony music entertainment", "columbia", "columbia records", "rca", "rca records", "epic", "epic records", "arista",
+  "warner", "warner music", "warner music group", "warner records", "warner bros", "warner bros records", "atlantic", "atlantic records", "elektra", "rhino",
+  "emi", "capitol", "capitol records", "virgin", "virgin records", "parlophone", "interscope", "interscope records",
+  "republic", "republic records", "island", "island records", "def jam", "def jam recordings", "polydor", "geffen", "geffen records", "mca",
+]);
+
+function normalizeLabel(value: string | null | undefined) {
+  if (!value) return "";
+  // Strip trailing corporate/licensing suffixes like ", LLC", "Inc.", "under exclusive license to ..."
+  const cleaned = value
+    .replace(/[,;\s]+under\s+exclusive\s+licen[cs]e\s+to\b.*$/i, "")
+    .replace(/\s*,?\s*\b(?:llc|inc|ltd|corp|gmbh|s\.?a\.?|pty|b\.?v\.?)\b[.,\s]*$/i, "")
+    .trim();
+  const norm = normalize(cleaned);
+  if (!norm || norm.length < 2 || genericLabels.has(norm)) return "";
+  return norm;
+}
 
 const stopwords = new Set(
   "a about after all also am an and any are as at be been being but by can could did do does for from had has have he her him his how i if in into is it its me more my no not of on one or our out over she so some than that the their them there these they this to too us up very was we were what when where which who will with would you your".split(" "),
@@ -48,13 +72,15 @@ export function computeMetadataVector(input: AlbumMetadataInput): number[] {
     addFeature("artist-name", normalize(artist.name ?? ""), 2);
   }
 
-  const year = input.releaseYear ?? Number(input.releaseDate?.match(/^\d{4}(?=-|$)/)?.[0]);
+  const year = input.originalReleaseYear ?? input.releaseYear ?? Number(input.releaseDate?.match(/^\d{4}(?=-|$)/)?.[0]);
   if (Number.isInteger(year) && year > 0) {
     const decade = Math.floor(year / 10) * 10;
     addFeature("decade", String(decade), 1.2);
     addFeature("decade", String(decade - 10), 0.4);
     addFeature("decade", String(decade + 10), 0.4);
   }
+  const label = normalizeLabel(input.recordLabel);
+  if (label) addFeature("label", label, 1.0);
   addFeature("release-type", normalize(input.releaseType ?? ""), 0.6);
 
   const textFeatures = new Set<string>();
@@ -87,6 +113,8 @@ export async function updateAlbumMetadataVector(db: Database | Transaction, albu
     releaseType: albums.releaseType,
     releaseDate: albums.releaseDate,
     releaseYear: albums.releaseYear,
+    originalReleaseYear: albums.originalReleaseYear,
+    recordLabel: albums.recordLabel,
     reviewBody: albums.reviewBody,
     notes: albums.notes,
   }).from(albums).where(eq(albums.id, albumId)).for("update");
