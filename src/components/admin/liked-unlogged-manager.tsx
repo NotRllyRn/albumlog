@@ -125,7 +125,7 @@ function DuplicateNotice({ item, canReview = true }: { item: LikedUnloggedItem; 
 }
 
 function LikedAlbumRow({
-  item, dismissed, busy, highlighted, onPublish, onDismiss, onUnlike,
+  item, dismissed, busy, highlighted, onPublish, onDismiss, onUnlike, onSaveToSpotify,
 }: {
   item: LikedUnloggedItem;
   dismissed: boolean;
@@ -134,6 +134,7 @@ function LikedAlbumRow({
   onPublish: () => void;
   onDismiss: () => void;
   onUnlike: () => void;
+  onSaveToSpotify: () => void;
 }) {
   const headingId = useId();
   const [confirmUnlike, setConfirmUnlike] = useState(false);
@@ -160,6 +161,11 @@ function LikedAlbumRow({
       <div className="col-span-2 flex flex-wrap items-start gap-2 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:justify-end">
         {!dismissed && <Button type="button" className="h-10"
           disabled={busy || item.catalogConflict || item.inCatalogAlbum?.hidden} onClick={onPublish}>Publish to site</Button>}
+        {!dismissed && !item.inCatalogAlbum && !item.catalogConflict && (
+          <Button type="button" variant="outline" className="h-10" disabled={busy} onClick={onSaveToSpotify}>
+            Save to Spotify
+          </Button>
+        )}
         {removableCount > 0 && (
           confirmUnlike ? (
             <>
@@ -467,6 +473,13 @@ export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUn
             <LikedAlbumRow key={item.spotifyId} item={item} dismissed={tab === "dismissed"} busy={operation !== null}
               highlighted={anchorId === `liked-${item.spotifyId}`}
               onPublish={() => setSelected(item)}
+              onSaveToSpotify={() => void run(`save:${item.spotifyId}`, async () => {
+                const result = await cmsRequest<{ album: { title: string }; report: LikedUnloggedReport }>(
+                  `${endpoint}/save-to-spotify`, "POST", { spotifyId: item.spotifyId },
+                );
+                setNote(`Saved ${result.album.title} to Spotify library and Listen-to.`);
+                return result.report;
+              })}
               onUnlike={() => void run(`unlike:${item.spotifyId}`, async () => {
                 const result = await cmsRequest<{ removedTracks: number; report: LikedUnloggedReport }>(
                   `${endpoint}/unlike`, "POST", { spotifyId: item.spotifyId },

@@ -239,6 +239,31 @@ export async function removeLikedSongsForUnloggedAlbum(
   return { removedTracks: trackIds.length };
 }
 
+export async function saveLikedUnloggedToSpotify(
+  db: Database,
+  spotify: Pick<SpotifyClient, "saveAlbumsToLibrary" | "getAlbum">,
+  spotifyId: string,
+): Promise<{ album: { id: string; title: string } }> {
+  if (!isSpotifyAlbumId(spotifyId)) throw new CmsError("Invalid Spotify album ID.");
+  await spotify.saveAlbumsToLibrary([spotifyId]);
+  const source = await spotify.getAlbum(spotifyId);
+  if (source.id !== spotifyId) throw new SpotifyError("Spotify returned a different album.", 502);
+
+  const album = await db.transaction(async (tx) => {
+    await lockSpotifyCatalog(tx);
+    const index = indexCatalog(await readReportCatalog(tx));
+    const match = findCatalogMatch(index, spotifyId, fromSpotifyAlbum(source));
+    if (match.queued) {
+      return { id: match.queued.album.id, title: match.queued.album.title };
+    }
+    const { album: imported } = await importSpotifyAlbum(tx, source);
+    await queueListeningJobs(tx, imported.id, true);
+    return { id: imported.id, title: imported.title };
+  });
+
+  return { album };
+}
+
 export async function setLikedUnloggedDismissed(db: Database | Transaction, spotifyId: string, dismissed: boolean) {
   if (!isSpotifyAlbumId(spotifyId)) throw new CmsError("Invalid Spotify album ID.");
   const updatedAt = new Date();
