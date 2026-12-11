@@ -115,6 +115,7 @@ describe("album playback qualification", () => {
     const album = { ...makeAlbum("uri"), uri: "spotify:album:canonical" };
     const playback = current(album, 1, 10_000);
     expect(qualifiesForAlbumTracking(playback)).toBe(true);
+    expect(qualifiesForAlbumTracking(current({ ...album, album_type: "compilation" }, 1, 10_000))).toBe(true);
     expect(qualifiesForAlbumTracking({ ...playback, context: { type: "album", uri: "spotify:album:uri" } })).toBe(false);
     expect(qualifiesForAlbumTracking({ ...playback, is_playing: false })).toBe(false);
     expect(qualifiesForAlbumTracking({ ...playback, shuffle_state: undefined })).toBe(false);

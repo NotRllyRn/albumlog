@@ -280,7 +280,8 @@ export function qualifiesForAlbumTracking(
   const item = playback?.item;
   return playback?.is_playing === true &&
     item?.type === "track" && !item.is_local && Boolean(stripNul(item.id)) && Boolean(stripNul(item.album?.id)) &&
-    item.album.album_type === "album" && item.album.total_tracks != null && playback.shuffle_state === false &&
+    (item.album.album_type === "album" || item.album.album_type === "compilation") &&
+    item.album.total_tracks != null && playback.shuffle_state === false &&
     playback.context?.type === "album" &&
     playback.context.uri === (item.album.uri ?? `spotify:album:${item.album.id}`) &&
     (playback.progress_ms == null || playbackPosition(playback) !== null);
