@@ -50,6 +50,13 @@
       "when": 1796779480948,
       "tag": "0006_popularity_metrics",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796950000000,
+      "tag": "0007_audio_features_and_label",
+      "breakpoints": true
     }
   ]
 }

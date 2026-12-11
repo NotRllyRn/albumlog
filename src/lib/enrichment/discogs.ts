@@ -4,6 +4,7 @@ type Release = {
   id?: number;
   title?: string;
   year?: string;
+  label?: string[];
   cover_image?: string;
   genre?: string[];
   style?: string[];
@@ -41,6 +42,7 @@ export async function searchRelease(artist: string, title: string) {
   return {
     discogsId: String(item.id),
     releaseYear: year(item),
+    recordLabel: Array.isArray(item.label) ? providerText(item.label[0]) : undefined,
     coverUrl: httpsUrl(item.cover_image),
     tags: [...releaseTags(item.style, 1), ...releaseTags(item.genre, 0.85)],
   };

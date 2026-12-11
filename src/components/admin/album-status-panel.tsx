@@ -148,6 +148,8 @@ export function AlbumStatusPanel({
             <div><dt className="text-muted-foreground">Album ID</dt><dd className="font-mono break-all">{album.id}</dd></div>
             <div><dt className="text-muted-foreground">Slug</dt><dd className="font-mono break-all">{album.slug}</dd></div>
             <div><dt className="text-muted-foreground">Deezer fans</dt><dd className="tabular-nums">{formatNum(album.deezerFans)}</dd></div>
+            <div><dt className="text-muted-foreground">Record label</dt><dd className="break-words">{album.recordLabel ?? "—"}</dd></div>
+            <div><dt className="text-muted-foreground">Original release year</dt><dd className="tabular-nums">{album.originalReleaseYear ?? "—"}</dd></div>
             <div><dt className="text-muted-foreground">Last.fm listeners</dt><dd className="tabular-nums">{formatNum(album.lastfmListeners)}</dd></div>
             <div><dt className="text-muted-foreground">Last.fm playcount</dt><dd className="tabular-nums">{formatNum(album.lastfmPlaycount)}</dd></div>
             <div><dt className="text-muted-foreground">Listen count</dt><dd className="tabular-nums">{album.listenCount}</dd></div>
@@ -159,6 +161,15 @@ export function AlbumStatusPanel({
             <div><dt className="text-muted-foreground">Updated</dt><dd className="tabular-nums">{formatIso(album.updatedAt)}</dd></div>
             <div><dt className="text-muted-foreground">Empty discovery fetched</dt><dd className="tabular-nums">{formatIso(album.emptyDiscoveryFetchedAt)}</dd></div>
           </dl>
+
+          {album.audioFeatures && (
+            <div className="space-y-1">
+              <h3 className="font-medium text-muted-foreground">Audio features (Essentia DSP + EffNet heads)</h3>
+              <pre className="max-h-40 overflow-auto rounded border border-border bg-background p-2 font-mono text-[11px]">
+                {JSON.stringify(album.audioFeatures, null, 2)}
+              </pre>
+            </div>
+          )}
 
           {vectors.some((v) => v.preview) && (
             <div className="space-y-1">

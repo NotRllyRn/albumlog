@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import logging
 import signal
 import subprocess
@@ -112,16 +113,49 @@ WHERE id = %s AND attempts = %s AND status = 'running'
 
 SAVE_VECTORS = """
 UPDATE albums SET effnet_vec = %s::vector, clap_vec = %s::vector,
+                  audio_features = COALESCE(%s::jsonb, audio_features),
                   updated_at = now()
 WHERE id = %s
 """
 
 SAVE_TRACK_VECTORS = """
-UPDATE tracks SET effnet_vec = %s::vector, clap_vec = %s::vector
+UPDATE tracks SET effnet_vec = %s::vector, clap_vec = %s::vector,
+                  bpm = COALESCE(%s, bpm),
+                  musical_key = COALESCE(%s, musical_key),
+                  loudness_db = COALESCE(%s, loudness_db),
+                  audio_features = COALESCE(%s::jsonb, audio_features)
 WHERE id = %s AND album_id = %s AND title = %s AND disc_number = %s AND track_number = %s
 """
 
 SAVE_MISSING_TRACK_VECTORS = SAVE_TRACK_VECTORS + "AND effnet_vec IS NULL"
+
+BACKFILL_FEATURE_ALBUMS = f"""
+SELECT id FROM albums WHERE {PREVIEW_ALBUM}
+AND (
+  (audio_features IS NULL AND effnet_vec IS NOT NULL)
+  OR EXISTS (
+    SELECT 1 FROM tracks
+    WHERE tracks.album_id = albums.id
+      AND tracks.preview_url IS NOT NULL
+      AND tracks.audio_features IS NULL
+  )
+)
+ORDER BY CASE WHEN albums.status = 'listen_to' THEN 1 ELSE 0 END, id
+"""
+
+FETCH_TRACKS_FOR_FEATURES = """
+SELECT id, title, disc_number, track_number, preview_url, effnet_vec::text AS effnet_text
+FROM tracks WHERE album_id = %s ORDER BY disc_number, track_number, id
+"""
+
+SAVE_TRACK_FEATURES = """
+UPDATE tracks SET bpm = %s, musical_key = %s, loudness_db = %s, audio_features = %s::jsonb
+WHERE id = %s AND album_id = %s
+"""
+
+SAVE_ALBUM_FEATURES = """
+UPDATE albums SET audio_features = %s::jsonb WHERE id = %s
+"""
 
 GENRE_STATE = """
 SELECT NOT COALESCE((locked_fields->>'genres')::boolean, false) AS unlocked,
@@ -207,9 +241,16 @@ def save_track_vectors(
 ) -> int:
     sql = SAVE_MISSING_TRACK_VECTORS if only_missing else SAVE_TRACK_VECTORS
     saved = 0
-    for track, (effnet, clap) in zip(tracks, embedding.track_vectors, strict=True):
+    features = embedding.track_features
+    for idx, (track, (effnet, clap)) in enumerate(zip(tracks, embedding.track_vectors, strict=True)):
+        feat = features[idx] if idx < len(features) else None
+        bpm = feat.get("bpm") if isinstance(feat, dict) else None
+        musical_key = feat.get("musicalKey") if isinstance(feat, dict) else None
+        loudness_db = feat.get("loudnessDb") if isinstance(feat, dict) else None
+        feat_json = json.dumps(feat) if isinstance(feat, dict) and feat else None
         saved += conn.execute(sql, (
-            str(effnet), str(clap), track.id, album_id, track.title, track.disc_number, track.track_number,
+            str(effnet), str(clap), bpm, musical_key, loudness_db, feat_json,
+            track.id, album_id, track.title, track.disc_number, track.track_number,
         )).rowcount
     return saved
 
@@ -395,7 +436,8 @@ class Worker:
             # CMS may have queued a follow-up with a different source while this job ran.
             if current["audio_source_url"] != audio_source_url:
                 return
-            conn.execute(SAVE_VECTORS, (*map(str, embedding.vectors), album_id))
+            album_feat_json = json.dumps(embedding.audio_features) if embedding.audio_features else None
+            conn.execute(SAVE_VECTORS, (*map(str, embedding.vectors), album_feat_json, album_id))
             if matched:
                 save_track_vectors(conn, album_id, matched, embedding)
             save_audio_genres(conn, album_id, embedding.genres)
@@ -424,8 +466,74 @@ class Worker:
                 return 0
             saved = save_track_vectors(conn, album_id, list(clips), embedding, only_missing=True)
             if saved:
-                conn.execute(SAVE_VECTORS, (*map(str, embedding.vectors), album_id))
+                album_feat_json = json.dumps(embedding.audio_features) if embedding.audio_features else None
+                conn.execute(SAVE_VECTORS, (*map(str, embedding.vectors), album_feat_json, album_id))
             return saved
+
+
+def _parse_pgvector(text: str | None):
+    import numpy as np
+
+    if not text:
+        return None
+    cleaned = text.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return None
+    arr = np.fromstring(cleaned, sep=",", dtype=np.float32)
+    return arr if arr.size == 1280 else None
+
+
+def backfill_audio_features(settings: Settings) -> None:
+    """Compute BPM, musical key, loudness, and Essentia classifier heads from stored previews & EffNet vectors."""
+    import numpy as np
+
+    from .audio_features import EffNetClassifierHeads, aggregate_album_features, extract_dsp_features
+
+    heads = EffNetClassifierHeads(settings)
+    with psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row, connect_timeout=5) as conn:
+        ids = [row["id"] for row in conn.execute(BACKFILL_FEATURE_ALBUMS)]
+        for index, album_id in enumerate(ids, start=1):
+            rows = list(conn.execute(FETCH_TRACKS_FOR_FEATURES, (album_id,)))
+            track_feats: list[dict] = []
+            updates: list[tuple] = []
+            for row in rows:
+                track = Track(row["id"], row["title"], row["disc_number"], row["track_number"], row["preview_url"])
+                path = settings.previews_dir / track.filename
+                feat: dict = {}
+                if stored_previews._valid_file(path):
+                    try:
+                        pcm = asyncio.run(previews.decode_audio(path))
+                        feat.update(extract_dsp_features(np.frombuffer(pcm, dtype="<f4")))
+                    except Exception:
+                        pass
+                vec = _parse_pgvector(row["effnet_text"])
+                if vec is not None:
+                    feat.update(heads.predict(vec))
+                if feat:
+                    track_feats.append(feat)
+                    updates.append((
+                        feat.get("bpm"),
+                        feat.get("musicalKey"),
+                        feat.get("loudnessDb"),
+                        json.dumps(feat),
+                        track.id,
+                        album_id,
+                    ))
+            album_feat = aggregate_album_features(track_feats)
+            if not album_feat:
+                alb_row = conn.execute("SELECT effnet_vec::text AS effnet_text FROM albums WHERE id = %s", (album_id,)).fetchone()
+                alb_vec = _parse_pgvector(alb_row["effnet_text"] if alb_row else None)
+                if alb_vec is not None:
+                    album_feat = heads.predict(alb_vec) or None
+            with conn.transaction():
+                for params in updates:
+                    conn.execute(SAVE_TRACK_FEATURES, params)
+                if album_feat:
+                    conn.execute(SAVE_ALBUM_FEATURES, (json.dumps(album_feat), album_id))
+            if index % 50 == 0 or index == len(ids):
+                log.info("Audio features backfill %s/%s (%s tracks updated)", index, len(ids), len(updates))
 
 
 async def backfill_previews(settings: Settings) -> None:
@@ -462,6 +570,10 @@ def main() -> None:
         "--backfill-track-embeddings", action="store_true",
         help="Embed stored track previews for logged albums and exit",
     )
+    mode.add_argument(
+        "--backfill-audio-features", action="store_true",
+        help="Compute BPM, key, loudness, and Essentia classifier features from stored previews/vectors and exit",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
@@ -472,6 +584,9 @@ def main() -> None:
 
     if args.backfill_previews:
         asyncio.run(backfill_previews(settings))
+        return
+    if args.backfill_audio_features:
+        backfill_audio_features(settings)
         return
 
     from .models import Models

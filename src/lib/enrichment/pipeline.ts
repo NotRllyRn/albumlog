@@ -38,6 +38,8 @@ const albumFields = {
   lastfmListeners: albums.lastfmListeners,
   lastfmPlaycount: albums.lastfmPlaycount,
   deezerFans: albums.deezerFans,
+  recordLabel: albums.recordLabel,
+  originalReleaseYear: albums.originalReleaseYear,
   discogsId: albums.discogsId,
   appleMusicId: albums.appleMusicId,
 };
@@ -305,6 +307,19 @@ export async function enrichAlbum(db: Database, albumId: string, options: { incl
     if (deezerFans !== undefined && deezerFans !== current.deezerFans) {
       changes.deezerFans = deezerFans;
       result.appliedFields.push("deezerFans");
+    }
+
+    const recordLabel = (typeof spotifyAlbum?.label === "string" && spotifyAlbum.label.trim() ? spotifyAlbum.label.trim() : undefined)
+      ?? discogsInfo?.recordLabel;
+    if (recordLabel && recordLabel !== current.recordLabel) {
+      changes.recordLabel = recordLabel;
+      result.appliedFields.push("recordLabel");
+    }
+
+    const originalReleaseYear = musicBrainzInfo?.releaseYear ?? discogsInfo?.releaseYear;
+    if (originalReleaseYear && originalReleaseYear !== current.originalReleaseYear) {
+      changes.originalReleaseYear = originalReleaseYear;
+      result.appliedFields.push("originalReleaseYear");
     }
 
     if (storedCover) {

@@ -57,6 +57,7 @@ export type SpotifyAlbumSummary = {
   images: SpotifyImage[];
   total_tracks: number;
   release_date?: string;
+  label?: string;
   uri?: string;
   external_urls?: { spotify?: string };
 };

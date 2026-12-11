@@ -251,7 +251,8 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
         updateTracks([...draft.tracks, {
           key: `new-track-${++nextTrack.current}`, title: "", discNumber, trackNumber,
           durationMs: null, explicit: false, spotifyId: null, previewUrl: null, highlight: false,
-          deezerRank: null, lastfmListeners: null, lastfmPlaycount: null, spotifyLiked: false,
+          deezerRank: null, lastfmListeners: null, lastfmPlaycount: null, bpm: null, musicalKey: null,
+          loudnessDb: null, audioFeatures: null, spotifyLiked: false,
           hasEffnetVec: false, hasClapVec: false, effnetVecPreview: null, clapVecPreview: null,
         }]);
       }}

@@ -244,6 +244,15 @@ export function TracklistField({ items, lock, onAdd, onEdit, onHighlight, onRemo
                     ) : (
                       <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">No preview</span>
                     )}
+                    {track.bpm !== null && (
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">{Math.round(track.bpm)} BPM</span>
+                    )}
+                    {track.musicalKey && (
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">{track.musicalKey}</span>
+                    )}
+                    {track.loudnessDb !== null && (
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground">{track.loudnessDb.toFixed(1)} dB</span>
+                    )}
                     {track.spotifyLiked && <span className="rounded bg-accent px-1.5 py-0.5 text-primary">Liked</span>}
                   </div>
                   <details>
@@ -290,7 +299,15 @@ export function TracklistField({ items, lock, onAdd, onEdit, onHighlight, onRemo
                           <span>Deezer rank: <strong className="text-foreground">{track.deezerRank ?? "—"}</strong></span>
                           <span>Last.fm listeners: <strong className="text-foreground">{track.lastfmListeners ?? "—"}</strong></span>
                           <span>Last.fm plays: <strong className="text-foreground">{track.lastfmPlaycount ?? "—"}</strong></span>
+                          <span>BPM: <strong className="text-foreground">{track.bpm ?? "—"}</strong></span>
+                          <span>Key: <strong className="text-foreground">{track.musicalKey ?? "—"}</strong></span>
+                          <span>Loudness: <strong className="text-foreground">{track.loudnessDb !== null ? `${track.loudnessDb} dB` : "—"}</strong></span>
                         </div>
+                        {track.audioFeatures && (
+                          <pre className="max-h-32 overflow-auto rounded border border-border bg-background p-1.5 font-mono text-[10px]">
+                            {JSON.stringify(track.audioFeatures, null, 2)}
+                          </pre>
+                        )}
                         {hasVectors && (
                           <div className="space-y-0.5 font-mono break-all">
                             {track.effnetVecPreview && <div><strong className="text-foreground">EffNet:</strong> {track.effnetVecPreview}…</div>}

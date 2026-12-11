@@ -43,6 +43,8 @@ class AlbumEmbedding:
     vectors: tuple[list[float], ...]
     genres: list[tuple[str, float]]
     track_vectors: tuple[tuple[list[float], list[float]], ...] = ()
+    audio_features: dict | None = None
+    track_features: tuple[dict, ...] = ()
 
 
 def genre_key(name: str) -> str:
@@ -237,12 +239,14 @@ def _run_album(connection: Connection, settings: Settings, pcm_clips: list[bytes
             vectors = []
             clip_vectors = []
             genres = []
+            raw_effnet_embeddings: list[np.ndarray] = []
             for embedder in (EffNetEmbedder, ClapEmbedder):
                 model = embedder(settings)
                 connection.send(("loaded", (embedder.name,)))
                 try:
                     if embedder is EffNetEmbedder:
                         embeddings, activations = zip(*(model.embed_audio_with_activations(clip) for clip in clips))
+                        raw_effnet_embeddings = list(embeddings)
                         genres = predict_genres(activations)
                     else:
                         embeddings = [model.embed_audio(clip) for clip in clips]
@@ -254,9 +258,22 @@ def _run_album(connection: Connection, settings: Settings, pcm_clips: list[bytes
                     del model
                     gc.collect()
                 connection.send(("loaded", ()))
+            from .audio_features import EffNetClassifierHeads, aggregate_album_features, extract_dsp_features
+
+            heads = EffNetClassifierHeads(settings)
+            track_features = []
+            for clip, raw_vec in zip(clips, raw_effnet_embeddings):
+                feat = extract_dsp_features(clip)
+                feat.update(heads.predict(raw_vec))
+                track_features.append(feat)
+            album_features = aggregate_album_features(track_features)
+            del heads
+            gc.collect()
             effnet_tracks, clap_tracks = clip_vectors
             track_vectors = tuple(zip(effnet_tracks, clap_tracks, strict=True))
-            connection.send(("result", AlbumEmbedding(tuple(vectors), genres, track_vectors)))
+            connection.send(("result", AlbumEmbedding(
+                tuple(vectors), genres, track_vectors, album_features, tuple(track_features),
+            )))
         except Exception as exc:
             connection.send(("error", f"{type(exc).__name__}: {exc}"))
 
