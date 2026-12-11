@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
 import signal
@@ -447,9 +448,24 @@ class Worker:
             self.settings.database_url, autocommit=True, row_factory=dict_row, connect_timeout=5,
         ) as conn:
             ids = [row["id"] for row in conn.execute(BACKFILL_TRACK_ALBUMS)]
-            for index, album_id in enumerate(ids, start=1):
-                saved = self._backfill_album_tracks(conn, album_id)
-                log.info("Album %s/%s: saved %s track embeddings (%s)", index, len(ids), saved, album_id)
+            total_saved = 0
+            _report_backfill(conn, "track_embeddings", "running", 0, len(ids), "0 tracks embedded")
+            try:
+                for index, album_id in enumerate(ids, start=1):
+                    saved = self._backfill_album_tracks(conn, album_id)
+                    total_saved += saved
+                    _report_backfill(
+                        conn, "track_embeddings", "running", index, len(ids), f"{total_saved} tracks embedded",
+                    )
+                    log.info("Album %s/%s: saved %s track embeddings (%s)", index, len(ids), saved, album_id)
+                _report_backfill(
+                    conn, "track_embeddings", "completed", len(ids), len(ids), f"{total_saved} tracks embedded",
+                )
+            except KeyboardInterrupt:
+                _report_backfill(
+                    conn, "track_embeddings", "stopped", total_saved, len(ids), "interrupted",
+                )
+                raise
 
     def _backfill_album_tracks(self, conn, album_id: UUID) -> int:
         tracks = [Track(**row) for row in conn.execute(stored_previews.FETCH_TRACKS, (album_id,))]
@@ -469,6 +485,31 @@ class Worker:
                 album_feat_json = json.dumps(embedding.audio_features) if embedding.audio_features else None
                 conn.execute(SAVE_VECTORS, (*map(str, embedding.vectors), album_feat_json, album_id))
             return saved
+
+
+REPORT_BACKFILL = """
+INSERT INTO app_settings (key, value, updated_at)
+VALUES (%s, %s::jsonb, NOW())
+ON CONFLICT (key) DO UPDATE
+SET value = EXCLUDED.value, updated_at = NOW()
+"""
+
+
+def _report_backfill(
+    conn, name: str, status: str, processed: int, total: int, detail: str = "",
+) -> None:
+    payload = {
+        "name": name,
+        "status": status,
+        "processed": processed,
+        "total": total,
+        "detail": detail,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        conn.execute(REPORT_BACKFILL, (f"backfill:{name}", json.dumps(payload)))
+    except psycopg.Error:
+        log.debug("Failed to report backfill heartbeat for %s", name, exc_info=True)
 
 
 def _parse_pgvector(text: str | None):
@@ -494,67 +535,88 @@ def backfill_audio_features(settings: Settings) -> None:
     heads = EffNetClassifierHeads(settings)
     with psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row, connect_timeout=5) as conn:
         ids = [row["id"] for row in conn.execute(BACKFILL_FEATURE_ALBUMS)]
-        for index, album_id in enumerate(ids, start=1):
-            rows = list(conn.execute(FETCH_TRACKS_FOR_FEATURES, (album_id,)))
-            track_feats: list[dict] = []
-            updates: list[tuple] = []
-            for row in rows:
-                track = Track(row["id"], row["title"], row["disc_number"], row["track_number"], row["preview_url"])
-                path = settings.previews_dir / track.filename
-                feat: dict = {}
-                if stored_previews._valid_file(path):
-                    try:
-                        pcm = asyncio.run(previews.decode_audio(path))
-                        feat.update(extract_dsp_features(np.frombuffer(pcm, dtype="<f4")))
-                    except Exception:
-                        pass
-                vec = _parse_pgvector(row["effnet_text"])
-                if vec is not None:
-                    feat.update(heads.predict(vec))
-                if feat:
-                    track_feats.append(feat)
-                    updates.append((
-                        feat.get("bpm"),
-                        feat.get("musicalKey"),
-                        feat.get("loudnessDb"),
-                        json.dumps(feat),
-                        track.id,
-                        album_id,
-                    ))
-            album_feat = aggregate_album_features(track_feats)
-            if not album_feat:
-                alb_row = conn.execute("SELECT effnet_vec::text AS effnet_text FROM albums WHERE id = %s", (album_id,)).fetchone()
-                alb_vec = _parse_pgvector(alb_row["effnet_text"] if alb_row else None)
-                if alb_vec is not None:
-                    album_feat = heads.predict(alb_vec) or None
-            with conn.transaction():
-                for params in updates:
-                    conn.execute(SAVE_TRACK_FEATURES, params)
-                if album_feat:
-                    conn.execute(SAVE_ALBUM_FEATURES, (json.dumps(album_feat), album_id))
-            if index % 50 == 0 or index == len(ids):
-                log.info("Audio features backfill %s/%s (%s tracks updated)", index, len(ids), len(updates))
+        total_tracks = 0
+        _report_backfill(conn, "audio_features", "running", 0, len(ids), "0 tracks analyzed")
+        try:
+            for index, album_id in enumerate(ids, start=1):
+                rows = list(conn.execute(FETCH_TRACKS_FOR_FEATURES, (album_id,)))
+                track_feats: list[dict] = []
+                updates: list[tuple] = []
+                for row in rows:
+                    track = Track(row["id"], row["title"], row["disc_number"], row["track_number"], row["preview_url"])
+                    path = settings.previews_dir / track.filename
+                    feat: dict = {}
+                    if stored_previews._valid_file(path):
+                        try:
+                            pcm = asyncio.run(previews.decode_audio(path))
+                            feat.update(extract_dsp_features(np.frombuffer(pcm, dtype="<f4")))
+                        except Exception:
+                            pass
+                    vec = _parse_pgvector(row["effnet_text"])
+                    if vec is not None:
+                        feat.update(heads.predict(vec))
+                    if feat:
+                        track_feats.append(feat)
+                        updates.append((
+                            feat.get("bpm"),
+                            feat.get("musicalKey"),
+                            feat.get("loudnessDb"),
+                            json.dumps(feat),
+                            track.id,
+                            album_id,
+                        ))
+                album_feat = aggregate_album_features(track_feats)
+                if not album_feat:
+                    alb_row = conn.execute("SELECT effnet_vec::text AS effnet_text FROM albums WHERE id = %s", (album_id,)).fetchone()
+                    alb_vec = _parse_pgvector(alb_row["effnet_text"] if alb_row else None)
+                    if alb_vec is not None:
+                        album_feat = heads.predict(alb_vec) or None
+                with conn.transaction():
+                    for params in updates:
+                        conn.execute(SAVE_TRACK_FEATURES, params)
+                    if album_feat:
+                        conn.execute(SAVE_ALBUM_FEATURES, (json.dumps(album_feat), album_id))
+                total_tracks += len(updates)
+                if index % 10 == 0 or index == len(ids):
+                    _report_backfill(
+                        conn, "audio_features", "running", index, len(ids), f"{total_tracks} tracks analyzed",
+                    )
+                if index % 50 == 0 or index == len(ids):
+                    log.info("Audio features backfill %s/%s (%s tracks updated)", index, len(ids), len(updates))
+            _report_backfill(
+                conn, "audio_features", "completed", len(ids), len(ids), f"{total_tracks} tracks analyzed",
+            )
+        except KeyboardInterrupt:
+            _report_backfill(conn, "audio_features", "stopped", total_tracks, len(ids), "interrupted")
+            raise
 
 
 async def backfill_previews(settings: Settings) -> None:
     cooldowns: dict[str, float] = {}
     with psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row, connect_timeout=5) as conn:
         ids = [row["id"] for row in conn.execute(BACKFILL_ALBUMS)]
+        _report_backfill(conn, "previews", "running", 0, len(ids), "0 previews saved")
         async with httpx.AsyncClient(timeout=15) as client:
             total = 0
-            for index, album_id in enumerate(ids, start=1):
-                album = conn.execute(FETCH_ALBUM, (album_id,)).fetchone()
-                if album is None:
-                    continue
-                saved = await stored_previews.save_album_previews(
-                    conn, client, settings, album_id, album["title"], album["artist"], {}, cooldowns,
-                )
-                if saved is not None:
-                    total += saved
-                    log.info("Album %s/%s (%s): saved %s previews", index, len(ids), album_id, saved)
-                    if index < len(ids):
-                        await asyncio.sleep(BACKFILL_ALBUM_DELAY_SECONDS)
-            log.info("Preview backfill complete: saved %s previews", total)
+            try:
+                for index, album_id in enumerate(ids, start=1):
+                    album = conn.execute(FETCH_ALBUM, (album_id,)).fetchone()
+                    if album is None:
+                        continue
+                    saved = await stored_previews.save_album_previews(
+                        conn, client, settings, album_id, album["title"], album["artist"], {}, cooldowns,
+                    )
+                    if saved is not None:
+                        total += saved
+                        _report_backfill(conn, "previews", "running", index, len(ids), f"{total} previews saved")
+                        log.info("Album %s/%s (%s): saved %s previews", index, len(ids), album_id, saved)
+                        if index < len(ids):
+                            await asyncio.sleep(BACKFILL_ALBUM_DELAY_SECONDS)
+                _report_backfill(conn, "previews", "completed", len(ids), len(ids), f"{total} previews saved")
+                log.info("Preview backfill complete: saved %s previews", total)
+            except KeyboardInterrupt:
+                _report_backfill(conn, "previews", "stopped", total, len(ids), "interrupted")
+                raise
 
 
 def _interrupt_backfill(_signum, _frame) -> None:

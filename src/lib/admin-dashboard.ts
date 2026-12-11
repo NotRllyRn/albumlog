@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, like, ne, sql } from "drizzle-orm";
 import { cache } from "react";
 
 import { getDatabase } from "@/db";
@@ -155,11 +155,69 @@ export const getPlaybackOverview = cache(async function getPlaybackOverview() {
   };
 });
 
+export type BackfillStatus = {
+  name: string;
+  label: string;
+  status: "running" | "completed" | "stopped";
+  processed: number;
+  total: number;
+  detail: string;
+  updatedAt: Date;
+  active: boolean;
+};
+
+export type JobTypeCounts = {
+  pending: number;
+  running: number;
+  failed: number;
+  completed: number;
+};
+
+const backfillLabels: Record<string, string> = {
+  previews: "Track previews",
+  track_embeddings: "Track embeddings",
+  audio_features: "Audio features",
+};
+
+const backfillStaleMs = 5 * 60_000;
+
+export function parseBackfillStatuses(
+  rows: ReadonlyArray<{ key: string; value: unknown; updatedAt: Date }>,
+  nowMs = Date.now(),
+): BackfillStatus[] {
+  const result: BackfillStatus[] = [];
+  for (const row of rows) {
+    if (!row.key.startsWith("backfill:") || !row.value || typeof row.value !== "object") continue;
+    const raw = row.value as Record<string, unknown>;
+    const name = typeof raw.name === "string" && raw.name ? raw.name : row.key.slice("backfill:".length);
+    const status = raw.status === "running" || raw.status === "completed" || raw.status === "stopped"
+      ? raw.status : "stopped";
+    const processed = typeof raw.processed === "number" && Number.isFinite(raw.processed) ? Math.max(0, Math.floor(raw.processed)) : 0;
+    const total = typeof raw.total === "number" && Number.isFinite(raw.total) ? Math.max(0, Math.floor(raw.total)) : 0;
+    const detail = typeof raw.detail === "string" ? raw.detail : "";
+    const parsedTime = typeof raw.updatedAt === "string" ? new Date(raw.updatedAt) : null;
+    const updatedAt = parsedTime && !Number.isNaN(parsedTime.getTime()) ? parsedTime : row.updatedAt;
+    result.push({
+      name,
+      label: backfillLabels[name] ?? name,
+      status,
+      processed,
+      total,
+      detail,
+      updatedAt,
+      active: status === "running" && nowMs - updatedAt.getTime() < backfillStaleMs,
+    });
+  }
+  return result;
+}
+
 export async function getDashboardData() {
   const { db } = getDatabase();
   const statusFilter = inArray(albums.status, ["in_progress", "pending_review"]);
   const [
-    albumRows, tracked, inProgressAlbumTracks, pendingArtistArtwork, jobGroups, audioJobRows, statusCounts, [catalogCounts], poller, [livePlayback],
+    albumRows, tracked, inProgressAlbumTracks, pendingArtistArtwork, jobGroups, jobTypeGroups,
+    audioJobRows, statusCounts, [catalogCounts], [albumCoverageRow], [trackCoverageRow],
+    backfillRows, poller, [livePlayback],
   ] = await Promise.all([
     db.select({
       ...adminAlbumFields,
@@ -222,6 +280,11 @@ export async function getDashboardData() {
         filter (where ${jobs.type} = 'check_artist_artwork' and ${jobs.status} = 'completed')::text`,
     }).from(jobs).groupBy(jobs.status),
     db.select({
+      type: jobs.type,
+      status: jobs.status,
+      count: sql<number>`count(*)::int`,
+    }).from(jobs).groupBy(jobs.type, jobs.status),
+    db.select({
       id: jobs.id,
       status: jobs.status,
       attempts: jobs.attempts,
@@ -247,6 +310,27 @@ export async function getDashboardData() {
       lists: sql<number>`(select count(*)::int from ${lists})`,
       posts: sql<number>`(select count(*)::int from ${posts})`,
     }).from(sql`(values (1)) as totals(n)`),
+    db.select({
+      total: sql<number>`count(*)::int`,
+      withStoredPreviews: sql<number>`count(*) filter (where exists (
+        select 1 from ${tracks} t where t.album_id = ${albums.id} and t.preview_url like '/api/previews/%'
+      ))::int`,
+      withAudioVecs: sql<number>`count(*) filter (where ${albums.effnetVec} is not null and ${albums.clapVec} is not null)::int`,
+      withAudioFeatures: sql<number>`count(*) filter (where ${albums.audioFeatures} is not null)::int`,
+      withLabelOrYear: sql<number>`count(*) filter (where ${albums.originalReleaseYear} is not null or ${albums.recordLabel} is not null)::int`,
+      withMetadataVec: sql<number>`count(*) filter (where ${albums.metadataVec} is not null)::int`,
+    }).from(albums).where(eq(albums.hidden, false)),
+    db.select({
+      total: sql<number>`count(*)::int`,
+      withStoredPreview: sql<number>`count(*) filter (where ${tracks.previewUrl} like '/api/previews/%')::int`,
+      withAudioVecs: sql<number>`count(*) filter (where ${tracks.effnetVec} is not null and ${tracks.clapVec} is not null)::int`,
+      withAudioFeatures: sql<number>`count(*) filter (where ${tracks.audioFeatures} is not null)::int`,
+    }).from(tracks).innerJoin(albums, eq(tracks.albumId, albums.id)).where(eq(albums.hidden, false)),
+    db.select({
+      key: appSettings.key,
+      value: appSettings.value,
+      updatedAt: appSettings.updatedAt,
+    }).from(appSettings).where(like(appSettings.key, "backfill:%")),
     getPlaybackOverview(),
     db.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, livePlaybackKey)),
   ]);
@@ -275,6 +359,17 @@ export async function getDashboardData() {
   const failedJobs = jobGroups.find((row) => row.status === "failed");
   const completedJobs = jobGroups.find((row) => row.status === "completed");
   const lastArtworkCheck = completedJobs?.lastArtworkCheck;
+  const emptyCounts = (): JobTypeCounts => ({ pending: 0, running: 0, failed: 0, completed: 0 });
+  const jobsByType: Record<typeof jobs.$inferSelect.type, JobTypeCounts> = {
+    embed_audio: emptyCounts(),
+    enrich_album: emptyCounts(),
+    recompute_metadata_vec: emptyCounts(),
+    check_artist_artwork: emptyCounts(),
+  };
+  for (const row of jobTypeGroups) {
+    jobsByType[row.type][row.status] = row.count;
+  }
+  const backfills = parseBackfillStatuses(backfillRows);
   const withTrackCount = (row: typeof albumRows[number]) => ({
     ...row,
     totalTracks: Math.max(row.totalTracks ?? 0, row.tracklistCount),
@@ -303,6 +398,16 @@ export async function getDashboardData() {
       audioCompleted: completedJobs?.audioCount ?? 0,
       lastArtworkCheck: lastArtworkCheck ? new Date(lastArtworkCheck) : null,
       ...poller,
+    },
+    jobsByType,
+    backfills,
+    coverage: {
+      albums: albumCoverageRow ?? {
+        total: 0, withStoredPreviews: 0, withAudioVecs: 0, withAudioFeatures: 0, withLabelOrYear: 0, withMetadataVec: 0,
+      },
+      tracks: trackCoverageRow ?? {
+        total: 0, withStoredPreview: 0, withAudioVecs: 0, withAudioFeatures: 0,
+      },
     },
     counts: {
       reviewed: albumCount("reviewed"),

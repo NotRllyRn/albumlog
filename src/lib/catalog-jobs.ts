@@ -25,6 +25,30 @@ export async function queueMissingMetadataVectors(db: Database) {
   });
 }
 
+export async function queueMissingEnrichment(db: Database): Promise<number> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('albumlog:enrichment-backfill'))`);
+    const active = tx.select({ id: jobs.id }).from(jobs).where(and(
+      eq(jobs.type, "enrich_album"),
+      inArray(jobs.status, ["pending", "running"]),
+      sql`${jobs.payload}->>'albumId' = ${albums.id}::text`,
+    ));
+    const missing = tx.select({ id: albums.id }).from(albums).where(and(
+      eq(albums.hidden, false),
+      isNull(albums.originalReleaseYear),
+      isNull(albums.recordLabel),
+      notExists(active),
+    ));
+    const result = await tx.execute(sql`
+      insert into ${jobs} (type, payload)
+      select 'enrich_album', jsonb_build_object('albumId', album_id)
+      from (${missing}) as source (album_id)
+      returning id
+    `);
+    return result.rows.length;
+  });
+}
+
 async function claimCatalogJob(db: Database) {
   const now = new Date(Date.now());
   return db.transaction(async (tx) => {

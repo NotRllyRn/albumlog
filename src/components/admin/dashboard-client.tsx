@@ -48,13 +48,35 @@ function EmptyQueue({ children }: { children: ReactNode }) {
   return <p className={cn(panel, "px-4 py-6 text-sm text-muted-foreground")}>{children}</p>;
 }
 
-function WorkerStrip({ summary, artworkCount }: {
-  summary: AdminDashboardData["jobsSummary"]; artworkCount: number;
+function WorkerStrip({ summary, jobsByType, backfills, artworkCount }: {
+  summary: AdminDashboardData["jobsSummary"];
+  jobsByType: AdminDashboardData["jobsByType"];
+  backfills: AdminDashboardData["backfills"];
+  artworkCount: number;
 }) {
   const pollTime = summary.playback?.lastPolledAt;
   const pollLabel = !summary.enabled ? "Off" : summary.live ? "Live" : "Waiting";
   const delayed = summary.enabled && !summary.live;
   const attention = summary.failed > 0 || delayed;
+  const activeBackfills = backfills.filter((b) => b.active);
+  const audioValue = summary.audioRunning
+    ? `${summary.audioRunning} running`
+    : activeBackfills.length
+      ? `Backfilling (${activeBackfills.length})`
+      : summary.audioPending
+        ? `${summary.audioPending} queued`
+        : "Idle";
+  const audioDetail = activeBackfills.length
+    ? activeBackfills.map((b) => `${b.label} ${b.processed.toLocaleString()}/${b.total.toLocaleString()}`).join(" · ")
+    : `${summary.audioCompleted.toLocaleString()} done, ${summary.audioPending} queued, ${summary.audioFailed} failed`;
+  const activeJobTypes = [
+    jobsByType.enrich_album.pending + jobsByType.enrich_album.running > 0
+      ? `${(jobsByType.enrich_album.pending + jobsByType.enrich_album.running).toLocaleString()} enrich` : null,
+    jobsByType.recompute_metadata_vec.pending + jobsByType.recompute_metadata_vec.running > 0
+      ? `${(jobsByType.recompute_metadata_vec.pending + jobsByType.recompute_metadata_vec.running).toLocaleString()} metadata` : null,
+    jobsByType.embed_audio.pending + jobsByType.embed_audio.running > 0
+      ? `${(jobsByType.embed_audio.pending + jobsByType.embed_audio.running).toLocaleString()} audio` : null,
+  ].filter(Boolean);
   const cells = [
     {
       label: "Spotify poller",
@@ -63,13 +85,15 @@ function WorkerStrip({ summary, artworkCount }: {
     },
     {
       label: "Audio embedder",
-      value: summary.audioRunning ? `${summary.audioRunning} running` : summary.audioPending ? `${summary.audioPending} queued` : "Idle",
-      detail: `${summary.audioCompleted} done, ${summary.audioPending} queued, ${summary.audioFailed} failed`,
+      value: audioValue,
+      detail: audioDetail,
     },
     {
       label: "Job queue",
-      value: `${summary.pending} pending`,
-      detail: `${summary.running} running, ${summary.failed} failed`,
+      value: `${summary.pending.toLocaleString()} pending`,
+      detail: activeJobTypes.length
+        ? `${summary.running} running (${activeJobTypes.join(", ")})${summary.failed ? `, ${summary.failed} failed` : ""}`
+        : `${summary.running} running, ${summary.failed} failed`,
     },
     {
       label: "Artwork monitor",
@@ -100,16 +124,149 @@ function WorkerStrip({ summary, artworkCount }: {
         <summary className="flex min-h-11 list-none items-center gap-2 px-3.5 text-xs font-medium">
           <span aria-hidden className={cn(
             "size-1.5 rounded-full bg-muted-foreground",
-            attention ? "bg-[var(--admin-amber)]" : summary.live && "bg-[var(--admin-green)]",
+            attention ? "bg-[var(--admin-amber)]" : (summary.live || activeBackfills.length > 0) && "bg-[var(--admin-green)]",
           )} />
           {summary.failed ? `${summary.failed} failed ${summary.failed === 1 ? "job" : "jobs"}`
             : delayed ? "Waiting for Spotify poller"
+            : activeBackfills.length ? `${activeBackfills.length} backfill${activeBackfills.length === 1 ? "" : "s"} running`
             : summary.enabled ? "Workers healthy" : "Spotify poller off"}
-          <span className="ml-auto font-mono text-muted-foreground">{summary.pending} queued</span>
+          <span className="ml-auto font-mono text-muted-foreground">{summary.pending.toLocaleString()} queued</span>
           <ChevronDown aria-hidden size={15} className="group-open:rotate-180" />
         </summary>
         {workerCells}
       </details>
+    </section>
+  );
+}
+
+function CoverageStrip({ coverage, jobsByType, backfills, disabled, onEnrichMissing }: {
+  coverage: AdminDashboardData["coverage"];
+  jobsByType: AdminDashboardData["jobsByType"];
+  backfills: AdminDashboardData["backfills"];
+  disabled: boolean;
+  onEnrichMissing: () => void;
+}) {
+  const backfillByName = new Map(backfills.map((b) => [b.name, b]));
+  const pct = (done: number, total: number) => (total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0);
+  const previewsBackfill = backfillByName.get("previews");
+  const trackEmbBackfill = backfillByName.get("track_embeddings");
+  const audioFeatBackfill = backfillByName.get("audio_features");
+  const enrichQueued = jobsByType.enrich_album.pending + jobsByType.enrich_album.running;
+  const metaQueued = jobsByType.recompute_metadata_vec.pending + jobsByType.recompute_metadata_vec.running;
+  const audioQueued = jobsByType.embed_audio.pending + jobsByType.embed_audio.running;
+  const missingEnrichment = Math.max(0, coverage.albums.total - coverage.albums.withLabelOrYear);
+
+  const items: Array<{
+    label: string;
+    done: number;
+    total: number;
+    unit: string;
+    sub: string;
+    badge?: { text: string; active?: boolean };
+    action?: ReactNode;
+  }> = [
+    {
+      label: "Stored previews",
+      done: coverage.tracks.withStoredPreview,
+      total: coverage.tracks.total,
+      unit: "tracks",
+      sub: `${coverage.albums.withStoredPreviews.toLocaleString()} / ${coverage.albums.total.toLocaleString()} albums`,
+      badge: previewsBackfill?.active
+        ? { text: `Running ${previewsBackfill.processed.toLocaleString()}/${previewsBackfill.total.toLocaleString()}`, active: true }
+        : undefined,
+    },
+    {
+      label: "Album audio vectors",
+      done: coverage.albums.withAudioVecs,
+      total: coverage.albums.total,
+      unit: "albums",
+      sub: "EffNet + CLAP",
+      badge: audioQueued > 0 ? { text: `${audioQueued.toLocaleString()} queued`, active: true } : undefined,
+    },
+    {
+      label: "Track audio vectors",
+      done: coverage.tracks.withAudioVecs,
+      total: coverage.tracks.withStoredPreview || coverage.tracks.total,
+      unit: "tracks",
+      sub: `${coverage.tracks.withStoredPreview.toLocaleString()} tracks with stored audio`,
+      badge: trackEmbBackfill?.active
+        ? { text: `Running ${trackEmbBackfill.processed.toLocaleString()}/${trackEmbBackfill.total.toLocaleString()}`, active: true }
+        : undefined,
+    },
+    {
+      label: "Audio features",
+      done: coverage.albums.withAudioFeatures,
+      total: coverage.albums.total,
+      unit: "albums",
+      sub: `${coverage.tracks.withAudioFeatures.toLocaleString()} tracks (BPM, key, moods)`,
+      badge: audioFeatBackfill?.active
+        ? { text: `Running ${audioFeatBackfill.processed.toLocaleString()}/${audioFeatBackfill.total.toLocaleString()}`, active: true }
+        : undefined,
+    },
+    {
+      label: "Label & original year",
+      done: coverage.albums.withLabelOrYear,
+      total: coverage.albums.total,
+      unit: "albums",
+      sub: enrichQueued > 0
+        ? `${enrichQueued.toLocaleString()} enriching (updates metadata_vec live)`
+        : `${missingEnrichment.toLocaleString()} albums missing`,
+      badge: enrichQueued > 0 ? { text: `${enrichQueued.toLocaleString()} queued`, active: true } : undefined,
+      action: missingEnrichment > 0 && enrichQueued === 0 ? (
+        <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[0.7rem]" disabled={disabled} onClick={onEnrichMissing}>
+          Enrich missing
+        </Button>
+      ) : undefined,
+    },
+    {
+      label: "Metadata vectors",
+      done: coverage.albums.withMetadataVec,
+      total: coverage.albums.total,
+      unit: "albums",
+      sub: "Genres, era, label, notes",
+      badge: metaQueued > 0 ? { text: `${metaQueued.toLocaleString()} queued`, active: true } : undefined,
+    },
+  ];
+
+  return (
+    <section aria-label="Catalog coverage and backfills">
+      <div className="mb-2.5 flex items-baseline justify-between gap-2">
+        <h2 className="text-sm font-semibold tracking-tight text-muted-foreground">Catalog coverage &amp; backfills</h2>
+        <span className="font-mono text-xs tabular-nums text-muted-foreground">
+          {coverage.albums.total.toLocaleString()} albums · {coverage.tracks.total.toLocaleString()} tracks
+        </span>
+      </div>
+      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+        {items.map((item) => {
+          const percent = pct(item.done, item.total);
+          return (
+            <div key={item.label} className={cn(panel, "flex flex-col gap-2 px-3.5 py-3")}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium">{item.label}</span>
+                {item.badge ? (
+                  <span className={cn(chip, item.badge.active && readyChip, "font-mono text-[0.7rem]")}>
+                    {item.badge.active && <span aria-hidden className="size-1.5 rounded-full bg-current" />}
+                    {item.badge.text}
+                  </span>
+                ) : item.action ? (
+                  item.action
+                ) : (
+                  <span className="font-mono text-xs tabular-nums text-muted-foreground">{percent}%</span>
+                )}
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted" role="progressbar" aria-label={item.label} aria-valuenow={percent}>
+                <div className="h-full rounded-full bg-foreground transition-[width]" style={{ width: `${percent}%` }} />
+              </div>
+              <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+                <span className="font-mono tabular-nums text-foreground">
+                  {item.done.toLocaleString()} / {item.total.toLocaleString()} <span className="font-sans text-muted-foreground">{item.unit}</span>
+                </span>
+                <span className="truncate">{item.sub}</span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </section>
   );
 }
@@ -343,7 +500,19 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
         </div>
       </header>
 
-      <WorkerStrip summary={jobsSummary} artworkCount={pendingArtistArtwork.length} />
+      <WorkerStrip
+        summary={jobsSummary}
+        jobsByType={data.jobsByType}
+        backfills={data.backfills}
+        artworkCount={pendingArtistArtwork.length}
+      />
+      <CoverageStrip
+        coverage={data.coverage}
+        jobsByType={data.jobsByType}
+        backfills={data.backfills}
+        disabled={busy || refreshing}
+        onEnrichMissing={() => decide("/api/admin/jobs/enrich-missing", "Queued missing albums for enrichment (updates metadata_vec as it runs).")}
+      />
       <div role="status" className={cn("text-sm text-[var(--admin-green)]", !status && "sr-only")}>{status}</div>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 

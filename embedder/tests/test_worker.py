@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import signal
 import sys
@@ -542,3 +543,30 @@ def test_audio_genre_sql_preserves_metadata_and_deduplicates_jobs(postgres_url, 
         if job_status in {"completed", "running"}:
             expected.append(job_status)
         assert sorted(statuses) == sorted(expected)
+
+
+def test_report_backfill_writes_heartbeat_and_swallows_db_errors():
+    calls = []
+
+    class FakeConn:
+        def execute(self, sql, params):
+            calls.append((sql, params))
+
+    worker._report_backfill(FakeConn(), "previews", "running", 42, 100, "420 previews saved")
+    assert len(calls) == 1
+    sql, (key, raw_json) = calls[0]
+    assert sql == worker.REPORT_BACKFILL
+    assert key == "backfill:previews"
+    payload = json.loads(raw_json)
+    assert payload["name"] == "previews"
+    assert payload["status"] == "running"
+    assert payload["processed"] == 42
+    assert payload["total"] == 100
+    assert payload["detail"] == "420 previews saved"
+    assert "updatedAt" in payload
+
+    class BrokenConn:
+        def execute(self, *_args, **_kwargs):
+            raise psycopg.OperationalError("boom")
+
+    worker._report_backfill(BrokenConn(), "previews", "running", 1, 10)
