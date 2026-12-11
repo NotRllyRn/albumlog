@@ -373,6 +373,7 @@ const playbackDetails = z.object({
   trackTitle: z.string().min(1),
   trackSpotifyId: z.string().nullable(),
   linkedTrackSpotifyId: z.string().nullish(),
+  spotifyAlbumId: z.string().nullish(),
   artistName: z.string().nullish(),
   albumTitle: z.string().nullish(),
   coverUrl: z.string().nullish(),
@@ -389,7 +390,7 @@ export async function getNowPlaying(now = Date.now()) {
     state: playbackState,
     album: {
       slug: albums.slug, title: albums.title, status: albums.status, hidden: albums.hidden,
-      coverUrl: albums.coverUrl, coverPath: albums.coverPath,
+      coverUrl: albums.coverUrl, coverPath: albums.coverPath, spotifyId: albums.spotifyId,
     },
     snapshot: appSettings.value,
   }).from(playbackState).leftJoin(albums, eq(playbackState.albumId, albums.id))
@@ -418,6 +419,7 @@ export async function getNowPlaying(now = Date.now()) {
       type: itemType, title: trackTitle, artistName: artistName ?? null, albumTitle: row.album?.title ?? albumTitle ?? null,
       // Live playback shows titles and artwork while unpublished albums have no review link.
       albumSlug: row.album?.status === "in_progress" || row.album?.status === "listen_to" ? null : row.album?.slug ?? null,
+      spotifyAlbumId: live.data.spotifyAlbumId ?? row.album?.spotifyId ?? null,
       coverUrl: mediaUrl(row.album?.coverPath) ?? row.album?.coverUrl ?? coverUrl ?? null,
       spotifyTrackId: trackSpotifyId,
       spotifyUrl: spotifyUrl ?? (trackSpotifyId ? `https://open.spotify.com/${itemType}/${encodeURIComponent(trackSpotifyId)}` : null),

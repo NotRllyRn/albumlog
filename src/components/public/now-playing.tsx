@@ -106,7 +106,11 @@ export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun;
       <div className="hh-room">
         <NowPlaying3D
           checked={checked} cover={cover}
-          trackKey={track ? JSON.stringify([track.spotifyTrackId, track.title, track.artistName, track.albumTitle]) : null}
+          trackKey={track ? JSON.stringify(
+            track.spotifyAlbumId
+              ? ["release", track.spotifyAlbumId]
+              : [track.type, track.albumSlug ?? track.albumTitle ?? track.title, track.artistName, cover],
+          ) : null}
           fallback={track ? (
             // eslint-disable-next-line @next/next/no-img-element
             cover ? <img className="cover-img" src={cover} alt="" decoding="async" /> : <span className="np-fallback-title">{track.albumTitle ?? track.title}</span>

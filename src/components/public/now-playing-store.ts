@@ -8,8 +8,21 @@ import type { NowPlayingData } from "@/components/public/types";
  * One shared poller for GET /api/now-playing. The header pill and the /stats hero both subscribe,
  * so the site makes a single request every 15s, and none while the tab is hidden.
  */
+const activePollMs = 10_000;
 const pollMs = 15_000;
 const playbackTtlMs = 90_000;
+
+function nextPollDelay(data: NowPlayingData | null, receivedAt: number) {
+  const track = data?.isPlaying ? data.track : null;
+  if (!track) return pollMs;
+  if (track.durationMs != null && track.positionMs != null) {
+    const base = (data?.updatedAt ? Date.parse(data.updatedAt) : NaN) || receivedAt;
+    const elapsed = Number.isFinite(base) ? Math.max(0, Date.now() - base) : 0;
+    const remaining = Math.max(0, track.durationMs - (track.positionMs + elapsed));
+    return Math.min(activePollMs, Math.max(3_000, remaining + 1_500));
+  }
+  return activePollMs;
+}
 
 export type NowPlayingState = { data: NowPlayingData | null; receivedAt: number; checked: boolean };
 
@@ -48,7 +61,7 @@ async function poll() {
   } finally {
     if (inflight === controller) {
       inflight = null;
-      schedule();
+      schedule(nextPollDelay(state.data, state.receivedAt));
     }
   }
 }
