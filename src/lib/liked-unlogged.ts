@@ -200,6 +200,44 @@ export const likedUnloggedPublishInput = z.strictObject({
 });
 
 export const likedUnloggedDismissInput = z.strictObject({ spotifyId: spotifyAlbumId, dismissed: z.boolean() });
+export const likedUnloggedUnlikeInput = z.strictObject({ spotifyId: spotifyAlbumId });
+
+export async function removeLikedSongsForUnloggedAlbum(
+  db: Database,
+  spotify: Pick<SpotifyClient, "removeSavedTracks">,
+  spotifyId: string,
+): Promise<{ removedTracks: number }> {
+  if (!isSpotifyAlbumId(spotifyId)) throw new CmsError("Invalid Spotify album ID.");
+  const [cached] = await db.select({ value: appSettings.value }).from(appSettings)
+    .where(eq(appSettings.key, likedAlbumsCacheKey));
+  const cache = (cached?.value as LikedAlbumsCache | undefined) ?? {};
+  const entry = cache[spotifyId];
+  if (!entry) throw new CmsError("Release not found in Liked Songs cache.", 404);
+
+  const trackIds = [...new Set(
+    entry.likedTracks.map((track) => track.spotifyId).filter((id): id is string => isSpotifyAlbumId(id)),
+  )];
+  if (!trackIds.length) {
+    throw new CmsError("No Spotify track IDs available to remove for this release.", 409);
+  }
+
+  await spotify.removeSavedTracks(trackIds);
+
+  const updatedAt = new Date();
+  await db.transaction(async (tx) => {
+    await tx.update(appSettings).set({
+      value: sql`${appSettings.value} - ${spotifyId}::text`,
+      updatedAt,
+    }).where(eq(appSettings.key, likedAlbumsCacheKey));
+    await tx.update(appSettings).set({
+      value: sql`${appSettings.value} - ${spotifyId}::text`,
+      updatedAt,
+    }).where(eq(appSettings.key, dismissedKey));
+    await tx.update(tracks).set({ spotifyLiked: false }).where(inArray(tracks.spotifyId, trackIds));
+  });
+
+  return { removedTracks: trackIds.length };
+}
 
 export async function setLikedUnloggedDismissed(db: Database | Transaction, spotifyId: string, dismissed: boolean) {
   if (!isSpotifyAlbumId(spotifyId)) throw new CmsError("Invalid Spotify album ID.");

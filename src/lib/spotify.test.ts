@@ -260,6 +260,26 @@ describe("Spotify requests", () => {
     ]);
   });
 
+  it("removes saved tracks with /me/library fallback and validates IDs", async () => {
+    const { request, spotify } = setup();
+    const first = "7oaL3NSaRM2b2shvafGB1w";
+    const second = "6NwBQIHvjESzdQhKqXY9Ke";
+    request.mockResolvedValueOnce(noContent());
+    request.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    request.mockResolvedValueOnce(noContent());
+
+    await spotify.removeSavedTracks([first, second, first]);
+    await spotify.removeSavedTracks([first]);
+    await expect(spotify.removeSavedTracks([])).rejects.toMatchObject({ status: 400 });
+    await expect(spotify.removeSavedTracks(["not-an-id"])).rejects.toMatchObject({ status: 400 });
+
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [`https://api.spotify.com/v1/me/tracks?ids=${first}%2C${second}`, "DELETE"],
+      [`https://api.spotify.com/v1/me/tracks?ids=${first}`, "DELETE"],
+      [`https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3A${first}`, "DELETE"],
+    ]);
+  });
+
   it("rejects malformed and multiple Spotify album IDs before performing any library request", async () => {
     const { request, store, spotify } = setup();
     const id = "7oaL3NSaRM2b2shvafGB1w";

@@ -469,6 +469,23 @@ export class SpotifyClient {
   removeAlbumsFromLibrary(spotifyIds: string[]) {
     return this.updateLibrary("DELETE", spotifyIds);
   }
+
+  async removeSavedTracks(trackIds: string[]) {
+    const unique = [...new Set(trackIds)];
+    if (!unique.length || unique.some((id) => !isSpotifyAlbumId(id))) {
+      throw new SpotifyError("Expected one or more valid Spotify track IDs.", 400);
+    }
+    for (let offset = 0; offset < unique.length; offset += 40) {
+      const batch = unique.slice(offset, offset + 40);
+      try {
+        await this.apiRequest(`/me/tracks?${new URLSearchParams({ ids: batch.join(",") })}`, "DELETE");
+      } catch (error) {
+        if (!isSpotifyError(error) || ![403, 404, 405, 410].includes(error.status)) throw error;
+        const uris = batch.map((id) => `spotify:track:${id}`).join(",");
+        await this.apiRequest(`/me/library?${new URLSearchParams({ uris })}`, "DELETE");
+      }
+    }
+  }
 }
 
 const spotifyGlobal = globalThis as typeof globalThis & { albumlogSpotify?: SpotifyClient };

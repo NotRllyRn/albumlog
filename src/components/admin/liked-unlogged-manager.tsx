@@ -125,7 +125,7 @@ function DuplicateNotice({ item, canReview = true }: { item: LikedUnloggedItem; 
 }
 
 function LikedAlbumRow({
-  item, dismissed, busy, highlighted, onPublish, onDismiss,
+  item, dismissed, busy, highlighted, onPublish, onDismiss, onUnlike,
 }: {
   item: LikedUnloggedItem;
   dismissed: boolean;
@@ -133,9 +133,12 @@ function LikedAlbumRow({
   highlighted: boolean;
   onPublish: () => void;
   onDismiss: () => void;
+  onUnlike: () => void;
 }) {
   const headingId = useId();
+  const [confirmUnlike, setConfirmUnlike] = useState(false);
   const likedCount = item.likedTracks.length;
+  const removableCount = item.likedTracks.filter((track) => Boolean(track.spotifyId)).length;
   const days = item.dateSuggestions.length;
   const meta = [item.artistNames.join(", "), item.releaseDate?.slice(0, 4)].filter(Boolean).join(" · ");
 
@@ -157,6 +160,25 @@ function LikedAlbumRow({
       <div className="col-span-2 flex flex-wrap items-start gap-2 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:justify-end">
         {!dismissed && <Button type="button" className="h-10"
           disabled={busy || item.catalogConflict || item.inCatalogAlbum?.hidden} onClick={onPublish}>Publish to site</Button>}
+        {removableCount > 0 && (
+          confirmUnlike ? (
+            <>
+              <Button type="button" variant="destructive" className="h-10" disabled={busy}
+                onClick={() => { setConfirmUnlike(false); onUnlike(); }}>
+                Confirm unlike ({removableCount})
+              </Button>
+              <Button type="button" variant="ghost" className="h-10 text-muted-foreground" disabled={busy}
+                onClick={() => setConfirmUnlike(false)}>
+                Cancel
+              </Button>
+            </>
+          ) : (
+            <Button type="button" variant="outline" className="h-10 hover:border-destructive/40 hover:text-destructive"
+              disabled={busy} onClick={() => setConfirmUnlike(true)}>
+              Remove liked {removableCount === 1 ? "song" : "songs"}
+            </Button>
+          )
+        )}
         <Button type="button" variant="ghost" className="h-10 text-muted-foreground" disabled={busy} onClick={onDismiss}>
           {dismissed ? "Restore" : "Dismiss"}
         </Button>
@@ -445,6 +467,13 @@ export function LikedUnloggedManager({ initialReport }: { initialReport: LikedUn
             <LikedAlbumRow key={item.spotifyId} item={item} dismissed={tab === "dismissed"} busy={operation !== null}
               highlighted={anchorId === `liked-${item.spotifyId}`}
               onPublish={() => setSelected(item)}
+              onUnlike={() => void run(`unlike:${item.spotifyId}`, async () => {
+                const result = await cmsRequest<{ removedTracks: number; report: LikedUnloggedReport }>(
+                  `${endpoint}/unlike`, "POST", { spotifyId: item.spotifyId },
+                );
+                setNote(`Removed ${plural(result.removedTracks, "liked song")} for ${item.title} from Spotify.`);
+                return result.report;
+              })}
               onDismiss={() => void run(item.spotifyId, () => cmsRequest<LikedUnloggedReport>(`${endpoint}/dismiss`, "POST", {
                 spotifyId: item.spotifyId, dismissed: tab !== "dismissed",
               }))} />
