@@ -410,6 +410,38 @@
     display: flex; flex-direction: column; gap: 6px;
     & .icon-btn { box-shadow: var(--shadow-sm); }
   }
+  & .graph-build-trigger {
+    flex: none;
+    &[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--accent); }
+  }
+  & .graph-build-dock {
+    position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 6;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    max-width: calc(100% - 24px); padding: 8px 14px; border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: color-mix(in srgb, var(--paper-raised) 94%, transparent);
+    backdrop-filter: blur(12px); box-shadow: var(--shadow-md);
+    animation: drop-in 160ms var(--ease);
+  }
+  & .build-dock-actions { display: flex; align-items: center; gap: 4px; }
+  & .build-btn { width: 32px; height: 32px; }
+  & .build-dock-speed { display: flex; align-items: center; gap: 8px; min-width: 165px; }
+  & .build-dock-label { font-size: 0.72rem; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+  & .build-range { width: 108px; height: 20px; }
+  & .build-dock-meta {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 0.72rem; font-weight: 600; color: var(--ink); white-space: nowrap;
+  }
+  & .build-status-tag {
+    font-family: var(--mono); font-size: 0.66rem; color: var(--ink-3);
+    text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  & .build-camera-pill {
+    padding: 3px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+    background: color-mix(in srgb, var(--accent) 10%, var(--paper-raised));
+    color: var(--accent); font-size: 0.68rem; font-weight: 600; cursor: pointer;
+    &:hover { background: color-mix(in srgb, var(--accent) 18%, var(--paper-raised)); }
+  }
 
   & .inspector {
     position: absolute; z-index: 10; top: 12px; right: 12px; bottom: 12px; width: 360px; display: flex; flex-direction: column;
@@ -418,6 +450,7 @@
   }
   & .graph-stage[data-inspecting] .graph-controls-br { right: 384px; }
   & .graph-stage[data-inspecting] .graph-legend { max-width: calc(100% - 540px); }
+  & .graph-stage[data-inspecting] .graph-build-dock { left: calc((100% - 372px) / 2); max-width: calc(100% - 396px); }
   & .sheet-grip { display: none; }
   & .inspector-close { position: absolute; top: 12px; right: 12px; z-index: 2; }
   & .inspector-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 18px 18px 22px; overflow-wrap: anywhere; }

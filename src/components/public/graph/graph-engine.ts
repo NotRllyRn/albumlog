@@ -4,6 +4,10 @@ import {
 } from "@/lib/graph-layout";
 
 import { CanvasGraphRenderer, clamp, EdgeStyle, nodeColor, NodeStyle, type Palette } from "./graph-renderer";
+import {
+  computeBuildCameraTarget, computeBuildOrder, DEFAULT_BUILD_RATE, MANUAL_CAMERA_HOLD_MS,
+  MAX_BUILD_RATE, MIN_BUILD_RATE,
+} from "./live-build";
 import type { DragPosition, PhysicsCommand, PhysicsFrame } from "./physics.worker";
 import { WebGLGraphRenderer } from "./webgl-renderer";
 
@@ -23,7 +27,31 @@ type CanvasEventMap = HTMLElementEventMap & { webglcontextlost: Event; webglcont
 type Box = { x: number; y: number; w: number; h: number };
 type GraphControls = { mode: string; minSimilarity: number; forces: GraphForces };
 export type HoverInfo = { id: string; x: number; y: number } | null;
-type Callbacks = { onHover: (hover: HoverInfo) => void; onSelect: (id: string | null) => void };
+export type LiveBuildStatus = "idle" | "running" | "paused" | "done";
+export type LiveBuildSnapshot = {
+  status: LiveBuildStatus;
+  revealed: number;
+  total: number;
+  manualCamera: boolean;
+};
+type LiveBuildState = {
+  status: Exclude<LiveBuildStatus, "idle">;
+  order: Node[];
+  revealed: number;
+  accumulator: number;
+  rate: number;
+  lastTick: number;
+  manualUntil: number;
+  visibleSet: Set<string>;
+  lastEmittedAt: number;
+  lastEmittedManual: boolean;
+  lastEmittedStatus: LiveBuildStatus;
+};
+type Callbacks = {
+  onHover: (hover: HoverInfo) => void;
+  onSelect: (id: string | null) => void;
+  onBuildChange?: (snapshot: LiveBuildSnapshot) => void;
+};
 
 const labelZoom = 0.45;
 const tapSlop = 5;
@@ -133,6 +161,7 @@ export class GraphEngine {
   private gesture: { kind: "pan" | "node" | "pinch"; node?: Node; startX: number; startY: number; moved: boolean; distance?: number } | null = null;
   private palette: Palette | null = null;
   private fitted = false;
+  private buildState: LiveBuildState | null = null;
   private readonly observer: ResizeObserver;
   private readonly reduced: boolean;
   private readonly cleanup: (() => void)[] = [];
@@ -193,6 +222,10 @@ export class GraphEngine {
   // ---------- Data ----------
 
   setGraph(input: GraphInputNode[], links: GraphInputEdge[], { mode, minSimilarity, forces }: GraphControls) {
+    if (this.buildState) {
+      this.buildState = null;
+      this.emitBuildChange(true);
+    }
     this.gesture = null;
     const captured = [...this.pointers.keys()];
     this.pointers.clear();
@@ -332,6 +365,166 @@ export class GraphEngine {
     this.requestDraw();
   }
 
+  // ---------- Live Build ----------
+
+  startLiveBuild(rate = DEFAULT_BUILD_RATE) {
+    const eligible = this.list.filter((node) => !this.hidden.has(node.kind));
+    if (!eligible.length) return;
+    const activeEdges = this.edges
+      .filter((edge) => !this.hidden.has(edge.source.kind) && !this.hidden.has(edge.target.kind)
+        && (edge.external || edge.similarity >= this.minSimilarity))
+      .map((edge) => ({ sourceId: edge.source.id, targetId: edge.target.id, similarity: edge.similarity }));
+    const seedId = this.selected && eligible.some((node) => node.id === this.selected) ? this.selected : null;
+    const order = computeBuildOrder(eligible, activeEdges, seedId);
+    const now = performance.now();
+    const visibleSet = new Set<string>([order[0].id]);
+    this.buildState = {
+      status: order.length <= 1 ? "done" : "running",
+      order,
+      revealed: 1,
+      accumulator: 0,
+      rate: clamp(rate, MIN_BUILD_RATE, MAX_BUILD_RATE),
+      lastTick: now,
+      manualUntil: 0,
+      visibleSet,
+      lastEmittedAt: 0,
+      lastEmittedManual: false,
+      lastEmittedStatus: "idle",
+    };
+    this.tween = null;
+    this.fitAfterSettle = false;
+    this.setHover(null);
+    const startCamera = computeBuildCameraTarget([order[0]], this.width, this.height);
+    if (startCamera) this.view = startCamera;
+    this.emitBuildChange(true);
+    this.requestDraw();
+  }
+
+  pauseLiveBuild() {
+    if (!this.buildState || this.buildState.status !== "running") return;
+    this.buildState.status = "paused";
+    this.emitBuildChange(true);
+    this.requestDraw();
+  }
+
+  resumeLiveBuild() {
+    if (!this.buildState || this.buildState.status !== "paused") return;
+    this.buildState.status = this.buildState.revealed >= this.buildState.order.length ? "done" : "running";
+    this.buildState.lastTick = performance.now();
+    this.emitBuildChange(true);
+    this.wake();
+  }
+
+  restartLiveBuild(rate?: number) {
+    this.startLiveBuild(rate ?? this.buildState?.rate ?? DEFAULT_BUILD_RATE);
+  }
+
+  stopLiveBuild() {
+    if (!this.buildState) return;
+    this.buildState = null;
+    this.emitBuildChange(true);
+    this.fit(true);
+    this.requestDraw();
+  }
+
+  setLiveBuildRate(rate: number) {
+    if (!this.buildState) return;
+    this.buildState.rate = clamp(rate, MIN_BUILD_RATE, MAX_BUILD_RATE);
+  }
+
+  resumeLiveBuildCamera() {
+    if (!this.buildState) return;
+    this.buildState.manualUntil = 0;
+    this.buildState.lastTick = performance.now();
+    this.emitBuildChange(true);
+    this.wake();
+  }
+
+  private markManualCamera() {
+    if (!this.buildState) return;
+    this.buildState.manualUntil = performance.now() + MANUAL_CAMERA_HOLD_MS;
+    this.emitBuildChange(true);
+    this.wake();
+  }
+
+  private emitBuildChange(force = false, now = performance.now()) {
+    if (!this.callbacks.onBuildChange) return;
+    const build = this.buildState;
+    if (!build) {
+      this.callbacks.onBuildChange({ status: "idle", revealed: 0, total: 0, manualCamera: false });
+      return;
+    }
+    const manualCamera = now < build.manualUntil;
+    if (!force && build.lastEmittedStatus === build.status && build.lastEmittedManual === manualCamera && now - build.lastEmittedAt < 90) {
+      return;
+    }
+    build.lastEmittedAt = now;
+    build.lastEmittedManual = manualCamera;
+    build.lastEmittedStatus = build.status;
+    this.callbacks.onBuildChange({
+      status: build.status,
+      revealed: build.revealed,
+      total: build.order.length,
+      manualCamera,
+    });
+  }
+
+  private stepLiveBuild(now: number): boolean {
+    const build = this.buildState;
+    if (!build) return false;
+    const dt = Math.min(100, Math.max(0, now - build.lastTick));
+    build.lastTick = now;
+    let keepRunning = false;
+
+    if (build.status === "running" && build.revealed < build.order.length) {
+      build.accumulator += (dt / 1000) * build.rate;
+      const toAdd = Math.floor(build.accumulator);
+      if (toAdd > 0) {
+        build.accumulator -= toAdd;
+        const nextRevealed = Math.min(build.order.length, build.revealed + toAdd);
+        for (let i = build.revealed; i < nextRevealed; i++) {
+          build.visibleSet.add(build.order[i].id);
+        }
+        build.revealed = nextRevealed;
+        this.needsDraw = true;
+      }
+      if (build.revealed >= build.order.length) {
+        build.status = "done";
+      } else {
+        keepRunning = true;
+      }
+    }
+
+    const manualActive = now < build.manualUntil;
+    if (manualActive) {
+      keepRunning = true;
+    } else if (!this.gesture && !this.tween && (build.status === "running" || build.status === "done")) {
+      const target = computeBuildCameraTarget(build.order.slice(0, build.revealed), this.width, this.height);
+      if (target) {
+        const diffK = Math.abs(target.k - this.view.k);
+        const diffX = Math.abs(target.x - this.view.x);
+        const diffY = Math.abs(target.y - this.view.y);
+        if (diffK > 0.0008 || diffX > 0.4 || diffY > 0.4) {
+          if (this.reduced) {
+            this.view = target;
+          } else {
+            const alpha = 1 - Math.exp(-Math.max(dt, 16) * 0.0045);
+            this.view = {
+              k: this.view.k + (target.k - this.view.k) * alpha,
+              x: this.view.x + (target.x - this.view.x) * alpha,
+              y: this.view.y + (target.y - this.view.y) * alpha,
+            };
+            keepRunning = true;
+          }
+          this.needsDraw = true;
+        }
+      }
+    }
+
+    this.emitBuildChange(false, now);
+    return keepRunning;
+  }
+
   // ---------- View ----------
 
   private resize() {
@@ -446,6 +639,7 @@ export class GraphEngine {
     this.view = { k, x: cx - world.x * k, y: cy - world.y * k };
     this.fitAfterSettle = false;
     this.tween = null;
+    this.markManualCamera();
     this.emitHover();
     this.requestDraw();
   }
@@ -595,7 +789,7 @@ export class GraphEngine {
   private step = (now: number) => {
     this.frame = 0;
     this.stepPhysics();
-    let active = false;
+    let active = this.stepLiveBuild(now);
     if (this.tween) {
       const t = clamp((now - this.tween.start) / 420, 0, 1);
       const ease = 1 - (1 - t) ** 3;
@@ -616,7 +810,8 @@ export class GraphEngine {
   // ---------- Pointer ----------
 
   private isHidden(node: Node | undefined) {
-    return !node || this.hidden.has(node.kind);
+    if (!node || this.hidden.has(node.kind)) return true;
+    return this.buildState !== null && !this.buildState.visibleSet.has(node.id);
   }
 
   private nodeAt(x: number, y: number) {
@@ -691,6 +886,7 @@ export class GraphEngine {
     if (gesture.kind === "pan") {
       this.view.x += point.x - last.x;
       this.view.y += point.y - last.y;
+      this.markManualCamera();
       this.requestDraw();
     } else if (gesture.node) {
       const world = this.toWorld(point.x, point.y);
@@ -740,8 +936,10 @@ export class GraphEngine {
     const pan = 60;
     const actions: Record<string, () => void> = {
       "+": () => this.zoomBy(1.25), "=": () => this.zoomBy(1.25), "-": () => this.zoomBy(0.8), "0": () => this.fit(),
-      ArrowLeft: () => { this.view.x += pan; }, ArrowRight: () => { this.view.x -= pan; },
-      ArrowUp: () => { this.view.y += pan; }, ArrowDown: () => { this.view.y -= pan; },
+      ArrowLeft: () => { this.view.x += pan; this.markManualCamera(); },
+      ArrowRight: () => { this.view.x -= pan; this.markManualCamera(); },
+      ArrowUp: () => { this.view.y += pan; this.markManualCamera(); },
+      ArrowDown: () => { this.view.y -= pan; this.markManualCamera(); },
       Escape: () => { this.selected = null; this.callbacks.onSelect(null); },
     };
     const action = actions[event.key];

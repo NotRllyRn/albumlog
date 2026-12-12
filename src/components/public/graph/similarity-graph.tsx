@@ -1,14 +1,15 @@
 "use client";
 
-import { Dices, Maximize, Minus, Plus, Search, SlidersHorizontal, X } from "lucide-react";
+import { Dices, Maximize, Minus, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Square, X } from "lucide-react";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { CoverArt } from "@/components/public/cover-art";
 import { useTheme } from "@/components/public/theme";
 import { DEFAULT_GRAPH_FORCES, DEFAULT_HYBRID_MIN_SIMILARITY, type GraphForces } from "@/lib/graph-layout";
 
-import { GraphEngine, type HoverInfo, type NodeKind } from "./graph-engine";
+import { GraphEngine, type HoverInfo, type LiveBuildSnapshot, type NodeKind } from "./graph-engine";
 import { GraphInspector, type InspectorTarget } from "./graph-inspector";
+import { buildRateToSlider, DEFAULT_BUILD_RATE, sliderToBuildRate } from "./live-build";
 import { RandomDialog } from "./random-dialog";
 import { modes, statusName, type AddState, type Discovery, type GraphAlbum, type GraphData, type Mode, type Release, type VibeResult } from "./types";
 
@@ -125,6 +126,8 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [adds, setAdds] = useState<Record<string, AddState>>({});
   const [saveToSpotify, setSaveToSpotify] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [build, setBuild] = useState<LiveBuildSnapshot>({ status: "idle", revealed: 0, total: 0, manualCamera: false });
+  const [buildRate, setBuildRate] = useState(DEFAULT_BUILD_RATE);
 
   const currentGraph = graphs[mode];
   const data = currentGraph ?? graphs.hybrid ?? initial;
@@ -142,7 +145,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   }, [discoveries]);
 
   useEffect(() => {
-    const instance = new GraphEngine(canvas.current!, { onHover: setHover, onSelect: setSelectedId });
+    const instance = new GraphEngine(canvas.current!, { onHover: setHover, onSelect: setSelectedId, onBuildChange: setBuild });
     engine.current = instance;
     return () => { instance.destroy(); engine.current = null; };
   }, []);
@@ -269,6 +272,19 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
           </div>
         </div>
         <VibeSearch onPick={select} onMatches={(matches) => engine.current?.setMatches(new Map(matches.map(({ id, similarity }) => [id, Number(similarity)])))} />
+        <button
+          type="button"
+          className="btn-secondary graph-build-trigger"
+          aria-pressed={build.status !== "idle"}
+          disabled={!data.nodes.length}
+          onClick={() => {
+            if (build.status === "idle") engine.current?.startLiveBuild(buildRate);
+            else engine.current?.stopLiveBuild();
+          }}
+        >
+          {build.status === "idle" ? <Play aria-hidden="true" /> : <Square aria-hidden="true" />}
+          {build.status === "idle" ? "Live build" : "Stop build"}
+        </button>
         <button type="button" className="btn-primary graph-pick" onClick={() => setPickerOpen(true)} aria-haspopup="dialog">
           <Dices aria-hidden="true" />Pick random
         </button>
@@ -294,6 +310,75 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
           <div className="graph-tooltip" style={{ left: hover.x, top: hover.y }} aria-hidden="true">
             <strong>{hoverTitle.title}</strong>
             <span>{"status" in hoverTitle ? statusName(hoverTitle.status) : hoverTitle.artistName}</span>
+          </div>
+        )}
+
+        {build.status !== "idle" && (
+          <div className="graph-build-dock" role="region" aria-label="Live graph build controls">
+            <div className="build-dock-actions">
+              {build.status === "running" ? (
+                <button type="button" className="icon-btn build-btn" aria-label="Pause live build" title="Pause"
+                  onClick={() => engine.current?.pauseLiveBuild()}>
+                  <Pause aria-hidden="true" />
+                </button>
+              ) : build.status === "paused" ? (
+                <button type="button" className="icon-btn build-btn" aria-label="Resume live build" title="Continue"
+                  onClick={() => engine.current?.resumeLiveBuild()}>
+                  <Play aria-hidden="true" />
+                </button>
+              ) : (
+                <button type="button" className="icon-btn build-btn" aria-label="Replay live build" title="Replay"
+                  onClick={() => engine.current?.restartLiveBuild(buildRate)}>
+                  <Play aria-hidden="true" />
+                </button>
+              )}
+              <button type="button" className="icon-btn build-btn" aria-label="Restart live build" title="Restart"
+                onClick={() => engine.current?.restartLiveBuild(buildRate)}>
+                <RotateCcw aria-hidden="true" />
+              </button>
+              <button type="button" className="icon-btn build-btn" aria-label="Stop live build and show full graph" title="Stop"
+                onClick={() => engine.current?.stopLiveBuild()}>
+                <Square aria-hidden="true" />
+              </button>
+            </div>
+            <div className="build-dock-speed">
+              <label htmlFor="graph-build-speed" className="build-dock-label">
+                Speed <span className="num">{buildRate}/s</span>
+              </label>
+              <input
+                id="graph-build-speed"
+                type="range"
+                className="focus-range build-range"
+                min={0}
+                max={100}
+                step={1}
+                value={buildRateToSlider(buildRate)}
+                aria-valuetext={`${buildRate} albums per second`}
+                style={{ "--fill": `${buildRateToSlider(buildRate)}%` } as React.CSSProperties}
+                onChange={(event) => {
+                  const nextRate = sliderToBuildRate(Number(event.target.value));
+                  setBuildRate(nextRate);
+                  engine.current?.setLiveBuildRate(nextRate);
+                }}
+              />
+            </div>
+            <div className="build-dock-meta">
+              <span className="num">{build.revealed.toLocaleString()} / {build.total.toLocaleString()}</span>
+              {build.manualCamera ? (
+                <button
+                  type="button"
+                  className="build-camera-pill"
+                  title="Auto-zoom resumes after 6s of inactivity (click to follow now)"
+                  onClick={() => engine.current?.resumeLiveBuildCamera()}
+                >
+                  Manual zoom · follow
+                </button>
+              ) : (
+                <span className="build-status-tag">
+                  {build.status === "paused" ? "Paused" : build.status === "done" ? "Complete" : "Auto-zoom"}
+                </span>
+              )}
+            </div>
           </div>
         )}
 
