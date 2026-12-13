@@ -34,70 +34,125 @@ export function buildRateToSlider(rate: number): number {
 }
 
 /**
- * Order nodes organically via strongest-edge-first BFS starting from either a
- * user-selected seed node or the highest-degree central hub.
+ * Build an Obsidian-style random organic spawn order:
+ * starts from a random node (or selected seed), then mixes random neighbor-frontier
+ * picks (~65%) with random catalog jumps (~35%) so clusters bud organically while
+ * new islands pop up and get pulled together by live physics.
  */
 export function computeBuildOrder<T extends BuildNodeLike>(
   nodes: readonly T[],
   edges: readonly BuildEdgeLike[],
   seedId?: string | null,
+  random: () => number = Math.random,
 ): T[] {
   if (nodes.length <= 1) return [...nodes];
 
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  const neighbors = new Map<string, Array<{ id: string; similarity: number }>>();
+  const neighbors = new Map<string, string[]>();
   for (const node of nodes) neighbors.set(node.id, []);
   for (const edge of edges) {
     if (!byId.has(edge.sourceId) || !byId.has(edge.targetId) || edge.sourceId === edge.targetId) continue;
-    neighbors.get(edge.sourceId)!.push({ id: edge.targetId, similarity: edge.similarity });
-    neighbors.get(edge.targetId)!.push({ id: edge.sourceId, similarity: edge.similarity });
-  }
-  for (const list of neighbors.values()) {
-    list.sort((a, b) => b.similarity - a.similarity || a.id.localeCompare(b.id));
+    neighbors.get(edge.sourceId)!.push(edge.targetId);
+    neighbors.get(edge.targetId)!.push(edge.sourceId);
   }
 
-  let meanX = 0;
-  let meanY = 0;
-  for (const node of nodes) {
-    meanX += node.x;
-    meanY += node.y;
-  }
-  meanX /= nodes.length;
-  meanY /= nodes.length;
+  // O(1) swap-remove pool of unvisited nodes + O(1) swap-remove frontier of unvisited neighbors.
+  const remaining = [...nodes];
+  const remainingIndex = new Map<string, number>();
+  remaining.forEach((node, idx) => remainingIndex.set(node.id, idx));
 
-  const ranked = [...nodes].sort((a, b) => {
-    if (b.degree !== a.degree) return b.degree - a.degree;
-    const da = (a.x - meanX) ** 2 + (a.y - meanY) ** 2;
-    const db = (b.x - meanX) ** 2 + (b.y - meanY) ** 2;
-    return da - db || a.id.localeCompare(b.id);
-  });
+  const frontier: string[] = [];
+  const frontierIndex = new Map<string, number>();
+
+  const removeRemaining = (id: string) => {
+    const idx = remainingIndex.get(id);
+    if (idx === undefined) return;
+    const last = remaining.pop()!;
+    remainingIndex.delete(id);
+    if (idx < remaining.length) {
+      remaining[idx] = last;
+      remainingIndex.set(last.id, idx);
+    }
+  };
+
+  const removeFrontier = (id: string) => {
+    const idx = frontierIndex.get(id);
+    if (idx === undefined) return;
+    const last = frontier.pop()!;
+    frontierIndex.delete(id);
+    if (idx < frontier.length) {
+      frontier[idx] = last;
+      frontierIndex.set(last, idx);
+    }
+  };
 
   const visited = new Set<string>();
   const ordered: T[] = [];
 
-  const bfsFrom = (start: T) => {
-    visited.add(start.id);
-    const queue: T[] = [start];
-    let head = 0;
-    while (head < queue.length) {
-      const current = queue[head++];
-      ordered.push(current);
-      for (const next of neighbors.get(current.id) ?? []) {
-        if (visited.has(next.id)) continue;
-        visited.add(next.id);
-        const target = byId.get(next.id);
-        if (target) queue.push(target);
+  const visit = (node: T) => {
+    visited.add(node.id);
+    removeRemaining(node.id);
+    removeFrontier(node.id);
+    ordered.push(node);
+    for (const neighborId of neighbors.get(node.id) ?? []) {
+      if (!visited.has(neighborId) && !frontierIndex.has(neighborId)) {
+        frontierIndex.set(neighborId, frontier.length);
+        frontier.push(neighborId);
       }
     }
   };
 
-  if (seedId && byId.has(seedId)) {
-    bfsFrom(byId.get(seedId)!);
-  }
-  for (const candidate of ranked) {
-    if (!visited.has(candidate.id)) bfsFrom(candidate);
+  const first = seedId && byId.has(seedId)
+    ? byId.get(seedId)!
+    : remaining[Math.floor(random() * remaining.length)];
+  visit(first);
+
+  while (remaining.length > 0) {
+    let next: T;
+    if (frontier.length > 0 && random() < 0.65) {
+      const pickId = frontier[Math.floor(random() * frontier.length)];
+      next = byId.get(pickId)!;
+    } else {
+      next = remaining[Math.floor(random() * remaining.length)];
+    }
+    visit(next);
   }
   return ordered;
+}
+
+/**
+ * Pick a non-predetermined spawn position for a newly appearing node:
+ * - If it has already-spawned neighbors, spawn at a random angle & nearby offset from them.
+ * - Otherwise, spawn at a random angle around the current cluster's edge so physics pulls it in.
+ */
+export function computeSpawnPosition(
+  spawnedNeighbors: readonly { x: number; y: number }[],
+  revealed: readonly { x: number; y: number }[],
+  random: () => number = Math.random,
+): { x: number; y: number } {
+  const angle = random() * Math.PI * 2;
+  if (spawnedNeighbors.length > 0) {
+    const anchor = spawnedNeighbors[Math.floor(random() * spawnedNeighbors.length)];
+    const dist = 36 + random() * 64;
+    return { x: anchor.x + Math.cos(angle) * dist, y: anchor.y + Math.sin(angle) * dist };
+  }
+  if (!revealed.length) return { x: 0, y: 0 };
+
+  let sumX = 0;
+  let sumY = 0;
+  for (const node of revealed) {
+    sumX += node.x;
+    sumY += node.y;
+  }
+  const cx = sumX / revealed.length;
+  const cy = sumY / revealed.length;
+  let maxDist = 0;
+  for (const node of revealed) {
+    const d = Math.hypot(node.x - cx, node.y - cy);
+    if (d > maxDist) maxDist = d;
+  }
+  const dist = Math.max(75, maxDist * (0.45 + random() * 0.55) + 30);
+  return { x: cx + Math.cos(angle) * dist, y: cy + Math.sin(angle) * dist };
 }
 
 /**

@@ -5,10 +5,10 @@ import {
 
 import { CanvasGraphRenderer, clamp, EdgeStyle, nodeColor, NodeStyle, type Palette } from "./graph-renderer";
 import {
-  computeBuildCameraTarget, computeBuildOrder, DEFAULT_BUILD_RATE, MANUAL_CAMERA_HOLD_MS,
-  MAX_BUILD_RATE, MIN_BUILD_RATE,
+  computeBuildCameraTarget, computeBuildOrder, computeSpawnPosition, DEFAULT_BUILD_RATE,
+  MANUAL_CAMERA_HOLD_MS, MAX_BUILD_RATE, MIN_BUILD_RATE,
 } from "./live-build";
-import type { DragPosition, PhysicsCommand, PhysicsFrame } from "./physics.worker";
+import type { DragPosition, PhysicsCommand, PhysicsFrame, SpawnPosition } from "./physics.worker";
 import { WebGLGraphRenderer } from "./webgl-renderer";
 
 export type NodeKind = "reviewed" | "pending_review" | "listen_to" | "external";
@@ -43,6 +43,8 @@ type LiveBuildState = {
   lastTick: number;
   manualUntil: number;
   visibleSet: Set<string>;
+  neighborsById: Map<string, Node[]>;
+  savedPositions: Map<string, [number, number]>;
   lastEmittedAt: number;
   lastEmittedManual: boolean;
   lastEmittedStatus: LiveBuildStatus;
@@ -370,14 +372,30 @@ export class GraphEngine {
   startLiveBuild(rate = DEFAULT_BUILD_RATE) {
     const eligible = this.list.filter((node) => !this.hidden.has(node.kind));
     if (!eligible.length) return;
+    // Preserve canonical settled positions across restarts so Stop always restores cleanly.
+    const savedPositions = this.buildState?.savedPositions ?? new Map<string, [number, number]>(
+      this.list.map((node) => [node.id, [node.x, node.y]]),
+    );
     const activeEdges = this.edges
       .filter((edge) => !this.hidden.has(edge.source.kind) && !this.hidden.has(edge.target.kind)
         && (edge.external || edge.similarity >= this.minSimilarity))
       .map((edge) => ({ sourceId: edge.source.id, targetId: edge.target.id, similarity: edge.similarity }));
+    const neighborsById = new Map<string, Node[]>();
+    for (const node of eligible) neighborsById.set(node.id, []);
+    for (const edge of this.edges) {
+      if (this.hidden.has(edge.source.kind) || this.hidden.has(edge.target.kind)) continue;
+      if (!edge.external && edge.similarity < this.minSimilarity) continue;
+      neighborsById.get(edge.source.id)?.push(edge.target);
+      neighborsById.get(edge.target.id)?.push(edge.source);
+    }
+
     const seedId = this.selected && eligible.some((node) => node.id === this.selected) ? this.selected : null;
     const order = computeBuildOrder(eligible, activeEdges, seedId);
     const now = performance.now();
-    const visibleSet = new Set<string>([order[0].id]);
+    const first = order[0];
+    first.x = 0;
+    first.y = 0;
+    const visibleSet = new Set<string>([first.id]);
     this.buildState = {
       status: order.length <= 1 ? "done" : "running",
       order,
@@ -387,14 +405,35 @@ export class GraphEngine {
       lastTick: now,
       manualUntil: 0,
       visibleSet,
+      neighborsById,
+      savedPositions,
       lastEmittedAt: 0,
       lastEmittedManual: false,
       lastEmittedStatus: "idle",
     };
+
+    this.initPhysics();
+    const mask = new Uint8Array(this.list.length);
+    mask[first.index] = 1;
+    const initialSpawns: SpawnPosition[] = [{ index: first.index, x: 0, y: 0 }];
+    this.revision++;
+    this.running = true;
+    const { forces, minSimilarity } = this;
+    const command: PhysicsCommand = {
+      type: "build_init", activeMask: mask, spawns: initialSpawns, forces, minSimilarity, heat: 0.75,
+    };
+    this.worker?.postMessage(command);
+    if (this.fallbackLayout) {
+      this.fallbackLayout.setActiveMask(mask);
+      this.fallbackLayout.configure(forces, minSimilarity);
+      this.fallbackLayout.spawnNodes(initialSpawns, 0.75);
+    }
+
+    this.recomputeDegrees();
     this.tween = null;
     this.fitAfterSettle = false;
     this.setHover(null);
-    const startCamera = computeBuildCameraTarget([order[0]], this.width, this.height);
+    const startCamera = computeBuildCameraTarget([first], this.width, this.height);
     if (startCamera) this.view = startCamera;
     this.emitBuildChange(true);
     this.requestDraw();
@@ -420,8 +459,20 @@ export class GraphEngine {
   }
 
   stopLiveBuild() {
-    if (!this.buildState) return;
+    const build = this.buildState;
+    if (!build) return;
+    for (const node of this.list) {
+      const saved = build.savedPositions.get(node.id);
+      if (saved) {
+        node.x = saved[0];
+        node.y = saved[1];
+      }
+    }
     this.buildState = null;
+    this.worker?.postMessage({ type: "build_end" } satisfies PhysicsCommand);
+    this.fallbackLayout?.setActiveMask(null);
+    this.invalidatePhysics();
+    this.recomputeDegrees();
     this.emitBuildChange(true);
     this.fit(true);
     this.requestDraw();
@@ -482,10 +533,25 @@ export class GraphEngine {
       if (toAdd > 0) {
         build.accumulator -= toAdd;
         const nextRevealed = Math.min(build.order.length, build.revealed + toAdd);
+        const spawns: SpawnPosition[] = [];
+        const revealedSlice = build.order.slice(0, build.revealed);
         for (let i = build.revealed; i < nextRevealed; i++) {
-          build.visibleSet.add(build.order[i].id);
+          const node = build.order[i];
+          const spawnedNeighbors = (build.neighborsById.get(node.id) ?? []).filter((n) => build.visibleSet.has(n.id));
+          const pos = computeSpawnPosition(spawnedNeighbors, revealedSlice);
+          node.x = pos.x;
+          node.y = pos.y;
+          build.visibleSet.add(node.id);
+          revealedSlice.push(node);
+          spawns.push({ index: node.index, x: pos.x, y: pos.y });
         }
         build.revealed = nextRevealed;
+        this.recomputeDegrees();
+        const heat = build.revealed >= build.order.length ? 0.8 : 0.55;
+        this.revision++;
+        this.running = true;
+        this.worker?.postMessage({ type: "build_spawn", spawns, heat } satisfies PhysicsCommand);
+        this.fallbackLayout?.spawnNodes(spawns, heat);
         this.needsDraw = true;
       }
       if (build.revealed >= build.order.length) {
