@@ -1,16 +1,24 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import sharp from "sharp";
 
 import { albumArtists, albumGenres, albums, artists, genres, inProgressTracks, listenEvents, tracks } from "@/db/schema";
 import { albumProgress } from "@/lib/admin-dashboard";
-import { resolveArtist } from "@/lib/admin-cms";
+import { deleteAlbumInTransaction, resolveArtist } from "@/lib/admin-cms";
 import { normalizeBaseAlbumTitle, normalizeExactTitle, sameAlbumCredits } from "@/lib/album-identity";
 import { CmsError } from "@/lib/cms-api";
 import { albumCredits, type Database, primaryCredits, readCatalogCredits, type Transaction } from "@/lib/enrichment/catalog";
 import { getDiscogsRelease, type DiscogsReleaseDetail, type DiscogsSearchCandidate } from "@/lib/enrichment/discogs";
 import { downloadImage } from "@/lib/enrichment/media-download";
+import {
+  findVinylCandidatesForExtraction,
+  identifyVinylFromImages,
+  type VinylVisionExtraction,
+} from "@/lib/enrichment/vinyl-vision";
+import { readImage, storeImage } from "@/lib/media";
 import { updateAlbumMetadataVector } from "@/lib/metadata-vec";
 import { claimSlug } from "@/lib/slug";
 import { queueListeningJobs } from "@/lib/tracker";
+import { parseVinylScanState, type VinylScanState } from "@/lib/vinyl-scan-types";
 
 export type ExistingCatalogMatch = {
   id: string;
@@ -538,5 +546,349 @@ export async function updateVinylTrackProgress(
       Math.max(album.totalTracks ?? 0, catalog.length),
       catalog.map(({ id, spotifyId, discNumber, trackNumber }) => ({ id, spotifyId, discNumber, trackNumber })),
     );
+  });
+}
+
+const scanningDraftTitle = "Scanning vinyl…";
+
+export async function createVinylScanDraft(
+  db: Database,
+  rawBuffers: ReadonlyArray<Buffer>,
+  storePhoto: typeof storeImage = storeImage,
+) {
+  if (!rawBuffers.length || rawBuffers.length > 4) {
+    throw new CmsError("Provide between 1 and 4 vinyl sleeve photos.", 400);
+  }
+
+  const jpegBuffers: Buffer[] = [];
+  const photoPaths: string[] = [];
+  for (const raw of rawBuffers) {
+    let jpeg: Buffer;
+    try {
+      jpeg = await sharp(raw)
+        .rotate()
+        .resize({ width: 1200, height: 1200, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 84 })
+        .toBuffer();
+    } catch {
+      throw new CmsError("One of the uploaded files is not a supported image.", 400);
+    }
+    const stored = await storePhoto(jpeg);
+    if (!stored) throw new CmsError("Could not store uploaded sleeve photo.", 400);
+    jpegBuffers.push(jpeg);
+    photoPaths.push(stored.path);
+  }
+
+  const now = new Date();
+  const scanState: VinylScanState = {
+    status: "identifying",
+    photoPaths,
+    extracted: null,
+    candidates: [],
+    error: null,
+    createdAt: now.toISOString(),
+  };
+
+  const album = await db.transaction(async (tx) => (
+    claimSlug("vinyl-scan", "album", async (slug) => {
+      const [row] = await tx.insert(albums).values({
+        title: scanningDraftTitle,
+        slug,
+        status: "in_progress",
+        hidden: true,
+        coverPath: photoPaths[0] ?? null,
+        lastListenedAt: now,
+        providerMeta: {
+          activeMedium: "vinyl",
+          vinylScan: scanState,
+        },
+      }).onConflictDoNothing({ target: albums.slug }).returning({
+        id: albums.id,
+        title: albums.title,
+        slug: albums.slug,
+        status: albums.status,
+      });
+      return row;
+    })
+  ));
+
+  return { album, jpegBuffers, photoPaths };
+}
+
+export async function runVinylScanIdentification(
+  db: Database,
+  albumId: string,
+  buffers: ReadonlyArray<Buffer>,
+  deps?: {
+    identify?: (photos: ReadonlyArray<Buffer>) => Promise<VinylVisionExtraction>;
+    findCandidates?: (extracted: VinylVisionExtraction) => Promise<DiscogsSearchCandidate[]>;
+  },
+) {
+  try {
+    const extracted = await (deps?.identify ?? identifyVinylFromImages)(buffers);
+    const rawCandidates = await (deps?.findCandidates ?? findVinylCandidatesForExtraction)(extracted);
+    const candidates = await attachCatalogMatches(db, rawCandidates);
+    const detectedTitle = extracted.title
+      ? [extracted.artist, extracted.title].filter(Boolean).join(" — ").slice(0, 500)
+      : null;
+
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select({
+        id: albums.id,
+        title: albums.title,
+        providerMeta: albums.providerMeta,
+      }).from(albums).where(eq(albums.id, albumId)).for("update");
+      if (!row) return;
+      const currentScan = parseVinylScanState(row.providerMeta);
+      if (!currentScan) return;
+
+      const nextScan: VinylScanState = {
+        ...currentScan,
+        status: "ready",
+        extracted,
+        candidates,
+        error: null,
+      };
+      await tx.update(albums).set({
+        ...(row.title === scanningDraftTitle && detectedTitle ? { title: detectedTitle } : {}),
+        providerMeta: { ...row.providerMeta, vinylScan: nextScan },
+        updatedAt: new Date(),
+      }).where(eq(albums.id, albumId));
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not identify vinyl sleeve.";
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select({
+        id: albums.id,
+        providerMeta: albums.providerMeta,
+      }).from(albums).where(eq(albums.id, albumId)).for("update");
+      if (!row) return;
+      const currentScan = parseVinylScanState(row.providerMeta);
+      if (!currentScan) return;
+      const nextScan: VinylScanState = {
+        ...currentScan,
+        status: "error",
+        error: message,
+      };
+      await tx.update(albums).set({
+        providerMeta: { ...row.providerMeta, vinylScan: nextScan },
+        updatedAt: new Date(),
+      }).where(eq(albums.id, albumId));
+    });
+  }
+}
+
+export async function retryVinylScanFromStoredPhotos(
+  db: Database,
+  albumId: string,
+  readPhoto: typeof readImage = readImage,
+) {
+  const [row] = await db.select({
+    id: albums.id,
+    providerMeta: albums.providerMeta,
+  }).from(albums).where(eq(albums.id, albumId));
+  if (!row) throw new CmsError("Album not found.", 404);
+  const currentScan = parseVinylScanState(row.providerMeta);
+  if (!currentScan || !currentScan.photoPaths.length) {
+    throw new CmsError("No saved sleeve photos found for this album.", 400);
+  }
+
+  const buffers: Buffer[] = [];
+  for (const path of currentScan.photoPaths) {
+    const loaded = await readPhoto(path);
+    if (loaded) buffers.push(loaded.bytes);
+  }
+  if (!buffers.length) {
+    throw new CmsError("Saved sleeve photos could not be read from disk.", 404);
+  }
+
+  const nextScan: VinylScanState = {
+    ...currentScan,
+    status: "identifying",
+    error: null,
+  };
+  await db.update(albums).set({
+    providerMeta: { ...row.providerMeta, vinylScan: nextScan },
+    updatedAt: new Date(),
+  }).where(eq(albums.id, albumId));
+
+  return {
+    run: () => runVinylScanIdentification(db, albumId, buffers),
+  };
+}
+
+export async function dismissVinylScan(db: Database, albumId: string) {
+  const [updated] = await db.update(albums).set({
+    providerMeta: sql`${albums.providerMeta} - 'vinylScan'`,
+    updatedAt: new Date(),
+  }).where(eq(albums.id, albumId)).returning({ id: albums.id });
+  if (!updated) throw new CmsError("Album not found.", 404);
+}
+
+export async function applyVinylPressingToDraft(
+  db: Database,
+  input: {
+    draftAlbumId: string;
+    discogsId: string;
+    existingAlbumId?: string | null;
+    startMode: "in_progress" | "pending_review";
+    release?: DiscogsReleaseDetail;
+    downloadCover?: (url: string) => Promise<string>;
+  },
+) {
+  const release = input.release ?? await getDiscogsRelease(input.discogsId);
+  if (!release) throw new CmsError("Discogs release not found.", 404);
+
+  // If user chose an already-existing catalog album, link onto it and delete the temporary scan draft.
+  if (input.existingAlbumId && input.existingAlbumId !== input.draftAlbumId) {
+    const result = await startVinylTracking(db, {
+      discogsId: input.discogsId,
+      existingAlbumId: input.existingAlbumId,
+      startMode: input.startMode,
+      release,
+      downloadCover: input.downloadCover,
+    });
+    await db.transaction(async (tx) => {
+      const [draft] = await tx.select({ id: albums.id }).from(albums).where(eq(albums.id, input.draftAlbumId));
+      if (draft) await deleteAlbumInTransaction(tx, input.draftAlbumId);
+    });
+    return {
+      ...result,
+      mergedIntoExisting: true,
+    };
+  }
+
+  let storedCoverPath: string | null = null;
+  if (release.coverUrl) {
+    try {
+      storedCoverPath = await (input.downloadCover ?? downloadImage)(release.coverUrl);
+    } catch {
+      storedCoverPath = null;
+    }
+  }
+
+  const pressing: VinylPressingMeta = {
+    discogsId: release.discogsId,
+    label: release.recordLabel,
+    catno: release.catno,
+    country: release.country,
+    year: release.releaseYear,
+    format: release.formatSummary,
+  };
+  const now = new Date();
+
+  return db.transaction(async (tx) => {
+    const [draft] = await tx.select({
+      id: albums.id,
+      slug: albums.slug,
+      coverPath: albums.coverPath,
+      providerMeta: albums.providerMeta,
+    }).from(albums).where(eq(albums.id, input.draftAlbumId)).for("update");
+    if (!draft) throw new CmsError("Album not found.", 404);
+
+    const totalMs = release.tracks.reduce((sum, t) => sum + (t.durationMs ?? 0), 0);
+    const totalTracks = release.tracks.length || null;
+    const lengthMs = totalMs > 0 ? totalMs : null;
+    const avgTrackMs = lengthMs && totalTracks ? Math.round(lengthMs / totalTracks) : null;
+    const logVinylNow = input.startMode === "pending_review";
+
+    const nextMeta: Record<string, unknown> = { ...draft.providerMeta, vinylPressing: pressing };
+    delete nextMeta.vinylScan;
+    if (logVinylNow) delete nextMeta.activeMedium;
+    else nextMeta.activeMedium = "vinyl";
+
+    const shouldReslug = draft.slug === "vinyl-scan" || draft.slug.startsWith("vinyl-scan-");
+    let nextSlug = draft.slug;
+    if (shouldReslug) {
+      nextSlug = await claimSlug(release.title, "album", async (candidate) => {
+        const [conflict] = await tx.select({ id: albums.id }).from(albums).where(eq(albums.slug, candidate)).limit(1);
+        return conflict ? undefined : candidate;
+      });
+    }
+
+    const [updated] = await tx.update(albums).set({
+      title: release.title,
+      slug: nextSlug,
+      releaseType: release.releaseType,
+      status: input.startMode,
+      hidden: false,
+      releaseDate: release.releaseDate,
+      releaseYear: release.releaseYear,
+      originalReleaseYear: release.originalReleaseYear,
+      recordLabel: release.recordLabel,
+      discogsId: release.discogsId,
+      totalTracks,
+      lengthMs,
+      avgTrackMs,
+      coverPath: storedCoverPath ?? draft.coverPath,
+      coverUrl: release.coverUrl,
+      listenCount: logVinylNow ? sql`${albums.listenCount} + 1` : albums.listenCount,
+      firstListenedAt: logVinylNow
+        ? sql`coalesce(${albums.firstListenedAt}, ${now.toISOString()}::timestamptz)`
+        : albums.firstListenedAt,
+      lastListenedAt: now,
+      providerMeta: nextMeta,
+      updatedAt: now,
+    }).where(eq(albums.id, draft.id)).returning({
+      id: albums.id,
+      title: albums.title,
+      slug: albums.slug,
+      status: albums.status,
+      coverUrl: albums.coverUrl,
+    });
+
+    // Replace artists, genres, and tracks cleanly for the freshly applied pressing.
+    await tx.delete(albumArtists).where(eq(albumArtists.albumId, draft.id));
+    const linkedArtistIds = new Set<string>();
+    for (const name of release.artists) {
+      const artistId = await resolveArtist(tx, { name }, false);
+      if (linkedArtistIds.has(artistId)) continue;
+      await tx.insert(albumArtists).values({
+        albumId: draft.id,
+        artistId,
+        position: linkedArtistIds.size,
+        role: "primary",
+      }).onConflictDoNothing();
+      linkedArtistIds.add(artistId);
+    }
+
+    const linkedGenreIds = new Set<string>();
+    for (const tag of release.genres.slice(0, 5)) {
+      const genreId = await resolveDiscogsGenre(tx, tag.name);
+      if (linkedGenreIds.has(genreId)) continue;
+      await tx.insert(albumGenres).values({
+        albumId: draft.id,
+        genreId,
+        weight: tag.weight,
+        source: "discogs",
+      }).onConflictDoNothing();
+      linkedGenreIds.add(genreId);
+    }
+
+    await applyVinylPositionsToExistingTracks(tx, draft.id, release.tracks);
+
+    if (logVinylNow) {
+      await tx.insert(listenEvents).values({
+        albumId: draft.id,
+        source: "vinyl",
+        listenedAt: now,
+        tracksPlayed: totalTracks,
+        totalTracks,
+        completionRatio: totalTracks ? 1 : null,
+      });
+    }
+
+    await updateAlbumMetadataVector(tx, draft.id);
+    await queueListeningJobs(tx, draft.id, true);
+    const credits = await readCatalogCredits(tx, draft.id);
+    const artistName = (credits.get(draft.id) ?? []).map((c) => c.artistName).join(", ");
+    return {
+      album: updated,
+      artistName,
+      created: false,
+      mergedIntoExisting: false,
+      loggedSpin: logVinylNow,
+      becamePendingReview: logVinylNow,
+    };
   });
 }

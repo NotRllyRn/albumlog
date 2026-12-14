@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, Check, ChevronDown, Heart, LockKeyhole, RefreshCw, Save, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Heart, ListMusic, LockKeyhole, RefreshCw, Save, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
@@ -11,6 +11,7 @@ import {
 import { AlbumLinksField, LastfmListenersField, RatingField, ReviewField, TracklistField } from "@/components/admin/album-editor-fields";
 import { AlbumStatusPanel } from "@/components/admin/album-status-panel";
 import { ArtworkField, cmsRequest, Field, LockButton } from "@/components/admin/cms-controls";
+import { VinylScanPanel } from "@/components/admin/vinyl-scan-panel";
 import { YouTubeAudioPicker } from "@/components/admin/youtube-audio-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,6 +22,7 @@ import { releaseTypeLabels, statusLabels } from "@/lib/cms-labels";
 import { albumProviderFields, isProviderFieldLocked, mergeManualLocks } from "@/lib/field-locks";
 import { mediaUrl } from "@/lib/media-path";
 import { cn } from "@/lib/utils";
+import { parseVinylScanState } from "@/lib/vinyl-scan-types";
 
 const textFields = [
   ["title", "Title"],
@@ -67,11 +69,14 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
   const [spotifyLibraryState, setSpotifyLibraryState] = useState<"idle" | "checking" | "in" | "out" | "unavailable">(
     album?.id && album?.spotifyId ? "checking" : "idle",
   );
+  const [youtubeOpen, setYoutubeOpen] = useState(false);
   const form = useRef<HTMLFormElement>(null);
   const deleteDialog = useRef<HTMLDialogElement>(null);
   const nextTrack = useRef(0);
   const nextLink = useRef(0);
   const creating = !saved.id;
+  const vinylScan = creating ? null : parseVinylScanState(saved.providerMeta);
+  const allTracksHavePreviews = saved.tracks.length > 0 && saved.tracks.every((track) => Boolean(track.previewUrl));
   const busy = action !== null || uploading;
   const endpoint = creating ? "/api/admin/albums" : `/api/admin/albums/${saved.id}`;
   const patch = albumPatch(saved, draft, unlockAll);
@@ -414,18 +419,59 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
       </header>
       {!creating && (
         <>
+          {vinylScan && (
+            <VinylScanPanel
+              albumId={saved.id}
+              scan={vinylScan}
+              onApplied={(message) => setToast(message)}
+            />
+          )}
           <AlbumStatusPanel key={`${saved.id}-${saved.updatedAt}`} album={saved} disabled={busy} />
-          <YouTubeAudioPicker
-            endpoint={endpoint}
-            albumTitle={saved.title}
-            existingTracks={saved.tracks.map(({ id, discNumber, trackNumber, title }) => ({
-              id, discNumber, trackNumber, title,
-            }))}
-            initialQuery={[saved.artists.find(({ role }) => role === "primary")?.name ?? saved.artists[0]?.name, saved.title]
-              .filter(Boolean).join(" ")}
-            initialAudioSourceUrl={saved.audioSourceUrl}
-            disabled={busy}
-          />
+          {!vinylScan && (
+            allTracksHavePreviews ? (
+              <div className="mb-5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-expanded={youtubeOpen}
+                  onClick={() => setYoutubeOpen((open) => !open)}
+                  className="h-9 gap-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <ListMusic className="size-3.5" aria-hidden />
+                  All {saved.tracks.length} tracks have previews · YouTube audio override
+                  <ChevronDown className={cn("size-3.5 transition-transform", youtubeOpen && "rotate-180")} aria-hidden />
+                </Button>
+                {youtubeOpen && (
+                  <div className="mt-2.5">
+                    <YouTubeAudioPicker
+                      endpoint={endpoint}
+                      albumTitle={saved.title}
+                      existingTracks={saved.tracks.map(({ id, discNumber, trackNumber, title }) => ({
+                        id, discNumber, trackNumber, title,
+                      }))}
+                      initialQuery={[saved.artists.find(({ role }) => role === "primary")?.name ?? saved.artists[0]?.name, saved.title]
+                        .filter(Boolean).join(" ")}
+                      initialAudioSourceUrl={saved.audioSourceUrl}
+                      disabled={busy}
+                    />
+                  </div>
+                )}
+              </div>
+            ) : (
+              <YouTubeAudioPicker
+                endpoint={endpoint}
+                albumTitle={saved.title}
+                existingTracks={saved.tracks.map(({ id, discNumber, trackNumber, title }) => ({
+                  id, discNumber, trackNumber, title,
+                }))}
+                initialQuery={[saved.artists.find(({ role }) => role === "primary")?.name ?? saved.artists[0]?.name, saved.title]
+                  .filter(Boolean).join(" ")}
+                initialAudioSourceUrl={saved.audioSourceUrl}
+                disabled={busy}
+              />
+            )
+          )}
         </>
       )}
       <form ref={form} noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>

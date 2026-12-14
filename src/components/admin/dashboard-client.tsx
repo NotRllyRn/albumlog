@@ -461,6 +461,19 @@ function ListeningCard({
                 <Disc3 size={11} aria-hidden />Vinyl
               </span>
             )}
+            {album.vinylScanStatus && (
+              <span className={cn(
+                chip,
+                album.vinylScanStatus === "error" ? "bg-destructive/15 text-destructive" : lockedChip,
+                "text-[0.7rem] font-medium",
+              )}>
+                {album.vinylScanStatus === "identifying"
+                  ? "Scanning sleeve…"
+                  : album.vinylScanStatus === "error"
+                    ? "Scan failed"
+                    : "Pick pressing"}
+              </span>
+            )}
           </div>
           {album.artistName && <p className="break-words text-muted-foreground">{album.artistName}</p>}
           {nowPlaying && (

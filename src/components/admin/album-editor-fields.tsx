@@ -2,13 +2,12 @@
 
 import { ArrowDown, ArrowUp, ChevronDown, Pause, Play, Plus, Star, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import Markdown from "react-markdown";
 
 import { providerLabels, type DraftLink, type DraftTrack } from "@/components/admin/album-draft";
 import { Field } from "@/components/admin/cms-controls";
+import { ObsidianMarkdownEditor } from "@/components/admin/obsidian-markdown-editor";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
 const ratingPresets = [50, 60, 70, 75, 80, 85, 90, 95, 100];
@@ -133,29 +132,7 @@ export function RatingField({ rating, onChange }: { rating: number | null; onCha
 }
 
 export function ReviewField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
-  const [preview, setPreview] = useState(false);
-
-  return (
-    <div>
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <label className="font-medium" htmlFor={preview ? undefined : "review-body"}>Review</label>
-        <div className="admin-segment inline-flex" role="group" aria-label="Markdown editor">
-          <Button type="button" variant="ghost" aria-pressed={!preview} onClick={() => setPreview(false)}>Write</Button>
-          <Button type="button" variant="ghost" aria-pressed={preview} onClick={() => setPreview(true)}>Preview</Button>
-        </div>
-      </div>
-      {preview ? (
-        <div className="admin-markdown min-h-40 rounded-md border border-input px-3 py-2 break-words">
-          {value.trim() ? <Markdown skipHtml>{value}</Markdown> : <p className="text-muted-foreground">No review yet.</p>}
-        </div>
-      ) : (
-        <Textarea
-          id="review-body" rows={7} value={value} className="leading-relaxed"
-          onChange={(event) => onChange(event.target.value)}
-        />
-      )}
-    </div>
-  );
+  return <ObsidianMarkdownEditor value={value} onChange={onChange} />;
 }
 
 export function TracklistField({ items, lock, onAdd, onEdit, onHighlight, onRemove }: {

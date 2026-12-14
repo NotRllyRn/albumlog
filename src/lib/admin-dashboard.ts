@@ -241,6 +241,7 @@ export async function getDashboardData() {
       hasAudioVecs: sql<boolean>`${albums.effnetVec} is not null
         and ${albums.clapVec} is not null`,
       isVinyl: sql<boolean>`(${albums.providerMeta}->>'activeMedium') = 'vinyl'`,
+      vinylScanStatus: sql<"identifying" | "ready" | "error" | null>`${albums.providerMeta}->'vinylScan'->>'status'`,
     }).from(albums).where(statusFilter).orderBy(
       sql`case when ${albums.status} = 'pending_review' then ${albums.lastListenedAt} end desc nulls last`,
       asc(albums.lastListenedAt),

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { asc, eq, sql } from "drizzle-orm";
+import sharp from "sharp";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { POST as publishAlbum } from "@/app/api/admin/albums/[id]/publish/route";
@@ -9,7 +10,15 @@ import { adminSessions, albums, inProgressTracks, jobs, listenEvents, tracks } f
 import { getDashboardData } from "@/lib/admin-dashboard";
 import type { DiscogsReleaseDetail } from "@/lib/enrichment/discogs";
 import { getPublicAlbum } from "@/lib/public-catalog";
-import { findExistingCatalogMatches, startVinylTracking, updateVinylTrackProgress } from "@/lib/vinyl";
+import {
+  applyVinylPressingToDraft,
+  createVinylScanDraft,
+  findExistingCatalogMatches,
+  runVinylScanIdentification,
+  startVinylTracking,
+  updateVinylTrackProgress,
+} from "@/lib/vinyl";
+import { parseVinylScanState } from "@/lib/vinyl-scan-types";
 
 const { cookieJar } = vi.hoisted(() => {
   const values = new Map<string, string>();
@@ -208,5 +217,111 @@ describe.skipIf(!dbUrl)("Vinyl tracking workflow", () => {
     const events = await db.select().from(listenEvents).where(eq(listenEvents.albumId, first.album.id));
     expect(events).toHaveLength(2);
     expect(events.every((e) => e.source === "vinyl")).toBe(true);
+  });
+
+  it("persists a vinyl sleeve scan draft, identifies candidates asynchronously, and applies a pressing in place", async () => {
+    const { db } = database;
+    const tinyPng = await sharp({
+      create: { width: 64, height: 64, channels: 3, background: { r: 20, g: 30, b: 40 } },
+    }).png().toBuffer();
+
+    const storedPaths: string[] = [];
+    const draft = await createVinylScanDraft(db, [tinyPng], async () => {
+      const path = `scan-${storedPaths.length + 1}.jpg`;
+      storedPaths.push(path);
+      return { path, url: `/api/media/${path}` };
+    });
+
+    expect(draft.photoPaths).toEqual(["scan-1.jpg"]);
+    expect(draft.album.status).toBe("in_progress");
+
+    const [createdRow] = await db.select().from(albums).where(eq(albums.id, draft.album.id));
+    expect(createdRow.hidden).toBe(true);
+    expect(parseVinylScanState(createdRow.providerMeta)?.status).toBe("identifying");
+
+    await runVinylScanIdentification(db, draft.album.id, draft.jpegBuffers, {
+      identify: async () => ({
+        artist: "Pink Floyd",
+        title: "Wish You Were Here",
+        barcode: null,
+        catno: "SHVL 814",
+        label: "Harvest",
+        year: 1975,
+        trackTitles: ["Have a Cigar"],
+      }),
+      findCandidates: async () => [{
+        discogsId: "998877",
+        title: "Wish You Were Here",
+        artist: "Pink Floyd",
+        fullTitle: "Pink Floyd - Wish You Were Here",
+        year: 1975,
+        country: "UK",
+        label: "Harvest",
+        catno: "SHVL 814",
+        format: ["Vinyl", "LP"],
+        coverUrl: "https://img.discogs.example/wywh.jpg",
+        thumbUrl: "https://img.discogs.example/wywh.jpg",
+      }],
+    });
+
+    const [readyRow] = await db.select().from(albums).where(eq(albums.id, draft.album.id));
+    expect(readyRow.title).toBe("Pink Floyd — Wish You Were Here");
+    const readyScan = parseVinylScanState(readyRow.providerMeta);
+    expect(readyScan?.status).toBe("ready");
+    expect(readyScan?.candidates).toHaveLength(1);
+
+    const dashboard = await getDashboardData();
+    expect(dashboard.inProgress[0]?.vinylScanStatus).toBe("ready");
+
+    const applied = await applyVinylPressingToDraft(db, {
+      draftAlbumId: draft.album.id,
+      discogsId: sampleRelease.discogsId,
+      startMode: "in_progress",
+      release: sampleRelease,
+      downloadCover: async () => "wywh-final.jpg",
+    });
+
+    expect(applied.mergedIntoExisting).toBe(false);
+    expect(applied.album.id).toBe(draft.album.id);
+    expect(applied.album.title).toBe("Wish You Were Here");
+    expect(applied.album.slug).toBe("wish-you-were-here");
+
+    const [finalRow] = await db.select().from(albums).where(eq(albums.id, draft.album.id));
+    expect(finalRow.hidden).toBe(false);
+    expect(parseVinylScanState(finalRow.providerMeta)).toBeNull();
+    expect(finalRow.coverPath).toBe("wywh-final.jpg");
+    const finalTracks = await db.select().from(tracks).where(eq(tracks.albumId, draft.album.id)).orderBy(asc(tracks.trackNumber));
+    expect(finalTracks.map((t) => t.position)).toEqual(["A1", "A2", "B1", "B2"]);
+  });
+
+  it("merges a scan draft into an existing catalog album and deletes the temporary draft", async () => {
+    const { db } = database;
+    const existing = await startVinylTracking(db, {
+      discogsId: sampleRelease.discogsId,
+      startMode: "pending_review",
+      release: sampleRelease,
+      downloadCover: async () => "existing-cover.jpg",
+    });
+
+    const tinyPng = await sharp({
+      create: { width: 32, height: 32, channels: 3, background: { r: 10, g: 10, b: 10 } },
+    }).png().toBuffer();
+    const draft = await createVinylScanDraft(db, [tinyPng], async () => ({
+      path: "merge-scan.jpg",
+      url: "/api/media/merge-scan.jpg",
+    }));
+
+    const merged = await applyVinylPressingToDraft(db, {
+      draftAlbumId: draft.album.id,
+      discogsId: sampleRelease.discogsId,
+      existingAlbumId: existing.album.id,
+      startMode: "in_progress",
+      release: sampleRelease,
+      downloadCover: async () => "unused.jpg",
+    });
+
+    expect(merged.mergedIntoExisting).toBe(true);
+    expect(merged.album.id).toBe(existing.album.id);
+    expect(await db.select().from(albums).where(eq(albums.id, draft.album.id))).toHaveLength(0);
   });
 });

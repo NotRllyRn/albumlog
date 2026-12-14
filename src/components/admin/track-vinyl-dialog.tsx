@@ -3,6 +3,7 @@
 import {
   ArrowLeft, Camera, Check, Disc3, Loader2, Search, Sparkles, Upload, X,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { AdminArtwork } from "@/components/admin/admin-artwork";
@@ -59,6 +60,7 @@ export function TrackVinylDialog({
   vinylVisionConfigured: boolean;
   onTracked: (message: string) => void;
 }) {
+  const router = useRouter();
   const [tab, setTab] = useState<"search" | "scan">("search");
   const [query, setQuery] = useState("");
   const [showFilters, setShowFilters] = useState(false);
@@ -177,7 +179,7 @@ export function TrackVinylDialog({
     try {
       const form = new FormData();
       for (const photo of photos) form.append("photos", photo.file);
-      const response = await fetch("/api/admin/vinyl/identify", {
+      const response = await fetch("/api/admin/vinyl/scan", {
         method: "POST",
         body: form,
       });
@@ -186,13 +188,16 @@ export function TrackVinylDialog({
         return;
       }
       const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        setError(payload?.error ?? "Couldn’t identify the sleeve photos.");
+      if (!response.ok || !payload?.album?.id) {
+        setError(payload?.error ?? "Couldn’t start sleeve scan.");
         return;
       }
-      setExtracted(payload?.extracted ?? null);
-      setCandidates(Array.isArray(payload?.candidates) ? payload.candidates : []);
-      setSearchedOnce(true);
+      for (const photo of photos) URL.revokeObjectURL(photo.previewUrl);
+      setPhotos([]);
+      setExtracted(null);
+      resetSelection();
+      onOpenChange(false);
+      router.push(`/admin/albums/${payload.album.id}`);
     } catch {
       setError("Couldn’t reach albumlog. Try again.");
     } finally {
