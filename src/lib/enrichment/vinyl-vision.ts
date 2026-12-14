@@ -26,10 +26,12 @@ export function getVinylVisionConfig() {
   const baseUrl = process.env.VINYL_VISION_BASE_URL?.trim() || "";
   const apiKey = process.env.VINYL_VISION_API_KEY?.trim() || "";
   const model = process.env.VINYL_VISION_MODEL?.trim() || defaultVinylVisionModel;
+  const reasoningEffort = process.env.VINYL_VISION_REASONING_EFFORT?.trim() || "";
   return {
     baseUrl,
     apiKey,
     model,
+    reasoningEffort: reasoningEffort || null,
     configured: Boolean(baseUrl && apiKey),
   };
 }
@@ -104,7 +106,7 @@ export async function identifyVinylFromImages(
     },
     body: JSON.stringify({
       model: config.model,
-      temperature: 0.1,
+      ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : { temperature: 0.1 }),
       response_format: { type: "json_object" },
       messages: [
         {
@@ -117,7 +119,7 @@ export async function identifyVinylFromImages(
       ],
     }),
     cache: "no-store",
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(60_000),
   });
 
   if (!response.ok) {

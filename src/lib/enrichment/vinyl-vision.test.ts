@@ -112,7 +112,8 @@ describe("CPA vinyl vision client", () => {
   it("resizes uploaded images via sharp and calls the configured OpenAI-compatible endpoint", async () => {
     vi.stubEnv("VINYL_VISION_BASE_URL", "https://cpa.test/v1");
     vi.stubEnv("VINYL_VISION_API_KEY", "test-key");
-    vi.stubEnv("VINYL_VISION_MODEL", "gemini-2.5-flash");
+    vi.stubEnv("VINYL_VISION_MODEL", "gpt-6.2-sol");
+    vi.stubEnv("VINYL_VISION_REASONING_EFFORT", "high");
 
     const tinyPng = await sharp({
       create: { width: 1600, height: 1200, channels: 3, background: { r: 30, g: 40, b: 50 } },
@@ -146,6 +147,10 @@ describe("CPA vinyl vision client", () => {
     expect(result.barcode).toBe("042282852212");
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(mockFetch.mock.calls[0][0]).toBe("https://cpa.test/v1/chat/completions");
+    const sentBody = JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
+    expect(sentBody.model).toBe("gpt-6.2-sol");
+    expect(sentBody.reasoning_effort).toBe("high");
+    expect(sentBody.temperature).toBeUndefined();
   });
 
   it("ranks Discogs candidates preferring barcode and catno matches", async () => {
