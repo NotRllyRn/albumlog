@@ -1,6 +1,6 @@
 "use client";
 
-import { Dices, Maximize, Minus, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Square, X } from "lucide-react";
+import { Dices, LocateFixed, Maximize, Minus, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Square, X } from "lucide-react";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { CoverArt } from "@/components/public/cover-art";
@@ -128,6 +128,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [build, setBuild] = useState<LiveBuildSnapshot>({ status: "idle", revealed: 0, total: 0, manualCamera: false });
   const [buildRate, setBuildRate] = useState(DEFAULT_BUILD_RATE);
+  const [viewportLost, setViewportLost] = useState(false);
 
   const currentGraph = graphs[mode];
   const data = currentGraph ?? graphs.hybrid ?? initial;
@@ -145,7 +146,12 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   }, [discoveries]);
 
   useEffect(() => {
-    const instance = new GraphEngine(canvas.current!, { onHover: setHover, onSelect: setSelectedId, onBuildChange: setBuild });
+    const instance = new GraphEngine(canvas.current!, {
+      onHover: setHover,
+      onSelect: setSelectedId,
+      onBuildChange: setBuild,
+      onViewportLost: setViewportLost,
+    });
     engine.current = instance;
     return () => { instance.destroy(); engine.current = null; };
   }, []);
@@ -390,6 +396,18 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
               )}
             </div>
           </div>
+        )}
+
+        {viewportLost && build.status === "idle" && (
+          <button
+            type="button"
+            className="graph-lost-pill"
+            onClick={() => engine.current?.fit(true)}
+            title="No albums in view — recenter now (auto-recenters after 5s idle)"
+          >
+            <LocateFixed aria-hidden="true" />
+            <span>Back to graph</span>
+          </button>
         )}
 
         <div className="graph-legend" role="group" aria-label="Show or hide node types">

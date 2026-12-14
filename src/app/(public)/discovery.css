@@ -370,6 +370,18 @@
     background: var(--paper-raised); border: 1px solid var(--line); box-shadow: var(--shadow-sm); font-size: 0.8rem; font-weight: 600; color: var(--ink-2);
     white-space: nowrap; max-width: calc(100% - 28px); overflow: hidden; text-overflow: ellipsis;
   }
+  & .graph-lost-pill {
+    position: absolute; left: 50%; top: 50%; translate: -50% -50%; z-index: 6;
+    display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 15px; border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    background: color-mix(in srgb, var(--paper-raised) 94%, transparent); backdrop-filter: blur(12px);
+    box-shadow: var(--shadow-md); color: var(--ink); font-size: 0.8rem; font-weight: 700; cursor: pointer;
+    animation: fade-in 180ms ease;
+    transition: border-color 140ms, background-color 140ms, transform 140ms;
+    & svg { color: var(--accent); }
+    &:hover { border-color: var(--accent); background: var(--paper-raised); }
+    &:active { transform: scale(0.97); }
+  }
   & .graph-tooltip {
     position: absolute; z-index: 6; translate: -50% calc(-100% - 16px); display: flex; flex-direction: column; gap: 1px;
     max-width: 240px; padding: 7px 11px; border-radius: 10px; pointer-events: none; animation: fade-in 120ms ease;

@@ -3,6 +3,12 @@ import { describe, expect, it } from "vitest";
 import { createLayoutData, DEFAULT_GRAPH_FORCES, GraphLayout } from "@/lib/graph-layout";
 
 import {
+  clampGraphZoom,
+  isNodeInViewport,
+  MAX_GRAPH_ZOOM,
+  MIN_GRAPH_ZOOM,
+} from "./graph-engine";
+import {
   buildRateToSlider,
   computeBuildCameraTarget,
   computeBuildOrder,
@@ -98,5 +104,30 @@ describe("live-build helpers", () => {
     expect(layout.positions[2]).not.toBe(20);
     expect(layout.positions[4]).toBe(unspawnedX);
     expect(layout.positions[5]).toBe(unspawnedY);
+  });
+});
+
+describe("graph viewport zoom and lost-camera helpers", () => {
+  it("allows unbounded zoom-out down to float-safety floor while capping zoom-in", () => {
+    expect(clampGraphZoom(0.02)).toBe(0.02);
+    expect(clampGraphZoom(1e-5)).toBe(1e-5);
+    expect(clampGraphZoom(1e-8)).toBe(1e-8);
+    expect(clampGraphZoom(0)).toBe(MIN_GRAPH_ZOOM);
+    expect(clampGraphZoom(-1)).toBe(MIN_GRAPH_ZOOM);
+    expect(clampGraphZoom(MAX_GRAPH_ZOOM + 10)).toBe(MAX_GRAPH_ZOOM);
+  });
+
+  it("detects whether a node circle intersects the viewport", () => {
+    expect(isNodeInViewport(100, 100, 8, 800, 600)).toBe(true);
+    // Just touching each edge still counts as visible.
+    expect(isNodeInViewport(-8, 100, 8, 800, 600)).toBe(true);
+    expect(isNodeInViewport(808, 100, 8, 800, 600)).toBe(true);
+    expect(isNodeInViewport(100, -8, 8, 800, 600)).toBe(true);
+    expect(isNodeInViewport(100, 608, 8, 800, 600)).toBe(true);
+    // Completely outside each edge counts as off-screen.
+    expect(isNodeInViewport(-8.1, 100, 8, 800, 600)).toBe(false);
+    expect(isNodeInViewport(808.1, 100, 8, 800, 600)).toBe(false);
+    expect(isNodeInViewport(100, -8.1, 8, 800, 600)).toBe(false);
+    expect(isNodeInViewport(100, 608.1, 8, 800, 600)).toBe(false);
   });
 });

@@ -53,11 +53,23 @@ type Callbacks = {
   onHover: (hover: HoverInfo) => void;
   onSelect: (id: string | null) => void;
   onBuildChange?: (snapshot: LiveBuildSnapshot) => void;
+  onViewportLost?: (lost: boolean) => void;
 };
 
 const labelZoom = 0.45;
 const tapSlop = 5;
 const cellSize = 64;
+export const MIN_GRAPH_ZOOM = 1e-9;
+export const MAX_GRAPH_ZOOM = 5;
+export const LOST_RECENTER_MS = 5_000;
+
+export function clampGraphZoom(k: number) {
+  return clamp(k, MIN_GRAPH_ZOOM, MAX_GRAPH_ZOOM);
+}
+
+export function isNodeInViewport(x: number, y: number, r: number, width: number, height: number) {
+  return x + r >= 0 && x - r <= width && y + r >= 0 && y - r <= height;
+}
 
 function sameForces(a: GraphForces, b: GraphForces) {
   return a.centerStrength === b.centerStrength && a.repelStrength === b.repelStrength
@@ -164,6 +176,8 @@ export class GraphEngine {
   private palette: Palette | null = null;
   private fitted = false;
   private buildState: LiveBuildState | null = null;
+  private viewportLost = false;
+  private lostTimer: number | null = null;
   private readonly observer: ResizeObserver;
   private readonly reduced: boolean;
   private readonly cleanup: (() => void)[] = [];
@@ -214,11 +228,42 @@ export class GraphEngine {
 
   destroy() {
     cancelAnimationFrame(this.frame);
+    this.clearLostTimer();
     this.observer.disconnect();
     this.worker?.terminate();
     this.gpuRenderer?.destroy();
     this.gpuCanvas.remove();
     for (const remove of this.cleanup) remove();
+  }
+
+  private clearLostTimer() {
+    if (this.lostTimer !== null) {
+      window.clearTimeout(this.lostTimer);
+      this.lostTimer = null;
+    }
+  }
+
+  private scheduleLostRecenter() {
+    this.clearLostTimer();
+    if (!this.viewportLost || this.gesture || this.tween || this.buildState) return;
+    this.lostTimer = window.setTimeout(() => {
+      this.lostTimer = null;
+      if (this.viewportLost && !this.gesture && !this.tween && !this.buildState) {
+        this.fit(true);
+      }
+    }, LOST_RECENTER_MS);
+  }
+
+  private updateViewportLost(lost: boolean) {
+    if (this.viewportLost !== lost) {
+      this.viewportLost = lost;
+      this.callbacks.onViewportLost?.(lost);
+    }
+    if (!lost) {
+      this.clearLostTimer();
+    } else if (this.lostTimer === null && !this.gesture && !this.tween && !this.buildState) {
+      this.scheduleLostRecenter();
+    }
   }
 
   // ---------- Data ----------
@@ -680,32 +725,35 @@ export class GraphEngine {
       return { minX, maxX, minY, maxY, w: maxX - minX, h: maxY - minY };
     };
 
-    let lo = 0.02;
+    let lo = 0.0001;
     let hi = 2.2;
-    for (let step = 0; step < 20; step++) {
+    for (let step = 0; step < 24; step++) {
       const mid = (lo + hi) / 2;
       const box = boundsAt(mid);
       if (box.w <= availW && box.h <= availH) lo = mid;
       else hi = mid;
     }
-    const k = clamp(lo, 0.02, 2.2);
+    const k = clamp(lo, 0.0001, 2.2);
     const box = boundsAt(k);
     const to = {
       k,
       x: marginX + (availW - box.w) / 2 - box.minX,
       y: marginTop + (availH - box.h) / 2 - box.minY,
     };
+    this.clearLostTimer();
     if (animate) this.animateView(to);
     else { this.view = to; this.requestDraw(); }
   }
 
   zoomBy(factor: number, cx = this.width / 2, cy = this.height / 2) {
-    const k = clamp(this.view.k * factor, 0.02, 5);
+    const k = clampGraphZoom(this.view.k * factor);
     const world = this.toWorld(cx, cy);
     this.view = { k, x: cx - world.x * k, y: cy - world.y * k };
     this.fitAfterSettle = false;
     this.tween = null;
+    this.clearLostTimer();
     this.markManualCamera();
+    if (this.viewportLost) this.scheduleLostRecenter();
     this.emitHover();
     this.requestDraw();
   }
@@ -919,6 +967,7 @@ export class GraphEngine {
     this.pointers.set(event.pointerId, point);
     this.fitAfterSettle = false;
     this.tween = null;
+    this.clearLostTimer();
     if (this.pointers.size === 2) {
       const [a, b] = [...this.pointers.values()];
       if (this.gesture?.node && this.gesture.moved) this.queueDrag(this.gesture.node, false);
@@ -953,6 +1002,7 @@ export class GraphEngine {
       this.view.x += point.x - last.x;
       this.view.y += point.y - last.y;
       this.markManualCamera();
+      this.clearLostTimer();
       this.requestDraw();
     } else if (gesture.node) {
       const world = this.toWorld(point.x, point.y);
@@ -975,7 +1025,10 @@ export class GraphEngine {
     this.gesture = null;
     if (!gesture) return;
     if (gesture.node && gesture.moved) this.queueDrag(gesture.node, false);
-    if (gesture.moved) this.requestDraw();
+    if (gesture.moved) {
+      this.requestDraw();
+      if (this.viewportLost) this.scheduleLostRecenter();
+    }
     if (event.type === "pointerup" && !gesture.moved) {
       const id = gesture.node?.id ?? null;
       this.selected = id;
@@ -1013,6 +1066,7 @@ export class GraphEngine {
     event.preventDefault();
     this.fitAfterSettle = false;
     action();
+    if (this.viewportLost) this.scheduleLostRecenter();
     this.emitHover();
     this.requestDraw();
   }
@@ -1055,14 +1109,21 @@ export class GraphEngine {
     near.clear();
     if (focus) near.add(focus);
     drawnNodes.length = labelNodes.length = focusedEdges.length = 0;
+    const baseMinR = large ? 1.6 : 3.5;
+    const minR = view.k < 0.02 ? Math.max(0.45, baseMinR * (view.k / 0.02)) : baseMinR;
+    let visibleTotal = 0;
+    let inViewportCount = 0;
     for (const node of this.list) {
       if (this.isHidden(node)) continue;
+      visibleTotal++;
       const x = node.drawX = node.x * view.k + view.x;
       const y = node.drawY = node.y * view.k + view.y;
-      const r = node.drawR = Math.max(large ? 1.6 : 3.5, node.r * radiusScale);
+      const r = node.drawR = Math.max(minR, node.r * radiusScale);
+      if (isNodeInViewport(x, y, r, width, height)) inViewportCount++;
       const pad = Math.max(40, r + 8);
       if (x >= -pad && x <= width + pad && y >= -pad && y <= height + pad) drawnNodes.push(node);
     }
+    this.updateViewportLost(visibleTotal > 0 && inViewportCount === 0 && !this.tween);
 
     for (const edge of this.edges) {
       if (!edge.external && edge.similarity < this.minSimilarity) continue;
