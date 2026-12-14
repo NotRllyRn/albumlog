@@ -1,5 +1,8 @@
 import type { getCatalogFacets, getPublicAlbum, getPublicCatalog } from "@/lib/public-catalog";
-import type { getListenTo, getPublicArtists, getPublicGenres } from "@/lib/public-discovery";
+import type {
+  getListenTo, getPublicArtistDetail, getPublicArtists, getPublicArtistsAtlas,
+  getPublicGenreDetail, getPublicGenres, getPublicGenresAtlas,
+} from "@/lib/public-discovery";
 import type { getSimilarAlbums } from "@/lib/similarity";
 import type { getNowPlaying, getRecap, getStats } from "@/lib/stats";
 
@@ -17,6 +20,12 @@ export type SimilarAlbumMatch = Json<NonNullable<Awaited<ReturnType<typeof getSi
 
 export type PublicArtist = Json<Awaited<ReturnType<typeof getPublicArtists>>>[number];
 export type PublicGenre = Json<Awaited<ReturnType<typeof getPublicGenres>>>[number];
+export type PublicGenresAtlas = Json<Awaited<ReturnType<typeof getPublicGenresAtlas>>>;
+export type AtlasGenre = PublicGenresAtlas["genres"][number];
+export type PublicGenreDetail = Json<NonNullable<Awaited<ReturnType<typeof getPublicGenreDetail>>>>;
+export type PublicArtistsAtlas = Json<Awaited<ReturnType<typeof getPublicArtistsAtlas>>>;
+export type AtlasArtist = PublicArtistsAtlas["artists"][number];
+export type PublicArtistDetail = Json<NonNullable<Awaited<ReturnType<typeof getPublicArtistDetail>>>>;
 export type QueueAlbum = Json<Awaited<ReturnType<typeof getListenTo>>>[number];
 
 export type StatsData = Json<Awaited<ReturnType<typeof getStats>>>;

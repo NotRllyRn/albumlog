@@ -5,9 +5,11 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 import { POST as addDiscovery } from "@/app/api/admin/listen-to/add/route";
 import { GET as albumDetail } from "@/app/api/albums/[slug]/route";
+import { GET as artistDetail } from "@/app/api/artists/[slug]/route";
 import { GET as artistIndex } from "@/app/api/artists/route";
 import { GET as facets } from "@/app/api/catalog/facets/route";
 import { GET as catalog } from "@/app/api/catalog/route";
+import { GET as genreDetail } from "@/app/api/genres/[slug]/route";
 import { GET as genreIndex } from "@/app/api/genres/route";
 import { GET as pickAlbum } from "@/app/api/listen-to/random/route";
 import { GET as queue } from "@/app/api/listen-to/route";
@@ -15,8 +17,8 @@ import { GET as nowPlaying } from "@/app/api/now-playing/route";
 import { GET as recap } from "@/app/api/recap/route";
 import { GET as stats } from "@/app/api/stats/route";
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, appSettings, artists, externalDiscoveryCache, genres, jobs, listenEvents, playbackState, tracks } from "@/db/schema";
-import { popularityWeight } from "@/lib/public-discovery";
+import { albumArtists, albumGenres, albums, albumSimilarityEdges, appSettings, artists, externalDiscoveryCache, genres, jobs, listenEvents, playbackState, tracks } from "@/db/schema";
+import { getPublicArtistsAtlas, getPublicGenresAtlas, popularityWeight } from "@/lib/public-discovery";
 import { SpotifyError } from "@/lib/spotify";
 import { pollSpotifyPlayback } from "@/lib/tracker";
 
@@ -75,6 +77,13 @@ describe("public API validation", () => {
     expect((await stats(request("/stats?year=25"))).status).toBe(400);
     expect((await recap(request("/recap?since=2025-01-01"))).status).toBe(400);
     expect((await recap(request("/recap?since=2025-02-30T00:00:00Z"))).status).toBe(400);
+  });
+
+  it("returns 404 for empty or NUL genre and artist detail slugs before querying", async () => {
+    expect((await genreDetail(request("/genres/"), slugContext(""))).status).toBe(404);
+    expect((await genreDetail(request("/genres/%00"), slugContext("rock\0"))).status).toBe(404);
+    expect((await artistDetail(request("/artists/"), slugContext(""))).status).toBe(404);
+    expect((await artistDetail(request("/artists/%00"), slugContext("radiohead\0"))).status).toBe(404);
   });
 
   it("rejects fractional, malformed, and oversized queue pagination", async () => {
@@ -523,5 +532,90 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
         spotifyUrl: "https://open.spotify.com/episode/episode-1",
       },
     });
+  });
+
+  it("builds genre & artist atlases and details without leaking hidden/in_progress albums or cached similarity", async () => {
+    const [aPub, aOther, aHidden, aProg] = await db.insert(albums).values([
+      { slug: "pub-1", title: "Public One", status: "reviewed", rating: 90, releaseYear: 2020 },
+      { slug: "pub-2", title: "Public Two", status: "listen_to", releaseYear: 2022 },
+      { slug: "hid-1", title: "Hidden Secret", status: "reviewed", rating: 99, hidden: true, releaseYear: 2023 },
+      { slug: "prog-1", title: "In Progress", status: "in_progress", releaseYear: 2024 },
+    ]).returning();
+    const [ar1, ar2] = await db.insert(artists).values([
+      { slug: "artist-one", name: "Artist One" },
+      { slug: "artist-two", name: "Artist Two" },
+    ]).returning();
+    const [g1, g2, g3, gHidden] = await db.insert(genres).values([
+      { slug: "g-one", name: "Genre One" },
+      { slug: "g-two", name: "Genre Two" },
+      { slug: "g-three", name: "Genre Three" },
+      { slug: "g-hidden", name: "Hidden Genre" },
+    ]).returning();
+
+    await db.insert(albumArtists).values([
+      { albumId: aPub.id, artistId: ar1.id, position: 0 },
+      { albumId: aHidden.id, artistId: ar1.id, position: 0 },
+      { albumId: aOther.id, artistId: ar2.id, position: 0 },
+      { albumId: aProg.id, artistId: ar2.id, position: 0 },
+    ]);
+    await db.insert(albumGenres).values([
+      { albumId: aPub.id, genreId: g1.id },
+      { albumId: aPub.id, genreId: g2.id },
+      { albumId: aPub.id, genreId: g3.id },
+      { albumId: aHidden.id, genreId: gHidden.id },
+      { albumId: aOther.id, genreId: g1.id },
+    ]);
+    // Insert a high-score stale cached edge involving the hidden album AND a lower public edge.
+    await db.insert(albumSimilarityEdges).values([
+      {
+        sourceAlbumId: aHidden.id, targetAlbumId: aOther.id, mode: "hybrid", includeHidden: false, rank: 1, score: 0.98,
+        scores: { hybrid: 0.98, metadata: 0.98, effnet: null, clap: null },
+      },
+      {
+        sourceAlbumId: aPub.id, targetAlbumId: aProg.id, mode: "hybrid", includeHidden: false, rank: 2, score: 0.95,
+        scores: { hybrid: 0.95, metadata: 0.95, effnet: null, clap: null },
+      },
+      {
+        sourceAlbumId: aPub.id, targetAlbumId: aOther.id, mode: "hybrid", includeHidden: false, rank: 3, score: 0.62,
+        scores: { hybrid: 0.62, metadata: 0.62, effnet: null, clap: null },
+      },
+    ]);
+
+    const gAtlas = await getPublicGenresAtlas();
+    expect(gAtlas.genres.map((g) => g.slug)).not.toContain("g-hidden");
+    expect(gAtlas.edges.length).toBeGreaterThan(0);
+
+    const gDetailRes = await genreDetail(request("/genres/g-one"), slugContext("g-one"));
+    expect(gDetailRes.status).toBe(200);
+    const gDetailBody = await gDetailRes.json();
+    expect(gDetailBody.genre.albumCount).toBe(2);
+    expect(gDetailBody.relatedGenres.map((r: { slug: string }) => r.slug)).toContain("g-two");
+    expect((await genreDetail(request("/genres/g-hidden"), slugContext("g-hidden"))).status).toBe(404);
+
+    const aAtlas = await getPublicArtistsAtlas();
+    const artistOne = aAtlas.artists.find((a) => a.slug === "artist-one")!;
+    // Display badges stay capped at 2, while full genreSlugs keeps all 3 public genres for filtering.
+    expect(artistOne.genres).toHaveLength(2);
+    expect(artistOne.genreSlugs).toEqual(expect.arrayContaining(["g-one", "g-two", "g-three"]));
+    expect(artistOne.genreSlugs).not.toContain("g-hidden");
+    expect(aAtlas.allGenres.map((g) => g.slug)).toEqual(expect.arrayContaining(["g-one", "g-two", "g-three"]));
+    // Cached similarity MUST use only the public-to-public 0.62 edge, ignoring hidden (0.98) & in_progress (0.95).
+    expect(aAtlas.edges).toHaveLength(1);
+    expect(aAtlas.edges[0].similarity).toBeCloseTo(0.62, 4);
+
+    const aDetailRes = await artistDetail(request("/artists/artist-one"), slugContext("artist-one"));
+    expect(aDetailRes.status).toBe(200);
+    const aDetailBody = await aDetailRes.json();
+    expect(aDetailBody.albums.map((a: { slug: string }) => a.slug)).toEqual(["pub-1"]);
+    expect(aDetailBody.relatedArtists).toHaveLength(1);
+    expect(aDetailBody.relatedArtists[0].similarity).toBeCloseTo(0.62, 4);
+    // Reverse direction must also surface artist-one on artist-two's dossier, ignoring hidden 0.98 edge.
+    const aDetailTwoRes = await artistDetail(request("/artists/artist-two"), slugContext("artist-two"));
+    expect(aDetailTwoRes.status).toBe(200);
+    const aDetailTwoBody = await aDetailTwoRes.json();
+    expect(aDetailTwoBody.relatedArtists).toHaveLength(1);
+    expect(aDetailTwoBody.relatedArtists[0].slug).toBe("artist-one");
+    expect(aDetailTwoBody.relatedArtists[0].similarity).toBeCloseTo(0.62, 4);
+    expect((await artistDetail(request("/artists/missing"), slugContext("missing"))).status).toBe(404);
   });
 });

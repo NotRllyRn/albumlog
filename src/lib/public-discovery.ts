@@ -1,9 +1,9 @@
-import { and, asc, avg, count, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, avg, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, artists, genres, tracks } from "@/db/schema";
+import { albumArtists, albumGenres, albums, albumSimilarityEdges, artists, genres, tracks } from "@/db/schema";
 import { getLinkedEditions } from "@/lib/duplicate-editions";
 import type { Transaction } from "@/lib/enrichment/catalog";
 import { popularityWeight } from "@/lib/popularity";
@@ -168,6 +168,679 @@ export function getPublicGenres() {
   }).from(genres).innerJoin(albumGenres, eq(albumGenres.genreId, genres.id))
     .innerJoin(albums, and(eq(albumGenres.albumId, albums.id), publicAlbum))
     .groupBy(genres.id).orderBy(asc(genres.name), asc(genres.id));
+}
+
+export type AtlasCover = {
+  slug: string;
+  title: string;
+  coverPath: string | null;
+  coverUrl: string | null;
+  rating: number | null;
+};
+
+export type AtlasEdge = {
+  source: string;
+  target: string;
+  similarity: number;
+  shared: number;
+};
+
+function publicAlbumAlias(aliasName: string) {
+  const col = (name: string) => sql.raw(`${aliasName}.${name}`);
+  return sql`(${col("hidden")} = false and ${col("status")} in ('reviewed', 'pending_review', 'listen_to'))`;
+}
+
+export async function getPublicGenresAtlas() {
+  const { db } = getDatabase();
+  const aPublic = publicAlbumAlias("a");
+  return db.transaction(async (tx) => {
+    const genreRows = await tx.execute<{
+      id: string;
+      slug: string;
+      name: string;
+      color_token: string | null;
+      album_count: number;
+      reviewed_count: number;
+      avg_rating: number | null;
+    }>(sql`
+      select
+        g.id,
+        g.slug,
+        g.name,
+        g.color_token,
+        count(a.id)::int as album_count,
+        count(*) filter (where a.status = 'reviewed')::int as reviewed_count,
+        avg(a.rating)::double precision as avg_rating
+      from ${genres} g
+      join ${albumGenres} ag on ag.genre_id = g.id
+      join ${albums} a on a.id = ag.album_id
+      where ${aPublic}
+      group by g.id
+      order by album_count desc, g.name asc, g.id asc
+    `);
+    const coverRows = await tx.execute<{
+      genre_id: string;
+      slug: string;
+      title: string;
+      cover_path: string | null;
+      cover_url: string | null;
+      rating: number | null;
+    }>(sql`
+      select genre_id, slug, title, cover_path, cover_url, rating
+      from (
+        select
+          ag.genre_id,
+          a.slug,
+          a.title,
+          a.cover_path,
+          a.cover_url,
+          a.rating,
+          row_number() over (
+            partition by ag.genre_id
+            order by (a.cover_path is not null or a.cover_url is not null) desc,
+              a.favorite desc,
+              a.rating desc nulls last,
+              a.listen_count desc,
+              a.id asc
+          ) as rn
+        from ${albumGenres} ag
+        join ${albums} a on a.id = ag.album_id
+        where ${aPublic}
+      ) ranked
+      where rn <= 3
+      order by genre_id, rn
+    `);
+    const edgeRows = await tx.execute<{
+      source: string;
+      target: string;
+      shared: number;
+      similarity: number;
+    }>(sql`
+      with pub_ag as (
+        select ag.album_id, ag.genre_id
+        from ${albumGenres} ag
+        join ${albums} a on a.id = ag.album_id
+        where ${aPublic}
+      ),
+      genre_counts as (
+        select genre_id, count(*)::int as cnt
+        from pub_ag
+        group by genre_id
+      ),
+      pairs as (
+        select
+          g1.genre_id as source_id,
+          g2.genre_id as target_id,
+          count(*)::int as shared
+        from pub_ag g1
+        join pub_ag g2 on g1.album_id = g2.album_id and g1.genre_id < g2.genre_id
+        group by g1.genre_id, g2.genre_id
+      ),
+      scored as (
+        select
+          p.source_id,
+          p.target_id,
+          p.shared,
+          (p.shared::double precision / nullif(sqrt(c1.cnt::double precision * c2.cnt::double precision), 0)) as similarity
+        from pairs p
+        join genre_counts c1 on c1.genre_id = p.source_id
+        join genre_counts c2 on c2.genre_id = p.target_id
+      ),
+      directed as (
+        select source_id as a, target_id as b, shared, similarity from scored
+        union all
+        select target_id as a, source_id as b, shared, similarity from scored
+      ),
+      ranked as (
+        select
+          a, b, shared, similarity,
+          row_number() over (partition by a order by similarity desc, shared desc, b asc) as rn
+        from directed
+        where similarity is not null
+      )
+      select
+        least(a, b)::text as source,
+        greatest(a, b)::text as target,
+        max(shared)::int as shared,
+        max(similarity)::double precision as similarity
+      from ranked
+      where rn <= 4
+      group by least(a, b), greatest(a, b)
+      order by similarity desc, source asc, target asc
+    `);
+
+    const coversByGenre = new Map<string, AtlasCover[]>();
+    for (const row of coverRows.rows) {
+      const list = coversByGenre.get(row.genre_id) ?? [];
+      list.push({
+        slug: row.slug,
+        title: row.title,
+        coverPath: row.cover_path,
+        coverUrl: row.cover_url,
+        rating: row.rating,
+      });
+      coversByGenre.set(row.genre_id, list);
+    }
+
+    const items = genreRows.rows.map((row) => ({
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      colorToken: row.color_token,
+      albumCount: Number(row.album_count),
+      reviewedCount: Number(row.reviewed_count),
+      avgRating: row.avg_rating === null ? null : Number(row.avg_rating),
+      covers: coversByGenre.get(row.id) ?? [],
+    }));
+    const validIds = new Set(items.map((item) => item.id));
+    const edges: AtlasEdge[] = edgeRows.rows
+      .filter((row) => validIds.has(row.source) && validIds.has(row.target))
+      .map((row) => ({
+        source: row.source,
+        target: row.target,
+        shared: Number(row.shared),
+        similarity: Number(row.similarity),
+      }));
+
+    return { genres: items, edges };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+export async function getPublicGenreDetail(slug: string) {
+  if (!slug || slug.includes("\0")) return null;
+  const { db } = getDatabase();
+  const aPublic = publicAlbumAlias("a");
+  return db.transaction(async (tx) => {
+    const [genreRow] = await tx
+      .select({
+        ...publicGenreFields,
+        albumCount: count(albums.id),
+        reviewedCount: sql<number>`count(*) filter (where ${albums.status} = 'reviewed')::int`,
+        avgRating: avg(albums.rating).mapWith(Number),
+      })
+      .from(genres)
+      .innerJoin(albumGenres, eq(albumGenres.genreId, genres.id))
+      .innerJoin(albums, and(eq(albumGenres.albumId, albums.id), publicAlbum))
+      .where(eq(genres.slug, slug))
+      .groupBy(genres.id);
+
+    if (!genreRow) return null;
+
+    const topAlbums = await tx
+      .select({
+        id: albums.id,
+        slug: albums.slug,
+        title: albums.title,
+        status: albums.status,
+        rating: albums.rating,
+        favorite: albums.favorite,
+        releaseYear: albums.releaseYear,
+        coverPath: albums.coverPath,
+        coverUrl: albums.coverUrl,
+      })
+      .from(albumGenres)
+      .innerJoin(albums, and(eq(albumGenres.albumId, albums.id), publicAlbum))
+      .where(eq(albumGenres.genreId, genreRow.id))
+      .orderBy(desc(albums.favorite), sql`${albums.rating} desc nulls last`, desc(albums.listenCount), asc(albums.title))
+      .limit(24);
+    const topArtists = await tx.execute<{
+      id: string;
+      slug: string;
+      name: string;
+      image_path: string | null;
+      image_url: string | null;
+      album_count: number;
+      avg_rating: number | null;
+    }>(sql`
+      select
+        ar.id,
+        ar.slug,
+        ar.name,
+        ar.image_path,
+        ar.image_url,
+        count(distinct a.id)::int as album_count,
+        avg(a.rating)::double precision as avg_rating
+      from ${albumGenres} ag
+      join ${albums} a on a.id = ag.album_id
+      join ${albumArtists} aa on aa.album_id = a.id
+      join ${artists} ar on ar.id = aa.artist_id
+      where ag.genre_id = ${genreRow.id} and ${aPublic}
+      group by ar.id
+      order by album_count desc, avg_rating desc nulls last, ar.name asc
+      limit 12
+    `);
+    const relatedRows = await tx.execute<{
+      id: string;
+      slug: string;
+      name: string;
+      color_token: string | null;
+      album_count: number;
+      shared: number;
+      similarity: number;
+    }>(sql`
+      with target_albums as (
+        select ag.album_id
+        from ${albumGenres} ag
+        join ${albums} a on a.id = ag.album_id
+        where ag.genre_id = ${genreRow.id} and ${aPublic}
+      ),
+      other_counts as (
+        select ag.genre_id, count(*)::int as cnt
+        from ${albumGenres} ag
+        join ${albums} a on a.id = ag.album_id
+        where ${aPublic}
+        group by ag.genre_id
+      )
+      select
+        g.id,
+        g.slug,
+        g.name,
+        g.color_token,
+        oc.cnt as album_count,
+        count(*)::int as shared,
+        (count(*)::double precision / nullif(sqrt(${Number(genreRow.albumCount)}::double precision * oc.cnt::double precision), 0)) as similarity
+      from target_albums ta
+      join ${albumGenres} ag on ag.album_id = ta.album_id and ag.genre_id <> ${genreRow.id}
+      join ${genres} g on g.id = ag.genre_id
+      join other_counts oc on oc.genre_id = g.id
+      group by g.id, oc.cnt
+      order by similarity desc, shared desc, g.name asc
+      limit 10
+    `);
+
+    const albumIds = topAlbums.map((a) => a.id);
+    const credits = albumIds.length
+      ? await tx
+        .select({ albumId: albumArtists.albumId, name: artists.name })
+        .from(albumArtists)
+        .innerJoin(artists, eq(albumArtists.artistId, artists.id))
+        .where(inArray(albumArtists.albumId, albumIds))
+        .orderBy(asc(albumArtists.position), asc(artists.id))
+      : [];
+    const artistsByAlbum = Map.groupBy(credits, (c) => c.albumId);
+
+    return {
+      genre: {
+        ...genreRow,
+        albumCount: Number(genreRow.albumCount),
+        reviewedCount: Number(genreRow.reviewedCount),
+        avgRating: genreRow.avgRating === null || Number.isNaN(genreRow.avgRating) ? null : Number(genreRow.avgRating),
+      },
+      albums: topAlbums.map((album) => ({
+        ...album,
+        artistNames: artistsByAlbum.get(album.id)?.map((c) => c.name) ?? [],
+      })),
+      artists: topArtists.rows.map((row) => ({
+        id: row.id,
+        slug: row.slug,
+        name: row.name,
+        imagePath: row.image_path,
+        imageUrl: row.image_url,
+        albumCount: Number(row.album_count),
+        avgRating: row.avg_rating === null ? null : Number(row.avg_rating),
+      })),
+      relatedGenres: relatedRows.rows.map((row) => ({
+        id: row.id,
+        slug: row.slug,
+        name: row.name,
+        colorToken: row.color_token,
+        albumCount: Number(row.album_count),
+        shared: Number(row.shared),
+        similarity: Number(row.similarity),
+      })),
+    };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+export async function getPublicArtistsAtlas() {
+  const { db } = getDatabase();
+  const aPublic = publicAlbumAlias("a");
+  const a1Public = publicAlbumAlias("a1");
+  const a2Public = publicAlbumAlias("a2");
+  return db.transaction(async (tx) => {
+    const artistRows = await tx.execute<{
+      id: string;
+      slug: string;
+      name: string;
+      image_path: string | null;
+      image_url: string | null;
+      album_count: number;
+      reviewed_count: number;
+      avg_rating: number | null;
+      earliest_year: number | null;
+      latest_year: number | null;
+      last_listened_at: string | null;
+    }>(sql`
+      select
+        ar.id,
+        ar.slug,
+        ar.name,
+        ar.image_path,
+        ar.image_url,
+        count(distinct a.id)::int as album_count,
+        count(distinct a.id) filter (where a.status = 'reviewed')::int as reviewed_count,
+        avg(a.rating)::double precision as avg_rating,
+        min(a.release_year)::int as earliest_year,
+        max(a.release_year)::int as latest_year,
+        max(a.last_listened_at)::text as last_listened_at
+      from ${artists} ar
+      join ${albumArtists} aa on aa.artist_id = ar.id
+      join ${albums} a on a.id = aa.album_id
+      where ${aPublic}
+      group by ar.id
+      order by album_count desc, ar.name asc, ar.id asc
+    `);
+    const coverRows = await tx.execute<{
+      artist_id: string;
+      slug: string;
+      title: string;
+      cover_path: string | null;
+      cover_url: string | null;
+      rating: number | null;
+    }>(sql`
+      select artist_id, slug, title, cover_path, cover_url, rating
+      from (
+        select
+          aa.artist_id,
+          a.slug,
+          a.title,
+          a.cover_path,
+          a.cover_url,
+          a.rating,
+          row_number() over (
+            partition by aa.artist_id
+            order by (a.cover_path is not null or a.cover_url is not null) desc,
+              a.favorite desc,
+              a.rating desc nulls last,
+              a.release_year desc nulls last,
+              a.id asc
+          ) as rn
+        from ${albumArtists} aa
+        join ${albums} a on a.id = aa.album_id
+        where ${aPublic}
+      ) ranked
+      where rn <= 3
+      order by artist_id, rn
+    `);
+    const genreRows = await tx.execute<{
+      artist_id: string;
+      slug: string;
+      name: string;
+      color_token: string | null;
+      rn: number;
+    }>(sql`
+      select
+        aa.artist_id,
+        g.slug,
+        g.name,
+        g.color_token,
+        row_number() over (
+          partition by aa.artist_id
+          order by count(distinct a.id) desc, g.name asc, g.id asc
+        )::int as rn
+      from ${albumArtists} aa
+      join ${albums} a on a.id = aa.album_id
+      join ${albumGenres} ag on ag.album_id = a.id
+      join ${genres} g on g.id = ag.genre_id
+      where ${aPublic}
+      group by aa.artist_id, g.id
+      order by aa.artist_id, rn
+    `);
+    const edgeRows = await tx.execute<{
+      source: string;
+      target: string;
+      shared: number;
+      similarity: number;
+    }>(sql`
+      with pairs as (
+        select
+          least(aa1.artist_id, aa2.artist_id) as source_id,
+          greatest(aa1.artist_id, aa2.artist_id) as target_id,
+          count(*)::int as shared,
+          avg(e.score)::double precision as similarity
+        from ${albumSimilarityEdges} e
+        join ${albums} a1 on a1.id = e.source_album_id and ${a1Public}
+        join ${albums} a2 on a2.id = e.target_album_id and ${a2Public}
+        join ${albumArtists} aa1 on aa1.album_id = a1.id
+        join ${albumArtists} aa2 on aa2.album_id = a2.id
+        where e.mode = 'hybrid'
+          and e.include_hidden = false
+          and e.rank <= 5
+          and e.score >= 0.45
+          and aa1.artist_id <> aa2.artist_id
+        group by least(aa1.artist_id, aa2.artist_id), greatest(aa1.artist_id, aa2.artist_id)
+      ),
+      directed as (
+        select source_id as a, target_id as b, shared, similarity from pairs
+        union all
+        select target_id as a, source_id as b, shared, similarity from pairs
+      ),
+      ranked as (
+        select
+          a, b, shared, similarity,
+          row_number() over (partition by a order by similarity desc, shared desc, b asc) as rn
+        from directed
+      )
+      select
+        least(a, b)::text as source,
+        greatest(a, b)::text as target,
+        max(shared)::int as shared,
+        max(similarity)::double precision as similarity
+      from ranked
+      where rn <= 3
+      group by least(a, b), greatest(a, b)
+      order by similarity desc, source asc, target asc
+    `);
+
+    const coversByArtist = new Map<string, AtlasCover[]>();
+    for (const row of coverRows.rows) {
+      const list = coversByArtist.get(row.artist_id) ?? [];
+      list.push({
+        slug: row.slug,
+        title: row.title,
+        coverPath: row.cover_path,
+        coverUrl: row.cover_url,
+        rating: row.rating,
+      });
+      coversByArtist.set(row.artist_id, list);
+    }
+
+    const topGenresByArtist = new Map<string, { slug: string; name: string; colorToken: string | null }[]>();
+    const allGenreSlugsByArtist = new Map<string, string[]>();
+    const genreCounts = new Map<string, { slug: string; name: string; colorToken: string | null; artistCount: number }>();
+    for (const row of genreRows.rows) {
+      const slugs = allGenreSlugsByArtist.get(row.artist_id) ?? [];
+      slugs.push(row.slug);
+      allGenreSlugsByArtist.set(row.artist_id, slugs);
+      if (Number(row.rn) <= 2) {
+        const list = topGenresByArtist.get(row.artist_id) ?? [];
+        list.push({ slug: row.slug, name: row.name, colorToken: row.color_token });
+        topGenresByArtist.set(row.artist_id, list);
+      }
+      const entry = genreCounts.get(row.slug) ?? {
+        slug: row.slug,
+        name: row.name,
+        colorToken: row.color_token,
+        artistCount: 0,
+      };
+      entry.artistCount++;
+      genreCounts.set(row.slug, entry);
+    }
+
+    const allGenres = [...genreCounts.values()].sort((a, b) => b.artistCount - a.artistCount || a.name.localeCompare(b.name));
+    const items = artistRows.rows.map((row) => ({
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      imagePath: row.image_path,
+      imageUrl: row.image_url,
+      albumCount: Number(row.album_count),
+      reviewedCount: Number(row.reviewed_count),
+      avgRating: row.avg_rating === null ? null : Number(row.avg_rating),
+      earliestYear: row.earliest_year === null ? null : Number(row.earliest_year),
+      latestYear: row.latest_year === null ? null : Number(row.latest_year),
+      lastListenedAt: row.last_listened_at,
+      covers: coversByArtist.get(row.id) ?? [],
+      genres: topGenresByArtist.get(row.id) ?? [],
+      genreSlugs: allGenreSlugsByArtist.get(row.id) ?? [],
+    }));
+    const validIds = new Set(items.map((item) => item.id));
+    const edges: AtlasEdge[] = edgeRows.rows
+      .filter((row) => validIds.has(row.source) && validIds.has(row.target))
+      .map((row) => ({
+        source: row.source,
+        target: row.target,
+        shared: Number(row.shared),
+        similarity: Number(row.similarity),
+      }));
+
+    return { artists: items, edges, allGenres };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+export async function getPublicArtistDetail(slug: string) {
+  if (!slug || slug.includes("\0")) return null;
+  const { db } = getDatabase();
+  const aPublic = publicAlbumAlias("a");
+  const a2Public = publicAlbumAlias("a2");
+  return db.transaction(async (tx) => {
+    const [artistRow] = await tx
+      .select({
+        ...publicArtistFields,
+        albumCount: count(albums.id),
+        reviewedCount: sql<number>`count(*) filter (where ${albums.status} = 'reviewed')::int`,
+        avgRating: avg(albums.rating).mapWith(Number),
+        earliestYear: sql<number | null>`min(${albums.releaseYear})::int`,
+        latestYear: sql<number | null>`max(${albums.releaseYear})::int`,
+      })
+      .from(artists)
+      .innerJoin(albumArtists, eq(albumArtists.artistId, artists.id))
+      .innerJoin(albums, and(eq(albumArtists.albumId, albums.id), publicAlbum))
+      .where(eq(artists.slug, slug))
+      .groupBy(artists.id);
+
+    if (!artistRow) return null;
+
+    const discography = await tx
+      .select({
+        id: albums.id,
+        slug: albums.slug,
+        title: albums.title,
+        status: albums.status,
+        rating: albums.rating,
+        favorite: albums.favorite,
+        releaseType: albums.releaseType,
+        releaseYear: albums.releaseYear,
+        coverPath: albums.coverPath,
+        coverUrl: albums.coverUrl,
+        listenCount: albums.listenCount,
+      })
+      .from(albumArtists)
+      .innerJoin(albums, and(eq(albumArtists.albumId, albums.id), publicAlbum))
+      .where(eq(albumArtists.artistId, artistRow.id))
+      .orderBy(sql`${albums.releaseYear} desc nulls last`, asc(albums.title));
+    const artistGenres = await tx.execute<{
+      id: string;
+      slug: string;
+      name: string;
+      color_token: string | null;
+      album_count: number;
+    }>(sql`
+      select g.id, g.slug, g.name, g.color_token, count(distinct a.id)::int as album_count
+      from ${albumArtists} aa
+      join ${albums} a on a.id = aa.album_id
+      join ${albumGenres} ag on ag.album_id = a.id
+      join ${genres} g on g.id = ag.genre_id
+      where aa.artist_id = ${artistRow.id} and ${aPublic}
+      group by g.id
+      order by album_count desc, g.name asc
+      limit 8
+    `);
+    const relatedRows = await tx.execute<{
+      id: string;
+      slug: string;
+      name: string;
+      image_path: string | null;
+      image_url: string | null;
+      album_count: number;
+      similarity: number;
+    }>(sql`
+      with my_albums as (
+        select aa.album_id
+        from ${albumArtists} aa
+        join ${albums} a on a.id = aa.album_id
+        where aa.artist_id = ${artistRow.id} and ${aPublic}
+      ),
+      other_counts as (
+        select aa.artist_id, count(distinct a.id)::int as cnt
+        from ${albumArtists} aa
+        join ${albums} a on a.id = aa.album_id
+        where ${aPublic}
+        group by aa.artist_id
+      ),
+      linked as (
+        select e.target_album_id as other_album_id, e.score
+        from my_albums ma
+        join ${albumSimilarityEdges} e
+          on e.source_album_id = ma.album_id
+          and e.mode = 'hybrid'
+          and e.include_hidden = false
+          and e.rank <= 8
+        union all
+        select e.source_album_id as other_album_id, e.score
+        from my_albums ma
+        join ${albumSimilarityEdges} e
+          on e.target_album_id = ma.album_id
+          and e.mode = 'hybrid'
+          and e.include_hidden = false
+          and e.rank <= 8
+      )
+      select
+        ar.id,
+        ar.slug,
+        ar.name,
+        ar.image_path,
+        ar.image_url,
+        oc.cnt as album_count,
+        max(l.score)::double precision as similarity
+      from linked l
+      join ${albums} a2 on a2.id = l.other_album_id and ${a2Public}
+      join ${albumArtists} aa on aa.album_id = a2.id and aa.artist_id <> ${artistRow.id}
+      join ${artists} ar on ar.id = aa.artist_id
+      join other_counts oc on oc.artist_id = ar.id
+      group by ar.id, oc.cnt
+      order by similarity desc, oc.cnt desc, ar.name asc
+      limit 10
+    `);
+
+    return {
+      artist: {
+        ...artistRow,
+        albumCount: Number(artistRow.albumCount),
+        reviewedCount: Number(artistRow.reviewedCount),
+        avgRating: artistRow.avgRating === null || Number.isNaN(artistRow.avgRating) ? null : Number(artistRow.avgRating),
+        earliestYear: artistRow.earliestYear === null ? null : Number(artistRow.earliestYear),
+        latestYear: artistRow.latestYear === null ? null : Number(artistRow.latestYear),
+      },
+      albums: discography,
+      genres: artistGenres.rows.map((row) => ({
+        id: row.id,
+        slug: row.slug,
+        name: row.name,
+        colorToken: row.color_token,
+        albumCount: Number(row.album_count),
+      })),
+      relatedArtists: relatedRows.rows.map((row) => ({
+        id: row.id,
+        slug: row.slug,
+        name: row.name,
+        imagePath: row.image_path,
+        imageUrl: row.image_url,
+        albumCount: Number(row.album_count),
+        similarity: Number(row.similarity),
+      })),
+    };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
 export function getListenTo() {
