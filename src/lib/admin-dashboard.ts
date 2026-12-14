@@ -28,6 +28,7 @@ type TrackedTrack = Pick<typeof inProgressTracks.$inferSelect, "playedMs" | "dur
 };
 
 export type CatalogTrackSlot = {
+  id?: string;
   spotifyId: string | null;
   discNumber: number;
   trackNumber: number;
@@ -83,11 +84,12 @@ function progressForEdition(
   const reserved = new Set<number>();
   const slotBySpotifyId = new Map<string, number>();
   const singleDisc = catalogTracks?.every(({ discNumber }) => discNumber === 1);
-  catalogTracks?.forEach(({ spotifyId, trackNumber }, index) => {
+  catalogTracks?.forEach(({ id, spotifyId, trackNumber }, index) => {
     const slot = singleDisc && trackNumber >= 1 && trackNumber <= totalTracks ? trackNumber - 1 : index;
     if (slot >= totalTracks) return;
     reserved.add(slot);
     if (spotifyId) slotBySpotifyId.set(spotifyId, slot);
+    if (id) slotBySpotifyId.set(`track:${id}`, slot);
   });
 
   const unmatched: TrackedTrack[] = [];
@@ -238,6 +240,7 @@ export async function getDashboardData() {
       hasMetadataVec: sql<boolean>`${albums.metadataVec} is not null`,
       hasAudioVecs: sql<boolean>`${albums.effnetVec} is not null
         and ${albums.clapVec} is not null`,
+      isVinyl: sql<boolean>`(${albums.providerMeta}->>'activeMedium') = 'vinyl'`,
     }).from(albums).where(statusFilter).orderBy(
       sql`case when ${albums.status} = 'pending_review' then ${albums.lastListenedAt} end desc nulls last`,
       asc(albums.lastListenedAt),
@@ -254,10 +257,15 @@ export async function getDashboardData() {
     }).from(inProgressTracks).innerJoin(albums, eq(inProgressTracks.albumId, albums.id))
       .where(eq(albums.status, "in_progress")),
     db.select({
+      id: tracks.id,
       albumId: tracks.albumId,
+      title: tracks.title,
+      position: tracks.position,
       spotifyId: tracks.spotifyId,
       discNumber: tracks.discNumber,
       trackNumber: tracks.trackNumber,
+      durationMs: tracks.durationMs,
+      previewUrl: tracks.previewUrl,
     }).from(tracks).innerJoin(albums, eq(tracks.albumId, albums.id))
       .where(eq(albums.status, "in_progress"))
       .orderBy(asc(tracks.discNumber), asc(tracks.trackNumber), asc(tracks.id)),
@@ -340,8 +348,19 @@ export async function getDashboardData() {
     else trackedByAlbum.set(track.albumId, [track]);
   }
   const catalogSlotsByAlbum = new Map<string, CatalogTrackSlot[]>();
+  const catalogTracksByAlbum = new Map<string, Array<{
+    id: string;
+    title: string;
+    position: string | null;
+    discNumber: number;
+    trackNumber: number;
+    durationMs: number | null;
+    spotifyId: string | null;
+    previewUrl: string | null;
+  }>>();
   for (const t of inProgressAlbumTracks) {
     const slot: CatalogTrackSlot = {
+      id: t.id,
       spotifyId: t.spotifyId,
       discNumber: t.discNumber,
       trackNumber: t.trackNumber,
@@ -349,6 +368,20 @@ export async function getDashboardData() {
     const list = catalogSlotsByAlbum.get(t.albumId);
     if (list) list.push(slot);
     else catalogSlotsByAlbum.set(t.albumId, [slot]);
+
+    const detailList = catalogTracksByAlbum.get(t.albumId);
+    const entry = {
+      id: t.id,
+      title: t.title,
+      position: t.position,
+      discNumber: t.discNumber,
+      trackNumber: t.trackNumber,
+      durationMs: t.durationMs,
+      spotifyId: t.spotifyId,
+      previewUrl: t.previewUrl,
+    };
+    if (detailList) detailList.push(entry);
+    else catalogTracksByAlbum.set(t.albumId, [entry]);
   }
   const albumCount = (status: typeof albums.$inferSelect.status) =>
     statusCounts.find((row) => row.status === status)?.count ?? 0;
@@ -401,15 +434,37 @@ export async function getDashboardData() {
   });
 
   return {
-    inProgress: albumRows.filter((row) => row.status === "in_progress").map((row) => ({
-      ...row,
-      ...albumProgress(
-        trackedByAlbum.get(row.id) ?? [],
-        withTrackCount(row).totalTracks,
-        catalogSlotsByAlbum.get(row.id),
-        activeProgressEdition(livePlayback?.value, row.id),
-      ),
-    })),
+    inProgress: albumRows.filter((row) => row.status === "in_progress").map((row) => {
+      const albumTracked = trackedByAlbum.get(row.id) ?? [];
+      const completedKeys = new Set(
+        albumTracked
+          .filter((entry) => entry.completed)
+          .map((entry) => splitProgressTrackId(entry.trackSpotifyId).spotifyId)
+          .filter((key): key is string => Boolean(key)),
+      );
+      const albumTracks = (catalogTracksByAlbum.get(row.id) ?? []).map((track) => ({
+        id: track.id,
+        title: track.title,
+        position: track.position,
+        discNumber: track.discNumber,
+        trackNumber: track.trackNumber,
+        durationMs: track.durationMs,
+        previewUrl: track.previewUrl,
+        completed: Boolean(
+          (track.spotifyId && completedKeys.has(track.spotifyId)) || completedKeys.has(`track:${track.id}`),
+        ),
+      }));
+      return {
+        ...row,
+        tracks: albumTracks,
+        ...albumProgress(
+          albumTracked,
+          withTrackCount(row).totalTracks,
+          catalogSlotsByAlbum.get(row.id),
+          activeProgressEdition(livePlayback?.value, row.id),
+        ),
+      };
+    }),
     pendingReview: albumRows.filter((row) => row.status === "pending_review").map(withTrackCount),
     pendingArtistArtwork,
     audioJobs: audioJobRows,

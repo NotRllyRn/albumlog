@@ -38,6 +38,7 @@ export const listenSource = pgEnum("listen_source", [
   "spotify",
   "manual",
   "wordpress_import",
+  "vinyl",
 ]);
 
 export const discoveryProvider = pgEnum("discovery_provider", [
@@ -151,6 +152,7 @@ export const tracks = pgTable(
     albumId: uuid("album_id").notNull().references(() => albums.id, { onDelete: "cascade" }),
     trackNumber: integer("track_number").notNull(),
     discNumber: integer("disc_number").notNull().default(1),
+    position: text("position"),
     title: text().notNull(),
     durationMs: integer("duration_ms"),
     explicit: boolean().notNull().default(false),

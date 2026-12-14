@@ -57,6 +57,13 @@
       "when": 1796950000000,
       "tag": "0007_audio_features_and_label",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797100000000,
+      "tag": "0008_vinyl_tracking",
+      "breakpoints": true
     }
   ]
 }

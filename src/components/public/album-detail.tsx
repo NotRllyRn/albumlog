@@ -13,6 +13,7 @@ import { useReducedMotion } from "@/components/public/theme";
 import type { AlbumDetailData, CatalogAlbum, SimilarAlbumMatch } from "@/components/public/types";
 import { formatDate, formatDuration, formatRating, releaseTypeLabels } from "@/lib/catalog-filters";
 import { albumPreviewQueue, firstAlbumPreview, isAudioPlaying, type AudioClip } from "@/lib/site-audio";
+import { formatTrackSlot, groupTracksForDisplay, hasVinylSides } from "@/lib/vinyl-sides";
 
 const auditionPrefix = "similar:";
 const hoverIntentMs = 130;
@@ -105,17 +106,44 @@ function formatListen(iso: string) {
   return { day: formatDate(iso), time };
 }
 
-const sourceLabels: Record<string, string> = { spotify: "Spotify", manual: "Logged by hand", wordpress_import: "Archive import" };
+const sourceLabels: Record<string, string> = {
+  spotify: "Spotify",
+  vinyl: "Vinyl",
+  manual: "Logged by hand",
+  wordpress_import: "Archive import",
+};
 
 /** Two-column fact sheet, then any status badges. Empty facts drop out. */
-function Facts({ album, totalMs }: { album: CatalogAlbum; totalMs: number | null | undefined }) {
+function Facts({ album, detail, totalMs }: {
+  album: CatalogAlbum;
+  detail: AlbumDetailData | null;
+  totalMs: number | null | undefined;
+}) {
+  const listenedOnVinyl = Boolean(
+    detail?.listenEvents.some((event) => event.source === "vinyl") ||
+    detail?.vinylPressing ||
+    (detail?.tracks && hasVinylSides(detail.tracks)),
+  );
+  const pressingSummary = detail?.vinylPressing
+    ? [
+      detail.vinylPressing.label || detail.recordLabel,
+      detail.vinylPressing.year ? String(detail.vinylPressing.year) : null,
+      detail.vinylPressing.country,
+    ].filter(Boolean).join(" · ")
+    : "";
   const facts = [
     ["Format", releaseTypeLabels[album.releaseType] ?? album.releaseType],
     ["Released", formatDate(album.releaseDate) || (album.releaseYear ? String(album.releaseYear) : "")],
     ["Length", formatDuration(totalMs)],
     ["Spins", album.listenCount ? String(album.listenCount) : ""],
+    ...(pressingSummary ? [["Pressing", pressingSummary]] : []),
   ].filter(([, value]) => value);
   const badges = [
+    listenedOnVinyl && (
+      <span key="vinyl" className="meta-badge vinyl" title={detail?.vinylPressing?.format ?? "Listened on vinyl"}>
+        <Disc3 size={12} aria-hidden="true" /> On vinyl
+      </span>
+    ),
     album.status === "pending_review" && <span key="pending" className="meta-badge pending">Pending review</span>,
     album.unreleased && <span key="unreleased" className="meta-badge">Unreleased</span>,
     album.explicit && <span key="explicit" className="meta-badge explicit">Explicit</span>,
@@ -173,13 +201,18 @@ function Tracklist({ tracks, queue, owner }: { tracks: AlbumDetailData["tracks"]
   const selected = audio.owner === owner ? audio.clip?.id : null;
   const failed = audio.owner === owner && audio.status === "error";
   const previews = new Map(queue.map((clip) => [clip.id, clip]));
-  const discs = Map.groupBy(tracks, (track) => track.discNumber);
+  const groups = groupTracksForDisplay(tracks);
+  const vinylLayout = hasVinylSides(tracks);
 
-  return <>{[...discs].map(([disc, discTracks]) => (
-    <div key={disc}>
-      {discs.size > 1 && <p className="disc-label">Disc {disc}</p>}
-      <ol className="tracklist" data-previews={queue.length ? true : undefined}>
-        {discTracks.map((track) => {
+  return <>{groups.map((group) => (
+    <div key={group.key}>
+      {group.label && (
+        <p className={group.isVinylSide ? "disc-label side-label" : "disc-label"}>
+          {group.label}
+        </p>
+      )}
+      <ol className="tracklist" data-previews={queue.length ? true : undefined} data-vinyl={vinylLayout || undefined}>
+        {group.tracks.map((track) => {
           const clip = previews.get(track.id);
           const active = selected === track.id;
           const playing = active && isAudioPlaying(audio.status);
@@ -192,7 +225,7 @@ function Tracklist({ tracks, queue, owner }: { tracks: AlbumDetailData["tracks"]
                   {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
                 </button>
               ) : <span />)}
-              <span className="track-num">{String(track.trackNumber).padStart(2, "0")}</span>
+              <span className="track-num">{formatTrackSlot(track)}</span>
               <span className="track-name">
                 {track.title}
                 {track.explicit && <span className="track-explicit" title="Explicit">E</span>}
@@ -613,7 +646,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
               )}
             </div>
 
-            <Facts album={album} totalMs={totalMs} />
+            <Facts album={album} detail={detail} totalMs={totalMs} />
           </div>
 
           <div className="detail-content-wrap">

@@ -144,7 +144,20 @@ export function getPublicCatalog(query: z.infer<typeof catalogQuery>) {
 export function getPublicAlbum(slug: string, visitorHash: string | null) {
   const { db } = getDatabase();
   return db.transaction(async (tx) => {
-    const rows = await tx.select({ ...albumSummaryFields, reviewBody: albums.reviewBody, notes: albums.notes })
+    const rows = await tx.select({
+      ...albumSummaryFields,
+      reviewBody: albums.reviewBody,
+      notes: albums.notes,
+      recordLabel: albums.recordLabel,
+      vinylPressing: sql<{
+        discogsId?: string;
+        label?: string | null;
+        catno?: string | null;
+        country?: string | null;
+        year?: number | null;
+        format?: string | null;
+      } | null>`${albums.providerMeta}->'vinylPressing'`,
+    })
       .from(albums).where(and(eq(albums.slug, slug), eq(albums.hidden, false)));
     if (!rows.length) return null;
 
@@ -159,7 +172,7 @@ export function getPublicAlbum(slug: string, visitorHash: string | null) {
     }
     const [album] = await withAlbumTaxonomy(tx, rows);
     const tracklist = await tx.select({
-      id: tracks.id, title: tracks.title, discNumber: tracks.discNumber, trackNumber: tracks.trackNumber,
+      id: tracks.id, title: tracks.title, position: tracks.position, discNumber: tracks.discNumber, trackNumber: tracks.trackNumber,
       durationMs: tracks.durationMs, explicit: tracks.explicit, highlight: tracks.highlight,
       spotifyId: tracks.spotifyId, previewUrl: tracks.previewUrl, spotifyLiked: tracks.spotifyLiked,
     }).from(tracks).where(eq(tracks.albumId, album.id))

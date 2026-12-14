@@ -1,16 +1,18 @@
 "use client";
 
-import { ArrowRight, Check, ChevronDown, ChevronRight, LockKeyhole, RotateCcw, Send } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronRight, Disc3, LockKeyhole, Pause, Play, RotateCcw, Send } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, useTransition, type ReactNode } from "react";
+import { useEffect, useRef, useState, useTransition, type ReactNode } from "react";
 
 import { AdminArtwork } from "@/components/admin/admin-artwork";
+import { TrackVinylDialog } from "@/components/admin/track-vinyl-dialog";
 import { Button } from "@/components/ui/button";
 import { adminLoginPath } from "@/lib/admin-path";
 import type { AdminDashboardData } from "@/lib/admin-dashboard";
 import { mediaUrl } from "@/lib/media-path";
 import { cn } from "@/lib/utils";
+import { formatTrackSlot, groupTracksForDisplay } from "@/lib/vinyl-sides";
 
 type ProgressAlbum = AdminDashboardData["inProgress"][number];
 type PendingAlbum = AdminDashboardData["pendingReview"][number];
@@ -422,23 +424,44 @@ function CurrentlyPlayingCard({ nowPlaying, disabled, onStartTracking, onPublish
   );
 }
 
-function ListeningCard({ album, playback, disabled, publish }: {
+function ListeningCard({
+  album,
+  playback,
+  disabled,
+  playingPreviewId,
+  onTogglePreview,
+  onToggleTracks,
+  publish,
+}: {
   album: ProgressAlbum;
   playback: AdminDashboardData["jobsSummary"]["playback"];
   disabled: boolean;
+  playingPreviewId: string | null;
+  onTogglePreview: (trackId: string, previewUrl: string) => void;
+  onToggleTracks: (trackIds: string[], completed: boolean) => void;
   publish: () => void;
 }) {
   const ready = album.completionRatio >= publishThreshold;
   const percentage = Math.floor((album.completionRatio + Number.EPSILON) * 100);
   const nowPlaying = playback?.albumId === album.id && playback.isPlaying;
   const segments = Array.from({ length: album.totalTracks }, (_, i) => album.trackProgress[i] ?? 0);
+  const [tracksOpen, setTracksOpen] = useState(album.isVinyl);
+  const trackGroups = groupTracksForDisplay(album.tracks);
+  const hasAnyPreviews = album.tracks.some((track) => Boolean(track.previewUrl));
 
   return (
     <article className={cn(panel, "flex min-w-0 flex-col gap-3.5 p-3.5")}>
       <Link href={`/admin/albums/${album.id}`} className="group flex items-start gap-3 rounded-md -m-1 p-1 transition-colors hover:bg-muted">
         <AdminArtwork url={mediaUrl(album.coverPath) ?? album.coverUrl} className="w-14" />
-        <div className="min-w-0">
-          <h3 className="font-semibold break-words group-hover:underline">{album.title}</h3>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <h3 className="font-semibold break-words group-hover:underline">{album.title}</h3>
+            {album.isVinyl && (
+              <span className={cn(chip, readyChip, "text-[0.7rem] font-medium")}>
+                <Disc3 size={11} aria-hidden />Vinyl
+              </span>
+            )}
+          </div>
           {album.artistName && <p className="break-words text-muted-foreground">{album.artistName}</p>}
           {nowPlaying && (
             <p className="mt-1 flex items-center gap-1.5 text-xs text-[var(--admin-green)]">
@@ -448,6 +471,98 @@ function ListeningCard({ album, playback, disabled, publish }: {
           )}
         </div>
       </Link>
+
+      {album.tracks.length > 0 && (
+        <div className="rounded-md border border-border bg-muted/25">
+          <button
+            type="button"
+            onClick={() => setTracksOpen((open) => !open)}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+            aria-expanded={tracksOpen}
+          >
+            <span>
+              Tracklist ({album.tracks.filter((t) => t.completed).length}/{album.tracks.length})
+            </span>
+            <ChevronDown size={14} aria-hidden className={cn("transition-transform", tracksOpen && "rotate-180")} />
+          </button>
+          {tracksOpen && (
+            <div className="max-h-64 space-y-2.5 overflow-y-auto border-t border-border px-2.5 py-2">
+              {trackGroups.map((group) => {
+                const allDone = group.tracks.every((t) => t.completed);
+                const groupIds = group.tracks.map((t) => t.id);
+                return (
+                  <div key={group.key}>
+                    {group.label && (
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="font-mono text-[0.68rem] font-semibold uppercase tracking-wider text-primary">
+                          {group.label}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => onToggleTracks(groupIds, !allDone)}
+                          className="text-[0.68rem] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:opacity-50"
+                        >
+                          {allDone ? `Clear ${group.label}` : `Mark ${group.label} done`}
+                        </button>
+                      </div>
+                    )}
+                    <ul className="space-y-1">
+                      {group.tracks.map((track) => {
+                        const playing = playingPreviewId === track.id;
+                        return (
+                          <li key={track.id} className="flex items-center gap-2 text-xs">
+                            <input
+                              type="checkbox"
+                              checked={track.completed}
+                              disabled={disabled}
+                              aria-label={`Mark ${track.title} listened`}
+                              onChange={(e) => onToggleTracks([track.id], e.target.checked)}
+                              className="size-3.5 shrink-0 rounded border-border"
+                            />
+                            {track.previewUrl ? (
+                              <button
+                                type="button"
+                                onClick={() => onTogglePreview(track.id, track.previewUrl!)}
+                                aria-label={`${playing ? "Pause" : "Play"} 30s preview of ${track.title}`}
+                                className={cn(
+                                  "grid size-6 shrink-0 place-items-center rounded border border-border bg-background text-muted-foreground transition-colors hover:text-foreground",
+                                  playing && "border-primary text-primary",
+                                )}
+                              >
+                                {playing ? <Pause size={11} aria-hidden /> : <Play size={11} aria-hidden />}
+                              </button>
+                            ) : (
+                              <span className="size-6 shrink-0" aria-hidden />
+                            )}
+                            <span className="w-6 shrink-0 text-right font-mono text-[0.7rem] text-muted-foreground">
+                              {formatTrackSlot(track)}
+                            </span>
+                            <span className={cn("min-w-0 flex-1 truncate", track.completed && "text-muted-foreground line-through")}>
+                              {track.title}
+                            </span>
+                            {track.durationMs != null && track.durationMs > 0 && (
+                              <span className="shrink-0 font-mono text-[0.7rem] text-muted-foreground">
+                                {formatDuration(track.durationMs)}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                );
+              })}
+              {!hasAnyPreviews && (
+                <p className="text-[0.7rem] text-muted-foreground">
+                  30s previews &amp; audio vectors load automatically in the background.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="mt-auto">
         <div className="relative h-4 font-mono text-[0.65rem] text-primary" aria-hidden>
           <span className="absolute left-[90%] -translate-x-1/2">{publishThreshold * 100}%</span>
@@ -534,8 +649,21 @@ function ArtworkDiff({ artist, disabled, choose }: {
   );
 }
 
-export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashboardData; spotifyConfigured: boolean }) {
+export function DashboardClient({
+  data,
+  spotifyConfigured,
+  discogsConfigured = false,
+  vinylVisionConfigured = false,
+}: {
+  data: AdminDashboardData;
+  spotifyConfigured: boolean;
+  discogsConfigured?: boolean;
+  vinylVisionConfigured?: boolean;
+}) {
   const [oldestFirst, setOldestFirst] = useState(false);
+  const [vinylDialogOpen, setVinylDialogOpen] = useState(false);
+  const [playingPreviewId, setPlayingPreviewId] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const { inProgress, pendingArtistArtwork, audioJobs, jobsSummary } = data;
   const pendingReview = oldestFirst ? [...data.pendingReview].sort((a, b) => {
     const aTime = a.lastListenedAt?.getTime() ?? Infinity;
@@ -549,6 +677,33 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
   const [refreshing, startRefresh] = useTransition();
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    return () => {
+      previewAudioRef.current?.pause();
+      previewAudioRef.current = null;
+    };
+  }, []);
+
+  function togglePreview(trackId: string, previewUrl: string) {
+    if (playingPreviewId === trackId) {
+      previewAudioRef.current?.pause();
+      setPlayingPreviewId(null);
+      return;
+    }
+    if (!previewAudioRef.current) {
+      const audio = new Audio();
+      audio.addEventListener("ended", () => setPlayingPreviewId(null));
+      audio.addEventListener("error", () => setPlayingPreviewId(null));
+      previewAudioRef.current = audio;
+    }
+    const audio = previewAudioRef.current;
+    audio.pause();
+    audio.src = previewUrl;
+    audio.currentTime = 0;
+    setPlayingPreviewId(trackId);
+    void audio.play().catch(() => setPlayingPreviewId(null));
+  }
 
   const nowPlaying = data.nowPlaying;
   useEffect(() => {
@@ -620,6 +775,14 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            className="h-11"
+            onClick={() => setVinylDialogOpen(true)}
+          >
+            <Disc3 aria-hidden />Track a vinyl
+          </Button>
           {spotifyConfigured && (
             <Button asChild variant="outline" className="h-11">
               <a href="/api/admin/spotify/authorize">Connect Spotify</a>
@@ -632,6 +795,18 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
           )}
         </div>
       </header>
+
+      <TrackVinylDialog
+        open={vinylDialogOpen}
+        onOpenChange={setVinylDialogOpen}
+        discogsConfigured={discogsConfigured}
+        vinylVisionConfigured={vinylVisionConfigured}
+        onTracked={(message) => {
+          setError("");
+          setStatus(message);
+          startRefresh(() => router.refresh());
+        }}
+      />
 
       <WorkerStrip
         summary={jobsSummary}
@@ -677,6 +852,13 @@ export function DashboardClient({ data, spotifyConfigured }: { data: AdminDashbo
                     album={album}
                     playback={jobsSummary.live ? jobsSummary.playback : null}
                     disabled={busy || refreshing}
+                    playingPreviewId={playingPreviewId}
+                    onTogglePreview={togglePreview}
+                    onToggleTracks={(trackIds, completed) => decide(
+                      `/api/admin/albums/${album.id}/progress`,
+                      completed ? `Updated progress for ${album.title}.` : `Cleared track progress for ${album.title}.`,
+                      { trackIds, completed },
+                    )}
                     publish={() => decide(`/api/admin/albums/${album.id}/publish`, `${album.title} moved to Pending review.`)}
                   />
                 ))}

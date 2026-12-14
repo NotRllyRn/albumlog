@@ -23,6 +23,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       listenCount: sql`${albums.listenCount} + 1`,
       firstListenedAt: sql`coalesce(${albums.firstListenedAt}, ${now.toISOString()}::timestamptz)`,
       lastListenedAt: now,
+      providerMeta: sql`${albums.providerMeta} - 'activeMedium'`,
       updatedAt: now,
     }).where(and(eq(albums.id, id), inArray(albums.status, ["listen_to", "in_progress"])))
       .returning({
@@ -35,6 +36,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         lastListenedAt: albums.lastListenedAt,
         totalTracks: albums.totalTracks,
         coverUrl: albums.coverUrl,
+        spotifyId: albums.spotifyId,
+        wasVinyl: sql<boolean>`(${albums.providerMeta}->>'activeMedium') = 'vinyl'`,
       });
 
     if (!album) {
@@ -51,16 +54,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       updatedAt: inProgressTracks.updatedAt,
     }).from(inProgressTracks).where(eq(inProgressTracks.albumId, id));
     const catalogTracks = await tx.select({
+      id: tracks.id,
       spotifyId: tracks.spotifyId,
+      position: tracks.position,
       discNumber: tracks.discNumber,
       trackNumber: tracks.trackNumber,
     }).from(tracks).where(eq(tracks.albumId, id)).orderBy(tracks.discNumber, tracks.trackNumber, tracks.id);
     const [livePlayback] = await tx.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, livePlaybackKey));
     const progress = albumProgress(tracked, album.totalTracks, catalogTracks, activeProgressEdition(livePlayback?.value, id));
+    const isVinylListen = album.wasVinyl || (!album.spotifyId && catalogTracks.some((track) => Boolean(track.position)));
 
     await tx.insert(listenEvents).values({
       albumId: album.id,
-      source: "manual",
+      source: isVinylListen ? "vinyl" : "manual",
       listenedAt: now,
       tracksPlayed: tracked.length ? progress.tracksPlayed : null,
       totalTracks: progress.totalTracks || null,
@@ -69,7 +75,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     await tx.delete(inProgressTracks).where(eq(inProgressTracks.albumId, id));
 
     const credits = await albumCredits(tx, album.id);
-    return { album, artistName: credits.map(({ name }) => name).join(", ") };
+    const { spotifyId: _spotifyId, wasVinyl: _wasVinyl, ...publicAlbum } = album;
+    void _spotifyId;
+    void _wasVinyl;
+    return { album: publicAlbum, artistName: credits.map(({ name }) => name).join(", ") };
   });
 
   if (result.album) {

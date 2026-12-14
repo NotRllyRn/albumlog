@@ -18,6 +18,7 @@ const suiteDatabases = [
   ["ALBUMLOG_TEST_PUBLIC_DATABASE_URL", "albumlog_test_public"],
   ["ALBUMLOG_TEST_SIMILARITY_DATABASE_URL", "albumlog_test_similarity"],
   ["ALBUMLOG_TEST_TRACKER_DATABASE_URL", "albumlog_test_tracker"],
+  ["ALBUMLOG_TEST_VINYL_DATABASE_URL", "albumlog_test_vinyl"],
 ] as const;
 
 function withDatabase(baseUrl: string, dbName: string) {

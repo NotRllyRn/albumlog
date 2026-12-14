@@ -47,7 +47,7 @@ describe("database schema", () => {
       "live",
       "other",
     ]);
-    expect(schema.listenSource.enumValues).toEqual(["spotify", "manual", "wordpress_import"]);
+    expect(schema.listenSource.enumValues).toEqual(["spotify", "manual", "wordpress_import", "vinyl"]);
     expect(schema.jobStatus.enumValues).toEqual(["pending", "running", "completed", "failed"]);
     expect(schema.jobs.status.default).toBe("pending");
   });

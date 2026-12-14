@@ -249,7 +249,7 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
         const trackNumber = Math.max(0, ...draft.tracks.filter((track) => track.discNumber === discNumber)
           .map((track) => track.trackNumber)) + 1;
         updateTracks([...draft.tracks, {
-          key: `new-track-${++nextTrack.current}`, title: "", discNumber, trackNumber,
+          key: `new-track-${++nextTrack.current}`, title: "", position: null, discNumber, trackNumber,
           durationMs: null, explicit: false, spotifyId: null, previewUrl: null, highlight: false,
           deezerRank: null, lastfmListeners: null, lastfmPlaycount: null, bpm: null, musicalKey: null,
           loudnessDb: null, audioFeatures: null, spotifyLiked: false,

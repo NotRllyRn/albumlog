@@ -37,6 +37,7 @@ const genreLink = z.union([
 const track = z.strictObject({
   id: recordId.optional(),
   title,
+  position: text.trim().min(1).max(32).nullable().optional(),
   discNumber: position.default(1),
   trackNumber: position,
   durationMs: nonnegative.nullable().optional(),

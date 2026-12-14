@@ -53,8 +53,8 @@ function linkPayload(links: DraftLink[]) {
 }
 
 function trackMetadata(track: DraftTrack) {
-  const { id, title, discNumber, trackNumber, durationMs, explicit, spotifyId, previewUrl } = track;
-  return { id, title, discNumber, trackNumber, durationMs, explicit, spotifyId, previewUrl };
+  const { id, title, position, discNumber, trackNumber, durationMs, explicit, spotifyId, previewUrl } = track;
+  return { id, title, position, discNumber, trackNumber, durationMs, explicit, spotifyId, previewUrl };
 }
 
 export function albumPatch(saved: AlbumDetail, draft: AlbumDraft, unlockAll: boolean): AlbumInput {

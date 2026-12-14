@@ -69,6 +69,7 @@ const albumFields = {
 const trackFields = {
   id: tracks.id,
   title: tracks.title,
+  position: tracks.position,
   discNumber: tracks.discNumber,
   trackNumber: tracks.trackNumber,
   durationMs: tracks.durationMs,
