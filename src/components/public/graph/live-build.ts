@@ -120,6 +120,57 @@ export function computeBuildOrder<T extends BuildNodeLike>(
   return ordered;
 }
 
+export type SpawnClusterSummary = {
+  count: number;
+  cx: number;
+  cy: number;
+  maxRadius: number;
+};
+
+/**
+ * Summarize the currently revealed cluster's centroid and outer radius once per
+ * spawn batch using squared distances so per-node spawns stay O(1).
+ */
+export function computeSpawnClusterSummary(
+  revealed: readonly { x: number; y: number }[],
+  count = revealed.length,
+): SpawnClusterSummary {
+  const n = Math.min(count, revealed.length);
+  if (n <= 0) return { count: 0, cx: 0, cy: 0, maxRadius: 0 };
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < n; i++) {
+    sumX += revealed[i].x;
+    sumY += revealed[i].y;
+  }
+  const cx = sumX / n;
+  const cy = sumY / n;
+  let maxDist2 = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = revealed[i].x - cx;
+    const dy = revealed[i].y - cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > maxDist2) maxDist2 = d2;
+  }
+  return { count: n, cx, cy, maxRadius: Math.sqrt(maxDist2) };
+}
+
+export function computeSpawnPositionFromSummary(
+  spawnedNeighbors: readonly { x: number; y: number }[],
+  summary: SpawnClusterSummary,
+  random: () => number = Math.random,
+): { x: number; y: number } {
+  const angle = random() * Math.PI * 2;
+  if (spawnedNeighbors.length > 0) {
+    const anchor = spawnedNeighbors[Math.floor(random() * spawnedNeighbors.length)];
+    const dist = 36 + random() * 64;
+    return { x: anchor.x + Math.cos(angle) * dist, y: anchor.y + Math.sin(angle) * dist };
+  }
+  if (summary.count <= 0) return { x: 0, y: 0 };
+  const dist = Math.max(75, summary.maxRadius * (0.45 + random() * 0.55) + 30);
+  return { x: summary.cx + Math.cos(angle) * dist, y: summary.cy + Math.sin(angle) * dist };
+}
+
 /**
  * Pick a non-predetermined spawn position for a newly appearing node:
  * - If it has already-spawned neighbors, spawn at a random angle & nearby offset from them.
@@ -130,29 +181,10 @@ export function computeSpawnPosition(
   revealed: readonly { x: number; y: number }[],
   random: () => number = Math.random,
 ): { x: number; y: number } {
-  const angle = random() * Math.PI * 2;
   if (spawnedNeighbors.length > 0) {
-    const anchor = spawnedNeighbors[Math.floor(random() * spawnedNeighbors.length)];
-    const dist = 36 + random() * 64;
-    return { x: anchor.x + Math.cos(angle) * dist, y: anchor.y + Math.sin(angle) * dist };
+    return computeSpawnPositionFromSummary(spawnedNeighbors, { count: revealed.length, cx: 0, cy: 0, maxRadius: 0 }, random);
   }
-  if (!revealed.length) return { x: 0, y: 0 };
-
-  let sumX = 0;
-  let sumY = 0;
-  for (const node of revealed) {
-    sumX += node.x;
-    sumY += node.y;
-  }
-  const cx = sumX / revealed.length;
-  const cy = sumY / revealed.length;
-  let maxDist = 0;
-  for (const node of revealed) {
-    const d = Math.hypot(node.x - cx, node.y - cy);
-    if (d > maxDist) maxDist = d;
-  }
-  const dist = Math.max(75, maxDist * (0.45 + random() * 0.55) + 30);
-  return { x: cx + Math.cos(angle) * dist, y: cy + Math.sin(angle) * dist };
+  return computeSpawnPositionFromSummary(spawnedNeighbors, computeSpawnClusterSummary(revealed), random);
 }
 
 /**
@@ -164,8 +196,10 @@ export function computeBuildCameraTarget(
   revealed: readonly { x: number; y: number }[],
   width: number,
   height: number,
+  count = revealed.length,
 ): BuildCameraTarget | null {
-  if (!revealed.length || width <= 0 || height <= 0) return null;
+  const n = Math.min(count, revealed.length);
+  if (n <= 0 || width <= 0 || height <= 0) return null;
 
   const marginX = 64;
   const marginTop = 64;
@@ -175,30 +209,56 @@ export function computeBuildCameraTarget(
   const centerX = marginX + availW / 2;
   const centerY = marginTop + availH / 2;
 
-  if (revealed.length === 1) {
+  if (n === 1) {
     const k = 2.6;
     return { k, x: centerX - revealed[0].x * k, y: centerY - revealed[0].y * k };
-  }
-
-  let framed = revealed;
-  if (revealed.length > 60) {
-    const xs = revealed.map((n) => n.x).sort((a, b) => a - b);
-    const ys = revealed.map((n) => n.y).sort((a, b) => a - b);
-    const lo = Math.floor(revealed.length * 0.01);
-    const hi = Math.min(revealed.length - 1, Math.ceil(revealed.length * 0.99));
-    const core = revealed.filter((n) => n.x >= xs[lo] && n.x <= xs[hi] && n.y >= ys[lo] && n.y <= ys[hi]);
-    if (core.length > 20) framed = core;
   }
 
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
-  for (const node of framed) {
-    if (node.x < minX) minX = node.x;
-    if (node.x > maxX) maxX = node.x;
-    if (node.y < minY) minY = node.y;
-    if (node.y > maxY) maxY = node.y;
+
+  if (n > 60) {
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      xs[i] = revealed[i].x;
+      ys[i] = revealed[i].y;
+    }
+    xs.sort();
+    ys.sort();
+    const lo = Math.floor(n * 0.01);
+    const hi = Math.min(n - 1, Math.ceil(n * 0.99));
+    const xLo = xs[lo];
+    const xHi = xs[hi];
+    const yLo = ys[lo];
+    const yHi = ys[hi];
+    let coreCount = 0;
+    for (let i = 0; i < n; i++) {
+      const { x, y } = revealed[i];
+      if (x >= xLo && x <= xHi && y >= yLo && y <= yHi) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        coreCount++;
+      }
+    }
+    if (coreCount <= 20) {
+      minX = xs[0];
+      maxX = xs[n - 1];
+      minY = ys[0];
+      maxY = ys[n - 1];
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const { x, y } = revealed[i];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
   }
 
   // Pad the world bounds so the first few closely-spaced dots stay gracefully zoomed in.

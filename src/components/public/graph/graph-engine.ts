@@ -5,8 +5,9 @@ import {
 
 import { CanvasGraphRenderer, clamp, EdgeStyle, nodeColor, NodeStyle, type Palette } from "./graph-renderer";
 import {
-  computeBuildCameraTarget, computeBuildOrder, computeSpawnPosition, DEFAULT_BUILD_RATE,
-  MANUAL_CAMERA_HOLD_MS, MAX_BUILD_RATE, MIN_BUILD_RATE,
+  computeBuildCameraTarget, computeBuildOrder, computeSpawnClusterSummary,
+  computeSpawnPositionFromSummary, DEFAULT_BUILD_RATE, MANUAL_CAMERA_HOLD_MS,
+  MAX_BUILD_RATE, MIN_BUILD_RATE, type SpawnClusterSummary,
 } from "./live-build";
 import type { DragPosition, PhysicsCommand, PhysicsFrame, SpawnPosition } from "./physics.worker";
 import { WebGLGraphRenderer } from "./webgl-renderer";
@@ -43,7 +44,13 @@ type LiveBuildState = {
   lastTick: number;
   manualUntil: number;
   visibleSet: Set<string>;
-  neighborsById: Map<string, Node[]>;
+  edgesById: Map<string, Edge[]>;
+  revealedEdges: Edge[];
+  pendingSpawns: SpawnPosition[];
+  pendingSpawnIndices: Set<number>;
+  pendingHeat: number;
+  cameraTarget: View | null;
+  lastCameraAt: number;
   savedPositions: Map<string, [number, number]>;
   lastEmittedAt: number;
   lastEmittedManual: boolean;
@@ -328,20 +335,51 @@ export class GraphEngine {
     if (!anchor) return;
     const fresh = items.filter(({ id }) => !this.nodes.has(id));
     if (!fresh.length) return;
+    const build = this.buildState;
+    const anchorVisible = !build || (build.visibleSet.has(anchorId) && !this.hidden.has(anchor.kind));
+    const savedAnchor = build?.savedPositions.get(anchorId);
+    const savedAx = savedAnchor ? savedAnchor[0] : anchor.x;
+    const savedAy = savedAnchor ? savedAnchor[1] : anchor.y;
+    const addedNodes: Node[] = [];
     fresh.forEach((item, index) => {
       const angle = (index / fresh.length) * Math.PI * 2;
+      const offsetX = Math.cos(angle) * 76;
+      const offsetY = Math.sin(angle) * 76;
       const node = makeNode({ id: item.id, title: item.title, kind: "external" },
-        this.nodes.size, anchor.x + Math.cos(angle) * 76, anchor.y + Math.sin(angle) * 76);
+        this.nodes.size, anchor.x + offsetX, anchor.y + offsetY);
       node.anchor = anchorId;
       this.nodes.set(item.id, node);
+      addedNodes.push(node);
       this.edges.push({ source: anchor, target: node, similarity: item.similarity ?? 0.5, external: true });
+      if (build) {
+        build.savedPositions.set(node.id, [savedAx + offsetX, savedAy + offsetY]);
+      }
     });
+    if (build) {
+      if (anchorVisible) {
+        build.order.splice(build.revealed, 0, ...addedNodes);
+        build.revealed += addedNodes.length;
+        for (const node of addedNodes) build.visibleSet.add(node.id);
+      } else if (build.status !== "done") {
+        build.order.push(...addedNodes);
+      }
+      build.cameraTarget = null;
+      build.lastCameraAt = 0;
+    }
     this.reindex();
-    this.invalidatePhysics();
+    if (build) {
+      this.rebuildLiveBuildEdges();
+      this.invalidatePhysics();
+      this.syncBuildPhysics(0.5);
+      if (anchorVisible) this.markManualCamera();
+      this.emitBuildChange(true);
+    } else {
+      this.invalidatePhysics();
+      this.heat(0.5);
+    }
     if (this.gesture?.node && this.gesture.moved) this.queueDrag(this.gesture.node, true);
-    this.heat(0.5);
-    // Zoom in on the new neighborhood so ghost labels have room.
-    this.centerOn(anchorId, 1.4);
+    // Zoom in on the new neighborhood so ghost labels have room (skip if anchor isn't revealed yet).
+    if (anchorVisible) this.centerOn(anchorId, 1.4);
   }
 
   markAdded(id: string) {
@@ -372,6 +410,7 @@ export class GraphEngine {
   setHidden(kinds: Set<NodeKind>) {
     this.hidden = kinds;
     if (this.hovered && this.isHidden(this.nodes.get(this.hovered))) this.setHover(null);
+    if (this.buildState) this.rebuildLiveBuildEdges();
     this.recomputeDegrees();
     this.requestDraw();
   }
@@ -380,9 +419,29 @@ export class GraphEngine {
     const next = clamp(value, 0, 1);
     if (next === this.minSimilarity) return;
     this.minSimilarity = next;
+    if (this.buildState) this.rebuildLiveBuildEdges();
     this.recomputeDegrees();
     if (this.list.length > 0) this.heat(0.45);
     this.requestDraw();
+  }
+
+  private rebuildLiveBuildEdges() {
+    const build = this.buildState;
+    if (!build) return;
+    const edgesById = new Map<string, Edge[]>();
+    const revealedEdges: Edge[] = [];
+    for (const node of build.order) edgesById.set(node.id, []);
+    for (const edge of this.edges) {
+      if (this.hidden.has(edge.source.kind) || this.hidden.has(edge.target.kind)) continue;
+      if (!edge.external && edge.similarity < this.minSimilarity) continue;
+      edgesById.get(edge.source.id)?.push(edge);
+      edgesById.get(edge.target.id)?.push(edge);
+      if (build.visibleSet.has(edge.source.id) && build.visibleSet.has(edge.target.id)) {
+        revealedEdges.push(edge);
+      }
+    }
+    build.edgesById = edgesById;
+    build.revealedEdges = revealedEdges;
   }
 
   setForces(forces: GraphForces) {
@@ -425,13 +484,13 @@ export class GraphEngine {
       .filter((edge) => !this.hidden.has(edge.source.kind) && !this.hidden.has(edge.target.kind)
         && (edge.external || edge.similarity >= this.minSimilarity))
       .map((edge) => ({ sourceId: edge.source.id, targetId: edge.target.id, similarity: edge.similarity }));
-    const neighborsById = new Map<string, Node[]>();
-    for (const node of eligible) neighborsById.set(node.id, []);
+    const edgesById = new Map<string, Edge[]>();
+    for (const node of eligible) edgesById.set(node.id, []);
     for (const edge of this.edges) {
       if (this.hidden.has(edge.source.kind) || this.hidden.has(edge.target.kind)) continue;
       if (!edge.external && edge.similarity < this.minSimilarity) continue;
-      neighborsById.get(edge.source.id)?.push(edge.target);
-      neighborsById.get(edge.target.id)?.push(edge.source);
+      edgesById.get(edge.source.id)?.push(edge);
+      edgesById.get(edge.target.id)?.push(edge);
     }
 
     const seedId = this.selected && eligible.some((node) => node.id === this.selected) ? this.selected : null;
@@ -441,6 +500,7 @@ export class GraphEngine {
     first.x = 0;
     first.y = 0;
     const visibleSet = new Set<string>([first.id]);
+    const startCamera = computeBuildCameraTarget([first], this.width, this.height);
     this.buildState = {
       status: order.length <= 1 ? "done" : "running",
       order,
@@ -450,7 +510,13 @@ export class GraphEngine {
       lastTick: now,
       manualUntil: 0,
       visibleSet,
-      neighborsById,
+      edgesById,
+      revealedEdges: [],
+      pendingSpawns: [],
+      pendingSpawnIndices: new Set<number>(),
+      pendingHeat: 0,
+      cameraTarget: startCamera,
+      lastCameraAt: now,
       savedPositions,
       lastEmittedAt: 0,
       lastEmittedManual: false,
@@ -478,10 +544,35 @@ export class GraphEngine {
     this.tween = null;
     this.fitAfterSettle = false;
     this.setHover(null);
-    const startCamera = computeBuildCameraTarget([first], this.width, this.height);
-    if (startCamera) this.view = startCamera;
+    if (startCamera) this.view = { ...startCamera };
     this.emitBuildChange(true);
     this.requestDraw();
+  }
+
+  private syncBuildPhysics(heat: number) {
+    const build = this.buildState;
+    if (!build) return;
+    this.initPhysics();
+    const mask = new Uint8Array(this.list.length);
+    for (let i = 0; i < build.revealed; i++) {
+      mask[build.order[i].index] = 1;
+    }
+    build.pendingSpawns = [];
+    build.pendingSpawnIndices.clear();
+    build.pendingHeat = 0;
+    this.revision++;
+    this.running = true;
+    const { forces, minSimilarity } = this;
+    const command: PhysicsCommand = {
+      type: "build_init", activeMask: mask, spawns: [], forces, minSimilarity, heat,
+    };
+    this.worker?.postMessage(command);
+    if (this.fallbackLayout) {
+      this.fallbackLayout.setActiveMask(mask);
+      this.fallbackLayout.configure(forces, minSimilarity);
+      this.fallbackLayout.reheat(heat, COLD_TICK_LIMIT);
+    }
+    this.wake();
   }
 
   pauseLiveBuild() {
@@ -578,25 +669,50 @@ export class GraphEngine {
       if (toAdd > 0) {
         build.accumulator -= toAdd;
         const nextRevealed = Math.min(build.order.length, build.revealed + toAdd);
-        const spawns: SpawnPosition[] = [];
-        const revealedSlice = build.order.slice(0, build.revealed);
+        const large = this.list.length > 250;
+        let summary: SpawnClusterSummary | null = null;
+        const spawnedNeighbors: Node[] = [];
         for (let i = build.revealed; i < nextRevealed; i++) {
           const node = build.order[i];
-          const spawnedNeighbors = (build.neighborsById.get(node.id) ?? []).filter((n) => build.visibleSet.has(n.id));
-          const pos = computeSpawnPosition(spawnedNeighbors, revealedSlice);
+          const incident = build.edgesById.get(node.id);
+          spawnedNeighbors.length = 0;
+          if (incident) {
+            for (let j = 0; j < incident.length; j++) {
+              const edge = incident[j];
+              const other = edge.source === node ? edge.target : edge.source;
+              if (build.visibleSet.has(other.id)) spawnedNeighbors.push(other);
+            }
+          }
+          if (!spawnedNeighbors.length && !summary) {
+            summary = computeSpawnClusterSummary(build.order, build.revealed);
+          }
+          const pos = computeSpawnPositionFromSummary(
+            spawnedNeighbors,
+            summary ?? { count: build.revealed, cx: 0, cy: 0, maxRadius: 0 },
+          );
           node.x = pos.x;
           node.y = pos.y;
+          node.degree = 0;
+          if (incident) {
+            for (let j = 0; j < incident.length; j++) {
+              const edge = incident[j];
+              const other = edge.source === node ? edge.target : edge.source;
+              if (!build.visibleSet.has(other.id)) continue;
+              build.revealedEdges.push(edge);
+              node.degree++;
+              other.degree++;
+              other.r = graphNodeRadius(other.degree, large, other.kind === "external");
+            }
+          }
+          node.r = graphNodeRadius(node.degree, large, node.kind === "external");
           build.visibleSet.add(node.id);
-          revealedSlice.push(node);
-          spawns.push({ index: node.index, x: pos.x, y: pos.y });
+          build.pendingSpawns.push({ index: node.index, x: pos.x, y: pos.y });
+          build.pendingSpawnIndices.add(node.index);
         }
         build.revealed = nextRevealed;
-        this.recomputeDegrees();
         const heat = build.revealed >= build.order.length ? 0.8 : 0.55;
-        this.revision++;
+        build.pendingHeat = Math.max(build.pendingHeat, heat);
         this.running = true;
-        this.worker?.postMessage({ type: "build_spawn", spawns, heat } satisfies PhysicsCommand);
-        this.fallbackLayout?.spawnNodes(spawns, heat);
         this.needsDraw = true;
       }
       if (build.revealed >= build.order.length) {
@@ -610,14 +726,20 @@ export class GraphEngine {
     if (manualActive) {
       keepRunning = true;
     } else if (!this.gesture && !this.tween && (build.status === "running" || build.status === "done")) {
-      const target = computeBuildCameraTarget(build.order.slice(0, build.revealed), this.width, this.height);
+      const shouldRefreshCamera = !build.cameraTarget || build.revealed <= 60
+        || now - build.lastCameraAt >= 100 || (build.status === "done" && now - build.lastCameraAt >= 48);
+      if (shouldRefreshCamera) {
+        build.cameraTarget = computeBuildCameraTarget(build.order, this.width, this.height, build.revealed);
+        build.lastCameraAt = now;
+      }
+      const target = build.cameraTarget;
       if (target) {
         const diffK = Math.abs(target.k - this.view.k);
         const diffX = Math.abs(target.x - this.view.x);
         const diffY = Math.abs(target.y - this.view.y);
         if (diffK > 0.0008 || diffX > 0.4 || diffY > 0.4) {
           if (this.reduced) {
-            this.view = target;
+            this.view = { ...target };
           } else {
             const alpha = 1 - Math.exp(-Math.max(dt, 16) * 0.0045);
             this.view = {
@@ -653,6 +775,10 @@ export class GraphEngine {
     this.gpuCanvas.height = this.canvas.height;
     if (!this.fitted) this.fit(false);
     else { this.view.x += (this.width - before.w) / 2; this.view.y += (this.height - before.h) / 2; }
+    if (this.buildState) {
+      this.buildState.cameraTarget = null;
+      this.buildState.lastCameraAt = 0;
+    }
     this.requestDraw();
   }
 
@@ -819,6 +945,13 @@ export class GraphEngine {
     this.workerUnavailable = true;
     this.inFlight = false;
     this.invalidatePhysics();
+    if (this.buildState) {
+      this.syncBuildPhysics(0.55);
+      const node = this.gesture?.node;
+      if (node && this.gesture?.moved) this.queueDrag(node, true);
+      else this.pendingDrag = drag;
+      return;
+    }
     if (!wasRunning) return;
     this.heat(0.5);
     const node = this.gesture?.node;
@@ -849,6 +982,17 @@ export class GraphEngine {
 
   private applyPositions(positions: Float32Array) {
     const pin = this.gesture?.moved ? this.gesture.node : undefined;
+    const pending = this.buildState?.pendingSpawnIndices;
+    if (this.buildState) {
+      const { order, revealed } = this.buildState;
+      for (let i = 0; i < revealed; i++) {
+        const node = order[i];
+        if (node === pin || pending?.has(node.index)) continue;
+        node.x = positions[node.index * 2];
+        node.y = positions[node.index * 2 + 1];
+      }
+      return;
+    }
     for (const node of this.list) {
       if (node === pin) continue;
       node.x = positions[node.index * 2];
@@ -860,12 +1004,12 @@ export class GraphEngine {
     this.inFlight = false;
     this.buffer = data.positions.buffer;
     if (this.revision === data.revision) this.applyFrame(data.positions, data.active);
-    if (this.running) this.wake();
+    if (this.running || (this.buildState?.pendingSpawns.length ?? 0) > 0) this.wake();
   };
 
   private applyFrame(positions: Float32Array, active: boolean) {
     this.applyPositions(positions);
-    this.running = active || !!this.pendingDrag;
+    this.running = active || !!this.pendingDrag || (this.buildState?.pendingSpawns.length ?? 0) > 0;
     if (!this.running) {
       if (this.fitAfterSettle) this.fit(false);
       if (this.hovered && !this.reduced) this.emitHover();
@@ -874,7 +1018,19 @@ export class GraphEngine {
   }
 
   private stepPhysics() {
-    if (!this.running || this.inFlight) return;
+    if (this.inFlight) return;
+    const build = this.buildState;
+    if (build && build.pendingSpawns.length > 0) {
+      const spawns = build.pendingSpawns;
+      const heat = build.pendingHeat || 0.55;
+      build.pendingSpawns = [];
+      build.pendingSpawnIndices.clear();
+      build.pendingHeat = 0;
+      this.worker?.postMessage({ type: "build_spawn", spawns, heat } satisfies PhysicsCommand);
+      this.fallbackLayout?.spawnNodes(spawns, heat);
+      this.running = true;
+    }
+    if (!this.running) return;
     const drag = this.pendingDrag;
     this.pendingDrag = undefined;
     if (this.worker) {
@@ -902,8 +1058,8 @@ export class GraphEngine {
 
   private step = (now: number) => {
     this.frame = 0;
-    this.stepPhysics();
     let active = this.stepLiveBuild(now);
+    this.stepPhysics();
     if (this.tween) {
       const t = clamp((now - this.tween.start) / 420, 0, 1);
       const ease = 1 - (1 - t) ** 3;
@@ -918,7 +1074,7 @@ export class GraphEngine {
       this.draw();
       if (this.reduced && this.hovered) this.emitHover();
     }
-    if (active || (this.running && !this.inFlight)) this.wake();
+    if (active || ((this.running || (this.buildState?.pendingSpawns.length ?? 0) > 0) && !this.inFlight)) this.wake();
   };
 
   // ---------- Pointer ----------
@@ -1103,18 +1259,37 @@ export class GraphEngine {
     const sparse = this.list.length <= 24;
     const radiusScale = view.k ** (large ? 0.44 : 0.55);
     const renderer = this.gpuRenderer ?? this.canvasRenderer;
+    const build = this.buildState;
+    const edgeList = build ? build.revealedEdges : this.edges;
+    const nodeLimit = build ? build.revealed : this.list.length;
     renderer.begin({ width, height, palette, large, dim: !!focus || vibe, zoom: view.k,
       edgeCapacity: this.edges.length, nodeCapacity: this.list.length });
 
     near.clear();
-    if (focus) near.add(focus);
+    if (focus) {
+      near.add(focus);
+      const focusNode = build ? this.nodes.get(focus) : undefined;
+      if (build && focusNode && this.isHidden(focusNode)) {
+        for (let i = 0; i < this.edges.length; i++) {
+          const edge = this.edges[i];
+          if (!edge.external && edge.similarity < this.minSimilarity) continue;
+          if (edge.source.id === focus) {
+            if (build.visibleSet.has(edge.target.id)) near.add(edge.target.id);
+          } else if (edge.target.id === focus) {
+            if (build.visibleSet.has(edge.source.id)) near.add(edge.source.id);
+          }
+        }
+      }
+    }
     drawnNodes.length = labelNodes.length = focusedEdges.length = 0;
     const baseMinR = large ? 1.6 : 3.5;
     const minR = view.k < 0.02 ? Math.max(0.45, baseMinR * (view.k / 0.02)) : baseMinR;
     let visibleTotal = 0;
     let inViewportCount = 0;
-    for (const node of this.list) {
-      if (this.isHidden(node)) continue;
+    const nodeSource = build ? build.order : this.list;
+    for (let i = 0; i < nodeLimit; i++) {
+      const node = nodeSource[i];
+      if (this.hidden.has(node.kind)) continue;
       visibleTotal++;
       const x = node.drawX = node.x * view.k + view.x;
       const y = node.drawY = node.y * view.k + view.y;
@@ -1125,12 +1300,13 @@ export class GraphEngine {
     }
     this.updateViewportLost(visibleTotal > 0 && inViewportCount === 0 && !this.tween);
 
-    for (const edge of this.edges) {
-      if (!edge.external && edge.similarity < this.minSimilarity) continue;
+    for (let i = 0; i < edgeList.length; i++) {
+      const edge = edgeList[i];
+      if (!build && !edge.external && edge.similarity < this.minSimilarity) continue;
       const { source, target } = edge;
       const focused = !!focus && (source.id === focus || target.id === focus);
       if (focused) { near.add(source.id); near.add(target.id); }
-      if (this.isHidden(source) || this.isHidden(target)) continue;
+      if (!build && (this.hidden.has(source.kind) || this.hidden.has(target.kind))) continue;
       const ax = source.drawX, ay = source.drawY, bx = target.drawX, by = target.drawY;
       // Keep lines whose endpoints straddle the viewport.
       if ((ax < -2 && bx < -2) || (ax > width + 2 && bx > width + 2)
@@ -1216,12 +1392,15 @@ export class GraphEngine {
   private drawLabels(palette: Palette, sparse: boolean, large: boolean) {
     const { ctx, width, height, labelNodes, labelGrid } = this;
     if (!labelNodes.length) return;
-    labelNodes.sort((a, b) => b.priority - a.priority);
+    const fastBuild = this.buildState?.status === "running" && this.buildState.rate >= 40;
+    const candidatesToSort = fastBuild ? labelNodes.filter((node) => node.priority >= 1e4) : labelNodes;
+    if (!candidatesToSort.length) return;
+    candidatesToSort.sort((a, b) => b.priority - a.priority);
     labelGrid.build(this.drawnNodes, width, height);
     const placed: Box[] = [];
     const moving = large && ((this.running && !this.reduced) || this.tween || this.gesture?.moved);
-    const limit = moving ? 80 : 260;
-    const attempts = Math.min(labelNodes.length, moving ? 200 : 600);
+    const limit = fastBuild ? 12 : moving ? 80 : 260;
+    const attempts = Math.min(candidatesToSort.length, fastBuild ? 24 : moving ? 200 : 600);
     const labelClashes = (box: Box) =>
       placed.some((other) => box.x < other.x + other.w + 3 && box.x + box.w + 3 > other.x && box.y < other.y + other.h + 3 && box.y + box.h + 3 > other.y);
 
@@ -1232,7 +1411,7 @@ export class GraphEngine {
     let activeFont = "";
     for (let i = 0; i < attempts; i++) {
       if (placed.length >= limit) break;
-      const label = labelNodes[i];
+      const label = candidatesToSort[i];
       const strong = label.priority >= 1e6;
       const text = label.label;
       const font = strong ? focusedFont : normalFont;

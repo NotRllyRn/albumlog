@@ -12,7 +12,9 @@ import {
   buildRateToSlider,
   computeBuildCameraTarget,
   computeBuildOrder,
+  computeSpawnClusterSummary,
   computeSpawnPosition,
+  computeSpawnPositionFromSummary,
   MAX_BUILD_RATE,
   MIN_BUILD_RATE,
   sliderToBuildRate,
@@ -104,6 +106,85 @@ describe("live-build helpers", () => {
     expect(layout.positions[2]).not.toBe(20);
     expect(layout.positions[4]).toBe(unspawnedX);
     expect(layout.positions[5]).toBe(unspawnedY);
+  });
+
+  it("produces identical physics via incremental spawnNodes vs full active-mask rebuild (including >250 large threshold)", () => {
+    const count = 270;
+    const nodes = Array.from({ length: count }, (_, i) => ({ id: `n${i}` }));
+    const edges = [];
+    for (let i = 0; i < count - 1; i++) {
+      edges.push({ source: `n${i}`, target: `n${i + 1}`, similarity: 0.75 });
+      if (i + 5 < count) edges.push({ source: `n${i}`, target: `n${i + 5}`, similarity: 0.55 });
+      if (i + 17 < count) edges.push({ source: `n${i}`, target: `n${i + 17}`, similarity: 0.85 });
+    }
+    const baseData = createLayoutData(nodes, edges);
+    const cloneData = () => ({
+      positions: new Float32Array(baseData.positions),
+      externalNodes: new Uint8Array(baseData.externalNodes),
+      endpoints: new Int32Array(baseData.endpoints),
+      similarities: new Float32Array(baseData.similarities),
+      externalEdges: new Uint8Array(baseData.externalEdges),
+    });
+
+    const incremental = new GraphLayout(cloneData());
+    const maskInc = new Uint8Array(count);
+    incremental.setActiveMask(maskInc);
+    incremental.configure(DEFAULT_GRAPH_FORCES, 0.6);
+
+    const spawns = Array.from({ length: count }, (_, index) => ({
+      index,
+      x: (index % 19) * 24 - 200,
+      y: Math.floor(index / 19) * 24 - 160,
+    }));
+    // Spawn in multiple batches crossing the 250-node large-graph boundary.
+    for (let start = 0; start < count; start += 45) {
+      incremental.spawnNodes(spawns.slice(start, start + 45), 0.6);
+    }
+
+    const fresh = new GraphLayout(cloneData());
+    const maskFresh = new Uint8Array(count).fill(1);
+    for (const s of spawns) {
+      fresh.positions[s.index * 2] = s.x;
+      fresh.positions[s.index * 2 + 1] = s.y;
+    }
+    fresh.setActiveMask(maskFresh);
+    fresh.configure(DEFAULT_GRAPH_FORCES, 0.6);
+    fresh.reheat(0.6, 4000);
+
+    for (let step = 0; step < 5; step++) {
+      incremental.tick();
+      fresh.tick();
+    }
+    for (let i = 0; i < incremental.positions.length; i++) {
+      expect(incremental.positions[i]).toBeCloseTo(fresh.positions[i], 3);
+    }
+  });
+
+  it("summarizes cluster bounds and frames prefixes without slicing", () => {
+    const pts = Array.from({ length: 120 }, (_, i) => ({
+      x: i === 119 ? 50_000 : (i - 60) * 10,
+      y: i === 119 ? -50_000 : ((i * 7) % 80) * 10 - 400,
+    }));
+    const summary = computeSpawnClusterSummary(pts, 60);
+    expect(summary.count).toBe(60);
+    expect(summary.maxRadius).toBeGreaterThan(0);
+    const pos = computeSpawnPositionFromSummary([], summary, () => 0.5);
+    expect(Number.isFinite(pos.x) && Number.isFinite(pos.y)).toBe(true);
+
+    const full = computeBuildCameraTarget(pts, 1200, 800, 120)!;
+    const sliced = computeBuildCameraTarget(pts.slice(0, 80), 1200, 800)!;
+    const prefix = computeBuildCameraTarget(pts, 1200, 800, 80)!;
+    expect(prefix).toEqual(sliced);
+    // 1% outlier trim should ignore the single 50,000 outlier at index 119.
+    expect(full.k).toBeGreaterThan(0.5);
+
+    // At 61 nodes (lo = 0, hi = 60), Float64 sorting must not exclude a boundary point like -1000.1.
+    const exact61 = Array.from({ length: 61 }, (_, i) => ({
+      x: i === 0 ? -1000.1 : i * 2,
+      y: i * 2,
+    }));
+    const cam61 = computeBuildCameraTarget(exact61, 1200, 800, 61)!;
+    expect(cam61.k).toBeLessThan(1.1);
   });
 });
 

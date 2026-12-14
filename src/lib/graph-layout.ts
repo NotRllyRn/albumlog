@@ -177,30 +177,28 @@ class QuadTree {
     return this.child[slot];
   }
 
-  build(positions: Float32Array, activeMask?: Uint8Array | null) {
+  build(positions: Float32Array, activeNodes?: Int32Array | null, activeNodeCount = 0) {
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    const count = positions.length / 2;
-    let activeNodes = 0;
-    for (let i = 0; i < count; i++) {
-      if (activeMask && !activeMask[i]) continue;
-      const x = positions[i * 2];
-      const y = positions[i * 2 + 1];
-      minX = Math.min(minX, x);
-      maxX = Math.max(maxX, x);
-      minY = Math.min(minY, y);
-      maxY = Math.max(maxY, y);
-      activeNodes++;
-    }
+    const total = activeNodes ? activeNodeCount : positions.length / 2;
     this.used = 0;
-    if (activeNodes === 0) {
+    if (total === 0) {
       this.cell(0, 0, 10);
       this.firstChild[0] = -1;
       this.after[0] = -1;
       return;
     }
+    for (let k = 0; k < total; k++) {
+      const i = activeNodes ? activeNodes[k] : k;
+      const x = positions[i * 2];
+      const y = positions[i * 2 + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
     this.cell((minX + maxX) * 0.5, (minY + maxY) * 0.5, Math.max(maxX - minX, maxY - minY, 10) * 0.5 + 1);
-    for (let i = 0; i < count; i++) {
-      if (activeMask && !activeMask[i]) continue;
+    for (let k = 0; k < total; k++) {
+      const i = activeNodes ? activeNodes[k] : k;
       const x = positions[i * 2];
       const y = positions[i * 2 + 1];
       let cell = 0;
@@ -300,11 +298,20 @@ export class GraphLayout {
   private readonly velocities: Float32Array;
   private readonly tree: QuadTree;
   private readonly radii: Float32Array;
+  private readonly degree: Int32Array;
   private readonly bias: Float32Array;
   private readonly distance: Float32Array;
   private readonly weight: Float32Array;
   private readonly activeEdges: Int32Array;
+  private readonly edgeActive: Uint8Array;
   private readonly normalization: Float32Array;
+  private readonly activeNodes: Int32Array;
+  private readonly adjOffset: Int32Array;
+  private readonly adjEdge: Int32Array;
+  private readonly nodeStamp: Int32Array;
+  private readonly edgeStamp: Int32Array;
+  private readonly touchedNodes: Int32Array;
+  private stamp = 0;
   private activeCount = 0;
   private activeMask: Uint8Array | null = null;
   private activeNodeCount = 0;
@@ -325,12 +332,35 @@ export class GraphLayout {
     const edges = data.similarities.length;
     this.tree = new QuadTree(nodes);
     this.radii = new Float32Array(nodes);
+    this.degree = new Int32Array(nodes);
     this.bias = new Float32Array(edges);
     this.distance = new Float32Array(edges);
     this.weight = new Float32Array(edges);
     this.activeEdges = new Int32Array(edges);
+    this.edgeActive = new Uint8Array(edges);
     this.normalization = new Float32Array(nodes);
+    this.activeNodes = new Int32Array(nodes);
+    this.nodeStamp = new Int32Array(nodes);
+    this.edgeStamp = new Int32Array(edges);
+    this.touchedNodes = new Int32Array(nodes);
+
+    // Precompute CSR adjacency once so incremental live-build spawns run in O(deg) instead of O(E).
+    this.adjOffset = new Int32Array(nodes + 1);
+    const { endpoints } = data;
     for (let e = 0; e < edges; e++) {
+      this.adjOffset[endpoints[e * 2] + 1]++;
+      this.adjOffset[endpoints[e * 2 + 1] + 1]++;
+    }
+    for (let i = 0; i < nodes; i++) {
+      this.adjOffset[i + 1] += this.adjOffset[i];
+    }
+    this.adjEdge = new Int32Array(edges * 2);
+    const cursor = this.adjOffset.slice(0, nodes);
+    for (let e = 0; e < edges; e++) {
+      const a = endpoints[e * 2];
+      const b = endpoints[e * 2 + 1];
+      this.adjEdge[cursor[a]++] = e;
+      this.adjEdge[cursor[b]++] = e;
       const sim = Math.min(1, Math.max(0, data.similarities[e]));
       this.distance[e] = 0.28 + (1 - sim) ** 1.7 * 2.2;
       this.weight[e] = data.externalEdges[e] ? 1 : 0.03 + sim ** 3 * 1.45;
@@ -349,7 +379,7 @@ export class GraphLayout {
     this.activeNodeCount = 0;
     if (mask) {
       for (let i = 0; i < mask.length; i++) {
-        if (mask[i]) this.activeNodeCount++;
+        if (mask[i]) this.activeNodes[this.activeNodeCount++] = i;
       }
     }
     this.velocities.fill(0);
@@ -358,46 +388,129 @@ export class GraphLayout {
 
   spawnNodes(spawns: ReadonlyArray<{ index: number; x: number; y: number }>, heat = 0.55) {
     if (!spawns.length) return;
+    const mask = this.activeMask;
+    const prevLarge = (mask ? this.activeNodeCount : this.degree.length) > 250;
+    const { endpoints, similarities, externalEdges, externalNodes } = this.data;
+
+    let stamp = ++this.stamp;
+    if (stamp >= 0x7fffffff) {
+      this.nodeStamp.fill(0);
+      this.edgeStamp.fill(0);
+      stamp = this.stamp = 1;
+    }
+    let touchedCount = 0;
+    const markTouched = (node: number) => {
+      if (this.nodeStamp[node] === stamp) return;
+      this.nodeStamp[node] = stamp;
+      this.touchedNodes[touchedCount++] = node;
+    };
+
+    const newlyActivatedStart = this.activeNodeCount;
     for (const { index, x, y } of spawns) {
       this.positions[index * 2] = x;
       this.positions[index * 2 + 1] = y;
       this.velocities[index * 2] = 0;
       this.velocities[index * 2 + 1] = 0;
-      if (this.activeMask && !this.activeMask[index]) {
-        this.activeMask[index] = 1;
-        this.activeNodeCount++;
+      if (mask && !mask[index]) {
+        mask[index] = 1;
+        this.activeNodes[this.activeNodeCount++] = index;
+        markTouched(index);
       }
     }
-    if (!Number.isNaN(this.threshold)) this.rebuildActiveGraph();
+
+    if (mask && !Number.isNaN(this.threshold)) {
+      const threshold = Math.fround(this.threshold);
+      for (let k = newlyActivatedStart; k < this.activeNodeCount; k++) {
+        const u = this.activeNodes[k];
+        const start = this.adjOffset[u];
+        const end = this.adjOffset[u + 1];
+        for (let pos = start; pos < end; pos++) {
+          const e = this.adjEdge[pos];
+          if (this.edgeActive[e]) continue;
+          if (!externalEdges[e] && similarities[e] < threshold) continue;
+          const a = endpoints[e * 2];
+          const b = endpoints[e * 2 + 1];
+          if (!mask[a] || !mask[b]) continue;
+          this.edgeActive[e] = 1;
+          this.activeEdges[this.activeCount++] = e;
+          this.bias[e] = -1;
+          this.degree[a]++;
+          this.degree[b]++;
+          markTouched(a);
+          markTouched(b);
+        }
+      }
+
+      const nextLarge = this.activeNodeCount > 250;
+      if (prevLarge !== nextLarge) {
+        for (let k = 0; k < this.activeNodeCount; k++) {
+          const i = this.activeNodes[k];
+          this.radii[i] = graphNodeRadius(this.degree[i], nextLarge, !!externalNodes[i]);
+        }
+      } else {
+        for (let t = 0; t < touchedCount; t++) {
+          const i = this.touchedNodes[t];
+          this.radii[i] = graphNodeRadius(this.degree[i], nextLarge, !!externalNodes[i]);
+        }
+      }
+
+      // Incrementally update bias and normalization only for active edges incident to touched nodes.
+      for (let t = 0; t < touchedCount; t++) {
+        const u = this.touchedNodes[t];
+        const start = this.adjOffset[u];
+        const end = this.adjOffset[u + 1];
+        for (let pos = start; pos < end; pos++) {
+          const e = this.adjEdge[pos];
+          if (!this.edgeActive[e] || this.edgeStamp[e] === stamp) continue;
+          this.edgeStamp[e] = stamp;
+          const a = endpoints[e * 2];
+          const b = endpoints[e * 2 + 1];
+          const newBias = this.degree[a] / (this.degree[a] + this.degree[b]);
+          const oldBias = this.bias[e];
+          const w = this.weight[e];
+          if (oldBias >= 0) {
+            const delta = w * (newBias - oldBias);
+            this.normalization[a] -= delta;
+            this.normalization[b] += delta;
+          } else {
+            this.normalization[a] += w * (1 - newBias);
+            this.normalization[b] += w * newBias;
+          }
+          this.bias[e] = newBias;
+        }
+      }
+    }
     this.reheat(heat, COLD_TICK_LIMIT);
   }
 
   private rebuildActiveGraph() {
     const { endpoints, similarities, externalEdges, externalNodes } = this.data;
     const mask = this.activeMask;
-    const degree = new Int32Array(externalNodes.length);
+    this.degree.fill(0);
+    this.edgeActive.fill(0);
     const threshold = Math.fround(this.threshold);
     this.activeCount = 0;
     for (let e = 0; e < similarities.length; e++) {
       if (!externalEdges[e] && similarities[e] < threshold) continue;
       const a = endpoints[e * 2], b = endpoints[e * 2 + 1];
       if (mask && (!mask[a] || !mask[b])) continue;
+      this.edgeActive[e] = 1;
       this.activeEdges[this.activeCount++] = e;
-      degree[a]++;
-      degree[b]++;
+      this.degree[a]++;
+      this.degree[b]++;
     }
     this.normalization.fill(0);
     for (let i = 0; i < this.activeCount; i++) {
       const e = this.activeEdges[i];
       const a = endpoints[e * 2], b = endpoints[e * 2 + 1];
-      const bias = degree[a] / (degree[a] + degree[b]);
+      const bias = this.degree[a] / (this.degree[a] + this.degree[b]);
       this.bias[e] = bias;
       this.normalization[a] += this.weight[e] * (1 - bias);
       this.normalization[b] += this.weight[e] * bias;
     }
-    const large = (mask ? this.activeNodeCount : degree.length) > 250;
-    for (let i = 0; i < degree.length; i++) {
-      this.radii[i] = graphNodeRadius(degree[i], large, !!externalNodes[i]);
+    const large = (mask ? this.activeNodeCount : this.degree.length) > 250;
+    for (let i = 0; i < this.degree.length; i++) {
+      this.radii[i] = graphNodeRadius(this.degree[i], large, !!externalNodes[i]);
     }
   }
 
@@ -420,14 +533,14 @@ export class GraphLayout {
 
   tick() {
     if (!this.active) return;
-    const { positions, velocities, tree, radii, alpha, pinned, activeMask } = this;
+    const { positions, velocities, tree, radii, alpha, pinned, activeMask, activeNodes } = this;
     const { endpoints, externalEdges } = this.data;
     const { centerStrength, repelStrength, linkStrength, linkDistance } = this.forces;
     const nodeCount = activeMask ? this.activeNodeCount : radii.length;
     if (nodeCount > 1) {
-      tree.build(positions, activeMask);
-      for (let node = 0; node < radii.length; node++) {
-        if (activeMask && !activeMask[node]) continue;
+      tree.build(positions, activeMask ? activeNodes : null, nodeCount);
+      for (let k = 0; k < nodeCount; k++) {
+        const node = activeMask ? activeNodes[k] : k;
         if (node !== pinned) tree.repel(node, positions, velocities, radii, repelStrength * alpha, alpha);
       }
     }
@@ -449,8 +562,8 @@ export class GraphLayout {
       velocities[bi + 1] -= dy * towardA;
     }
     let maxSpeedSquared = 0;
-    for (let index = 0; index < radii.length; index++) {
-      if (activeMask && !activeMask[index]) continue;
+    for (let k = 0; k < nodeCount; k++) {
+      const index = activeMask ? activeNodes[k] : k;
       const i = index * 2;
       if (index === pinned) {
         velocities[i] = velocities[i + 1] = 0;

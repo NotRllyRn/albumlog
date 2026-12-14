@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-import { GraphLayout, type GraphForces, type LayoutData } from "../../../lib/graph-layout";
+import { COLD_TICK_LIMIT, GraphLayout, type GraphForces, type LayoutData } from "../../../lib/graph-layout";
 
 export type DragPosition = { index: number; x: number; y: number; pinned: boolean };
 export type SpawnPosition = { index: number; x: number; y: number };
@@ -25,7 +25,8 @@ worker.onmessage = ({ data }: MessageEvent<PhysicsCommand>) => {
     if (layout) {
       layout.setActiveMask(data.activeMask);
       layout.configure(data.forces, data.minSimilarity);
-      layout.spawnNodes(data.spawns, data.heat);
+      if (data.spawns.length) layout.spawnNodes(data.spawns, data.heat);
+      else layout.reheat(data.heat, COLD_TICK_LIMIT);
     }
   } else if (data.type === "build_spawn") {
     layout?.spawnNodes(data.spawns, data.heat);
