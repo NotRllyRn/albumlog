@@ -44,3 +44,12 @@ export function parseVinylScanState(providerMeta: Record<string, unknown> | null
     createdAt: typeof obj.createdAt === "string" ? obj.createdAt : "",
   };
 }
+
+export function parseVinylPhotos(providerMeta: Record<string, unknown> | null | undefined): string[] {
+  if (!providerMeta || typeof providerMeta !== "object") return [];
+  const stored = Array.isArray(providerMeta.vinylPhotos)
+    ? providerMeta.vinylPhotos.filter((p): p is string => typeof p === "string" && p.length > 0)
+    : [];
+  const fromScan = parseVinylScanState(providerMeta)?.photoPaths ?? [];
+  return [...new Set([...stored, ...fromScan])];
+}

@@ -251,7 +251,7 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const modeInfo = modes.find(({ value }) => value === mode)!;
 
   return (
-    <div className="graph-page">
+    <div className="graph-page" data-building={build.status !== "idle" ? "" : undefined}>
       <h1 className="sr-only">Similarity graph</h1>
       <div className="graph-bar">
         <div className="model-scroll">
@@ -276,6 +276,8 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
           type="button"
           className="btn-secondary graph-build-trigger"
           aria-pressed={build.status !== "idle"}
+          aria-label={build.status === "idle" ? "Live build" : "Stop build"}
+          title={build.status === "idle" ? "Live build" : "Stop build"}
           disabled={!data.nodes.length}
           onClick={() => {
             if (build.status === "idle") engine.current?.startLiveBuild(buildRate);
@@ -283,10 +285,18 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
           }}
         >
           {build.status === "idle" ? <Play aria-hidden="true" /> : <Square aria-hidden="true" />}
-          {build.status === "idle" ? "Live build" : "Stop build"}
+          <span className="graph-btn-label">{build.status === "idle" ? "Live build" : "Stop build"}</span>
         </button>
-        <button type="button" className="btn-primary graph-pick" onClick={() => setPickerOpen(true)} aria-haspopup="dialog">
-          <Dices aria-hidden="true" />Pick random
+        <button
+          type="button"
+          className="btn-primary graph-pick"
+          aria-label="Pick random album"
+          title="Pick random"
+          onClick={() => setPickerOpen(true)}
+          aria-haspopup="dialog"
+        >
+          <Dices aria-hidden="true" />
+          <span className="graph-btn-label">Pick random</span>
         </button>
       </div>
 

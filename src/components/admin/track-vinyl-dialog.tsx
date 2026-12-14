@@ -573,6 +573,10 @@ export function TrackVinylDialog({
                   </div>
                 )}
 
+                <p className="text-xs text-muted-foreground">
+                  Tip: snap the <strong className="text-foreground">front sleeve</strong>, <strong className="text-foreground">back sleeve</strong> (barcode &amp; cat#), and <strong className="text-foreground">center label</strong> to narrow down the exact pressing &amp; year.
+                </p>
+
                 <div className="flex flex-wrap gap-2">
                   <input
                     ref={fileInputRef}
@@ -700,6 +704,9 @@ export function TrackVinylDialog({
                               {item.country && <span className="rounded bg-muted px-1.5 py-0.5">{item.country}</span>}
                               {item.label && <span className="rounded bg-muted px-1.5 py-0.5">{item.label}</span>}
                               {item.catno && <span className="rounded bg-muted px-1.5 py-0.5 font-mono">{item.catno}</span>}
+                              {item.format.filter((f) => f.toLowerCase() !== "vinyl").slice(0, 3).map((tag) => (
+                                <span key={tag} className="rounded border border-border px-1.5 py-0.5">{tag}</span>
+                              ))}
                               {item.existingMatch && (
                                 <span className="rounded bg-[var(--admin-amber-bg)] px-1.5 py-0.5 font-medium text-[var(--admin-amber)]">
                                   In catalog · {statusLabels[item.existingMatch.status]}

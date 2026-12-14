@@ -11,6 +11,7 @@ import {
 import { AlbumLinksField, LastfmListenersField, RatingField, ReviewField, TracklistField } from "@/components/admin/album-editor-fields";
 import { AlbumStatusPanel } from "@/components/admin/album-status-panel";
 import { ArtworkField, cmsRequest, Field, LockButton } from "@/components/admin/cms-controls";
+import { VinylPhotosPanel } from "@/components/admin/vinyl-photos-panel";
 import { VinylScanPanel } from "@/components/admin/vinyl-scan-panel";
 import { YouTubeAudioPicker } from "@/components/admin/youtube-audio-picker";
 import { Button } from "@/components/ui/button";
@@ -22,7 +23,7 @@ import { releaseTypeLabels, statusLabels } from "@/lib/cms-labels";
 import { albumProviderFields, isProviderFieldLocked, mergeManualLocks } from "@/lib/field-locks";
 import { mediaUrl } from "@/lib/media-path";
 import { cn } from "@/lib/utils";
-import { parseVinylScanState } from "@/lib/vinyl-scan-types";
+import { parseVinylPhotos, parseVinylScanState } from "@/lib/vinyl-scan-types";
 
 const textFields = [
   ["title", "Title"],
@@ -76,6 +77,10 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
   const nextLink = useRef(0);
   const creating = !saved.id;
   const vinylScan = creating ? null : parseVinylScanState(saved.providerMeta);
+  const vinylPhotos = creating ? [] : parseVinylPhotos(saved.providerMeta);
+  const showVinylPhotosPanel = !creating && !vinylScan && (
+    vinylPhotos.length > 0 || Boolean(saved.discogsId) || Boolean(saved.providerMeta?.vinylPressing)
+  );
   const allTracksHavePreviews = saved.tracks.length > 0 && saved.tracks.every((track) => Boolean(track.previewUrl));
   const busy = action !== null || uploading;
   const endpoint = creating ? "/api/admin/albums" : `/api/admin/albums/${saved.id}`;
@@ -515,6 +520,17 @@ export function AlbumEditor({ album }: { album?: AlbumDetail }) {
                     </div>
                   </section>
                   <div className="admin-editor-panel">{tracklist}</div>
+                  {showVinylPhotosPanel && (
+                    <VinylPhotosPanel
+                      albumId={saved.id}
+                      photos={vinylPhotos}
+                      disabled={busy}
+                      onUseAsCover={(path) => {
+                        edit({ coverPath: path, coverUrl: null }, coverFields);
+                        setToast("Selected vinyl photo as cover art. Save changes to apply.");
+                      }}
+                    />
+                  )}
                   <div className="flex flex-wrap items-center gap-2">
                     <Button type="button" variant="ghost" className="min-h-11 text-destructive" disabled={busy}
                       onClick={() => confirmDelete(false)}>Delete album</Button>

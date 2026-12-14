@@ -18,7 +18,7 @@ import {
   startVinylTracking,
   updateVinylTrackProgress,
 } from "@/lib/vinyl";
-import { parseVinylScanState } from "@/lib/vinyl-scan-types";
+import { parseVinylPhotos, parseVinylScanState } from "@/lib/vinyl-scan-types";
 
 const { cookieJar } = vi.hoisted(() => {
   const values = new Map<string, string>();
@@ -289,6 +289,7 @@ describe.skipIf(!dbUrl)("Vinyl tracking workflow", () => {
     const [finalRow] = await db.select().from(albums).where(eq(albums.id, draft.album.id));
     expect(finalRow.hidden).toBe(false);
     expect(parseVinylScanState(finalRow.providerMeta)).toBeNull();
+    expect(parseVinylPhotos(finalRow.providerMeta)).toEqual(["scan-1.jpg"]);
     expect(finalRow.coverPath).toBe("wywh-final.jpg");
     const finalTracks = await db.select().from(tracks).where(eq(tracks.albumId, draft.album.id)).orderBy(asc(tracks.trackNumber));
     expect(finalTracks.map((t) => t.position)).toEqual(["A1", "A2", "B1", "B2"]);
@@ -323,5 +324,7 @@ describe.skipIf(!dbUrl)("Vinyl tracking workflow", () => {
     expect(merged.mergedIntoExisting).toBe(true);
     expect(merged.album.id).toBe(existing.album.id);
     expect(await db.select().from(albums).where(eq(albums.id, draft.album.id))).toHaveLength(0);
+    const [existingAfter] = await db.select().from(albums).where(eq(albums.id, existing.album.id));
+    expect(parseVinylPhotos(existingAfter.providerMeta)).toEqual(["merge-scan.jpg"]);
   });
 });

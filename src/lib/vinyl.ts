@@ -18,7 +18,7 @@ import { readImage, storeImage } from "@/lib/media";
 import { updateAlbumMetadataVector } from "@/lib/metadata-vec";
 import { claimSlug } from "@/lib/slug";
 import { queueListeningJobs } from "@/lib/tracker";
-import { parseVinylScanState, type VinylScanState } from "@/lib/vinyl-scan-types";
+import { parseVinylPhotos, parseVinylScanState, type VinylScanState } from "@/lib/vinyl-scan-types";
 
 export type ExistingCatalogMatch = {
   id: string;
@@ -600,6 +600,7 @@ export async function createVinylScanDraft(
         lastListenedAt: now,
         providerMeta: {
           activeMedium: "vinyl",
+          vinylPhotos: photoPaths,
           vinylScan: scanState,
         },
       }).onConflictDoNothing({ target: albums.slug }).returning({
@@ -718,11 +719,74 @@ export async function retryVinylScanFromStoredPhotos(
 }
 
 export async function dismissVinylScan(db: Database, albumId: string) {
-  const [updated] = await db.update(albums).set({
-    providerMeta: sql`${albums.providerMeta} - 'vinylScan'`,
+  const [row] = await db.select({ id: albums.id, providerMeta: albums.providerMeta })
+    .from(albums).where(eq(albums.id, albumId));
+  if (!row) throw new CmsError("Album not found.", 404);
+  const photos = parseVinylPhotos(row.providerMeta);
+  const nextMeta: Record<string, unknown> = { ...row.providerMeta };
+  delete nextMeta.vinylScan;
+  if (photos.length) nextMeta.vinylPhotos = photos;
+  await db.update(albums).set({
+    providerMeta: nextMeta,
     updatedAt: new Date(),
-  }).where(eq(albums.id, albumId)).returning({ id: albums.id });
-  if (!updated) throw new CmsError("Album not found.", 404);
+  }).where(eq(albums.id, albumId));
+}
+
+export async function addAlbumVinylPhotos(
+  db: Database,
+  albumId: string,
+  rawBuffers: ReadonlyArray<Buffer>,
+  storePhoto: typeof storeImage = storeImage,
+) {
+  if (!rawBuffers.length || rawBuffers.length > 4) {
+    throw new CmsError("Upload between 1 and 4 vinyl photos at once.", 400);
+  }
+  const addedPaths: string[] = [];
+  for (const raw of rawBuffers) {
+    let jpeg: Buffer;
+    try {
+      jpeg = await sharp(raw)
+        .rotate()
+        .resize({ width: 1200, height: 1200, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 84 })
+        .toBuffer();
+    } catch {
+      throw new CmsError("One of the uploaded files is not a supported image.", 400);
+    }
+    const stored = await storePhoto(jpeg);
+    if (!stored) throw new CmsError("Could not store uploaded photo.", 400);
+    addedPaths.push(stored.path);
+  }
+
+  return db.transaction(async (tx) => {
+    const [album] = await tx.select({ id: albums.id, providerMeta: albums.providerMeta })
+      .from(albums).where(eq(albums.id, albumId)).for("update");
+    if (!album) throw new CmsError("Album not found.", 404);
+    const existing = parseVinylPhotos(album.providerMeta);
+    const merged = [...new Set([...existing, ...addedPaths])].slice(0, 12);
+    await tx.update(albums).set({
+      providerMeta: { ...album.providerMeta, vinylPhotos: merged },
+      updatedAt: new Date(),
+    }).where(eq(albums.id, albumId));
+    return merged;
+  });
+}
+
+export async function removeAlbumVinylPhoto(db: Database, albumId: string, photoPath: string) {
+  return db.transaction(async (tx) => {
+    const [album] = await tx.select({ id: albums.id, providerMeta: albums.providerMeta })
+      .from(albums).where(eq(albums.id, albumId)).for("update");
+    if (!album) throw new CmsError("Album not found.", 404);
+    const remaining = parseVinylPhotos(album.providerMeta).filter((p) => p !== photoPath);
+    const nextMeta: Record<string, unknown> = { ...album.providerMeta };
+    if (remaining.length) nextMeta.vinylPhotos = remaining;
+    else delete nextMeta.vinylPhotos;
+    await tx.update(albums).set({
+      providerMeta: nextMeta,
+      updatedAt: new Date(),
+    }).where(eq(albums.id, albumId));
+    return remaining;
+  });
 }
 
 export async function applyVinylPressingToDraft(
@@ -739,8 +803,13 @@ export async function applyVinylPressingToDraft(
   const release = input.release ?? await getDiscogsRelease(input.discogsId);
   if (!release) throw new CmsError("Discogs release not found.", 404);
 
-  // If user chose an already-existing catalog album, link onto it and delete the temporary scan draft.
+  // If user chose an already-existing catalog album, link onto it, transfer any snapped sleeve photos,
+  // and delete the temporary scan draft.
   if (input.existingAlbumId && input.existingAlbumId !== input.draftAlbumId) {
+    const [draftBefore] = await db.select({ providerMeta: albums.providerMeta })
+      .from(albums).where(eq(albums.id, input.draftAlbumId));
+    const draftPhotos = parseVinylPhotos(draftBefore?.providerMeta);
+
     const result = await startVinylTracking(db, {
       discogsId: input.discogsId,
       existingAlbumId: input.existingAlbumId,
@@ -749,6 +818,17 @@ export async function applyVinylPressingToDraft(
       downloadCover: input.downloadCover,
     });
     await db.transaction(async (tx) => {
+      if (draftPhotos.length) {
+        const [target] = await tx.select({ id: albums.id, providerMeta: albums.providerMeta })
+          .from(albums).where(eq(albums.id, input.existingAlbumId!)).for("update");
+        if (target) {
+          const merged = [...new Set([...parseVinylPhotos(target.providerMeta), ...draftPhotos])].slice(0, 12);
+          await tx.update(albums).set({
+            providerMeta: { ...target.providerMeta, vinylPhotos: merged },
+            updatedAt: new Date(),
+          }).where(eq(albums.id, target.id));
+        }
+      }
       const [draft] = await tx.select({ id: albums.id }).from(albums).where(eq(albums.id, input.draftAlbumId));
       if (draft) await deleteAlbumInTransaction(tx, input.draftAlbumId);
     });
@@ -792,8 +872,10 @@ export async function applyVinylPressingToDraft(
     const avgTrackMs = lengthMs && totalTracks ? Math.round(lengthMs / totalTracks) : null;
     const logVinylNow = input.startMode === "pending_review";
 
+    const preservedPhotos = parseVinylPhotos(draft.providerMeta);
     const nextMeta: Record<string, unknown> = { ...draft.providerMeta, vinylPressing: pressing };
     delete nextMeta.vinylScan;
+    if (preservedPhotos.length) nextMeta.vinylPhotos = preservedPhotos;
     if (logVinylNow) delete nextMeta.activeMedium;
     else nextMeta.activeMedium = "vinyl";
 

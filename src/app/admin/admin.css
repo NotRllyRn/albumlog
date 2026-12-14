@@ -191,6 +191,119 @@
   text-decoration: underline;
 }
 
+.cm-obsidian .cm-editor {
+  background: transparent;
+  color: var(--foreground);
+  font-family: var(--font-sans, inherit);
+  font-size: 1rem;
+  line-height: 1.65;
+}
+
+@media (min-width: 640px) {
+  .cm-obsidian .cm-editor {
+    font-size: 0.95rem;
+  }
+}
+
+.cm-obsidian .cm-editor.cm-focused {
+  outline: none;
+}
+
+.cm-obsidian .cm-scroller {
+  min-height: 45vh;
+  font-family: inherit;
+  line-height: inherit;
+}
+
+@media (min-width: 640px) {
+  .cm-obsidian .cm-scroller {
+    min-height: 18rem;
+  }
+}
+
+.cm-obsidian .cm-content {
+  padding: 0.9rem 1rem 3rem;
+  caret-color: var(--primary);
+}
+
+.cm-obsidian .cm-line {
+  padding: 0.08em 0;
+}
+
+.cm-obsidian .cm-placeholder {
+  color: var(--muted-foreground);
+}
+
+.cm-obsidian .cm-selectionBackground,
+.cm-obsidian .cm-content ::selection {
+  background: color-mix(in srgb, var(--primary) 24%, transparent);
+}
+
+.cm-obsidian .cm-md-syntax {
+  color: var(--muted-foreground);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-weight: 400;
+  opacity: 0.72;
+}
+
+.cm-obsidian .cm-md-h1 { font-size: 1.45em; font-weight: 700; line-height: 1.3; padding-top: 0.25em; }
+.cm-obsidian .cm-md-h2 { font-size: 1.28em; font-weight: 700; line-height: 1.35; padding-top: 0.2em; }
+.cm-obsidian .cm-md-h3 { font-size: 1.14em; font-weight: 600; line-height: 1.4; padding-top: 0.15em; }
+.cm-obsidian .cm-md-h4,
+.cm-obsidian .cm-md-h5,
+.cm-obsidian .cm-md-h6 { font-size: 1.04em; font-weight: 600; }
+
+.cm-obsidian .cm-md-strong { font-weight: 700; }
+.cm-obsidian .cm-md-em { font-style: italic; }
+.cm-obsidian .cm-md-strike { text-decoration: line-through; opacity: 0.75; }
+
+.cm-obsidian .cm-md-code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.88em;
+  background: var(--muted);
+  border-radius: 0.25rem;
+  padding: 0.08em 0.3em;
+}
+
+.cm-obsidian .cm-md-link {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.cm-obsidian .cm-md-bullet {
+  color: var(--primary);
+  font-weight: 700;
+  padding-inline-end: 0.25em;
+}
+
+.cm-obsidian .cm-md-list-num {
+  color: var(--primary);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.9em;
+}
+
+.cm-obsidian .cm-md-quote-line {
+  border-inline-start: 2.5px solid var(--primary);
+  padding-inline-start: 0.75rem !important;
+  color: var(--muted-foreground);
+}
+
+.cm-obsidian .cm-md-codeblock-line {
+  background: var(--muted);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.88em;
+  padding-inline: 0.6rem !important;
+}
+
+.cm-obsidian .cm-md-hr {
+  display: inline-block;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border);
+  vertical-align: middle;
+}
+
 @media (min-width: 768px) {
   .admin-save-bar { bottom: 0; }
 }
