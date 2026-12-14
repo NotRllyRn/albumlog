@@ -295,13 +295,27 @@
   }
   & .queue-card:focus-visible .pop-meter::after { opacity: 1; translate: 0 0; }
 
-  /* ---------- Graph ---------- */
-  & .graph-page { display: flex; flex-direction: column; gap: 12px; }
-  & .graph-bar { display: flex; align-items: center; gap: 10px; }
+  /* ---------- Graph (unified full-viewport layout) ---------- */
+  &:has(.graph-page) {
+    & .site-main { max-width: none; padding: 0; }
+    & .site-footer { display: none; }
+  }
+  & .graph-page {
+    --graph-top-offset: 68px;
+    position: relative; height: calc(100dvh - var(--header-h)); overflow: hidden;
+  }
+  & .graph-page[data-building] { --graph-top-offset: 12px; }
+  & .graph-page[data-building] .graph-bar { display: none; }
+  & .graph-bar {
+    position: absolute; top: 12px; left: 12px; right: 12px; z-index: 9;
+    display: flex; align-items: center; gap: 10px; pointer-events: none;
+    & > * { pointer-events: auto; }
+  }
   & .model-scroll { position: relative; min-width: 0; flex: none; }
   & .model-switch {
     display: inline-flex; gap: 2px; padding: 3px; border-radius: 10px; border: 1px solid var(--line-strong);
-    background: var(--paper-raised); box-shadow: var(--shadow-sm);
+    background: color-mix(in srgb, var(--paper-raised) 88%, transparent); backdrop-filter: blur(12px);
+    box-shadow: var(--shadow-sm);
   }
   & .model-btn {
     display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px; border-radius: 8px; white-space: nowrap;
@@ -311,7 +325,11 @@
   }
   & .model-count { font-size: 0.68rem; color: var(--ink-3); }
   & .vibe-search { position: relative; flex: 1; min-width: 0; }
-  & .vibe-input { padding-right: 68px; }
+  & .vibe-input {
+    height: 42px; padding-right: 68px;
+    background: color-mix(in srgb, var(--paper-raised) 88%, transparent); backdrop-filter: blur(12px);
+    box-shadow: var(--shadow-sm);
+  }
   & .vibe-search:has(.search-clear) .vibe-input { padding-right: 98px; }
   & .vibe-tag {
     position: absolute; right: 44px; top: 50%; translate: 0 -50%; padding: 1px 7px; border-radius: 6px; pointer-events: none;
@@ -336,20 +354,19 @@
     & small { font: 600 0.7rem/1.3 var(--sans); color: var(--ink-3); }
   }
   & .vibe-score { font-size: 0.76rem; font-weight: 600; color: var(--pending); }
-  & .graph-pick { height: 44px; flex: none; }
+  & .graph-pick { height: 42px; flex: none; box-shadow: var(--shadow-sm); }
 
   & .graph-stage {
-    position: relative; height: max(520px, calc(100dvh - var(--header-h) - 104px)); overflow: hidden; border-radius: 20px;
-    border: 1px solid var(--line);
+    position: relative; width: 100%; height: 100%; overflow: hidden;
     background:
       radial-gradient(circle, color-mix(in srgb, var(--ink) 8%, transparent) 1px, transparent 1.4px) 0 0 / 24px 24px,
       var(--paper-sunk);
   }
   & .graph-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; cursor: grab; }
   & .graph-canvas:active { cursor: grabbing; }
-  & .graph-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; border-radius: 20px; }
+  & .graph-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
   & .graph-status {
-    position: absolute; top: 14px; left: 50%; translate: -50% 0; z-index: 5; padding: 6px 14px; border-radius: 999px;
+    position: absolute; top: var(--graph-top-offset); left: 50%; translate: -50% 0; z-index: 5; padding: 6px 14px; border-radius: 999px;
     background: var(--paper-raised); border: 1px solid var(--line); box-shadow: var(--shadow-sm); font-size: 0.8rem; font-weight: 600; color: var(--ink-2);
     white-space: nowrap; max-width: calc(100% - 28px); overflow: hidden; text-overflow: ellipsis;
   }
@@ -360,7 +377,10 @@
     & strong { font: 600 1rem/1.2 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     & span { font-size: 0.7rem; font-weight: 600; opacity: 0.72; }
   }
-  & .graph-legend { position: absolute; left: 12px; bottom: 12px; z-index: 5; display: flex; flex-wrap: wrap; gap: 6px; max-width: calc(100% - 190px); }
+  & .graph-legend {
+    position: absolute; left: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5;
+    display: flex; flex-wrap: wrap; gap: 6px; max-width: calc(100% - 190px);
+  }
   & .legend-pill {
     display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 999px;
     border: 1px solid var(--line); background: color-mix(in srgb, var(--paper-raised) 92%, transparent); backdrop-filter: blur(8px);
@@ -375,8 +395,8 @@
   & .swatch-listen_to { background: var(--queued); }
   & .swatch-external { background: var(--paper-raised); border: 1.5px dashed var(--external); }
   & .graph-controls-br {
-    position: absolute; right: 12px; bottom: 12px; z-index: 5; display: flex; align-items: flex-end; gap: 8px;
-    transition: right 260ms var(--ease);
+    position: absolute; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5;
+    display: flex; align-items: flex-end; gap: 8px; transition: right 260ms var(--ease);
   }
   & .links-control { position: relative; }
   & .links-pill {
@@ -408,10 +428,15 @@
   & .links-pop-foot { display: flex; align-items: center; justify-content: space-between; font-size: 0.7rem; color: var(--ink-3); }
   & .graph-zoom {
     display: flex; flex-direction: column; gap: 6px;
-    & .icon-btn { box-shadow: var(--shadow-sm); }
+    & .icon-btn {
+      background: color-mix(in srgb, var(--paper-raised) 92%, transparent); backdrop-filter: blur(8px);
+      box-shadow: var(--shadow-sm);
+    }
   }
   & .graph-build-trigger {
-    flex: none;
+    height: 42px; flex: none;
+    background: color-mix(in srgb, var(--paper-raised) 88%, transparent); backdrop-filter: blur(12px);
+    box-shadow: var(--shadow-sm);
     &[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--accent); }
   }
   & .graph-build-dock {
@@ -444,7 +469,7 @@
   }
 
   & .inspector {
-    position: absolute; z-index: 10; top: 12px; right: 12px; bottom: 12px; width: 360px; display: flex; flex-direction: column;
+    position: absolute; z-index: 10; top: var(--graph-top-offset); right: 12px; bottom: 12px; width: 360px; display: flex; flex-direction: column;
     border-radius: 18px; border: 1px solid var(--line); background: color-mix(in srgb, var(--paper-raised) 96%, transparent);
     backdrop-filter: blur(14px); box-shadow: var(--shadow-md); animation: slide-in 240ms var(--ease);
   }
@@ -532,19 +557,11 @@
 }
 
 @media (max-width: 959px) {
-  .public-theme:has(.graph-page) {
-    & .site-main { max-width: none; padding: 0; }
-    & .site-footer { display: none; }
-  }
   .public-theme {
-    & .graph-page {
-      position: relative; height: calc(100dvh - var(--header-h)); gap: 0; overflow: hidden;
-    }
-    & .graph-page[data-building] .graph-bar { display: none; }
+    & .graph-page:not([data-building]) { --graph-top-offset: 112px; }
     & .graph-bar {
-      position: absolute; top: 10px; left: 10px; right: 10px; z-index: 9;
-      flex-wrap: wrap; gap: 6px; pointer-events: none;
-      & > * { pointer-events: auto; }
+      top: 10px; left: 10px; right: 10px;
+      flex-wrap: wrap; gap: 6px;
     }
     & .model-scroll {
       flex: 1 0 100%; overflow: hidden; border-radius: 999px;
@@ -557,27 +574,10 @@
     & .model-switch {
       display: flex; width: 100%; padding-right: 36px; overflow-x: auto; scroll-behavior: smooth;
       -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; scrollbar-width: none;
-      background: color-mix(in srgb, var(--paper-raised) 88%, transparent); backdrop-filter: blur(12px);
       &::-webkit-scrollbar { display: none; }
     }
     & .model-btn { flex: none; height: 34px; padding: 0 12px; font-size: 0.78rem; }
-    & .vibe-input {
-      height: 40px;
-      background: color-mix(in srgb, var(--paper-raised) 88%, transparent); backdrop-filter: blur(12px);
-      box-shadow: var(--shadow-sm);
-    }
-    & .graph-build-trigger {
-      height: 40px;
-      background: color-mix(in srgb, var(--paper-raised) 88%, transparent); backdrop-filter: blur(12px);
-      box-shadow: var(--shadow-sm);
-    }
-    & .graph-pick { height: 40px; box-shadow: var(--shadow-sm); }
-    & .graph-stage {
-      height: 100%; width: 100%; border-radius: 0; border: 0;
-    }
-    & .graph-status { top: 116px; }
-    & .graph-legend { bottom: calc(12px + env(safe-area-inset-bottom)); }
-    & .graph-controls-br { bottom: calc(12px + env(safe-area-inset-bottom)); }
+    & .vibe-input, & .graph-build-trigger, & .graph-pick { height: 40px; }
     & .picker-strip[data-picked] { grid-template-columns: 1fr; }
     & .picker-strip-result { padding-left: 0; padding-top: 16px; border-left: 0; border-top: 1px solid var(--line); }
   }
