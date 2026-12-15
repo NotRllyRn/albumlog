@@ -584,6 +584,9 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     const gAtlas = await getPublicGenresAtlas();
     expect(gAtlas.genres.map((g) => g.slug)).not.toContain("g-hidden");
     expect(gAtlas.edges.length).toBeGreaterThan(0);
+    for (const g of gAtlas.genres) {
+      expect(Number.isFinite(g.x) && Number.isFinite(g.y)).toBe(true);
+    }
 
     const gDetailRes = await genreDetail(request("/genres/g-one"), slugContext("g-one"));
     expect(gDetailRes.status).toBe(200);
@@ -593,6 +596,9 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     expect((await genreDetail(request("/genres/g-hidden"), slugContext("g-hidden"))).status).toBe(404);
 
     const aAtlas = await getPublicArtistsAtlas();
+    for (const a of aAtlas.artists) {
+      expect(Number.isFinite(a.x) && Number.isFinite(a.y)).toBe(true);
+    }
     const artistOne = aAtlas.artists.find((a) => a.slug === "artist-one")!;
     // Display badges stay capped at 2, while full genreSlugs keeps all 3 public genres for filtering.
     expect(artistOne.genres).toHaveLength(2);

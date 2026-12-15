@@ -357,6 +357,8 @@ export function ArtistsIndex({
     hue: albumHue(artist.slug),
     initials: initials(artist.name),
     imageUrl: portraitSrc(artist),
+    x: artist.x,
+    y: artist.y,
   })), [artists]);
 
   useEffect(() => {
@@ -577,7 +579,7 @@ export function ArtistsIndex({
           )}
 
           <div className="atlas-caption">
-            Clustered by hybrid album similarity · zoom in for portraits
+            Clustered by hybrid album similarity
           </div>
 
           <div className="graph-controls-br">

@@ -318,6 +318,8 @@ export function GenresIndex({
     hue: albumHue(genre.slug),
     initials: initials(genre.name),
     imageUrl: coverSrc(genre.covers[0]),
+    x: genre.x,
+    y: genre.y,
   })), [genres]);
 
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -515,7 +517,7 @@ export function GenresIndex({
           )}
 
           <div className="atlas-caption">
-            Positioned by shared albums · zoom in for covers
+            Positioned by shared albums · covers by popularity
           </div>
 
           <div className="graph-controls-br">

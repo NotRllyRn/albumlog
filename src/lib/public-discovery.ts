@@ -1,11 +1,18 @@
+import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
+
 import { and, asc, avg, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 
 import { getDatabase } from "@/db";
-import { albumArtists, albumGenres, albums, albumSimilarityEdges, artists, genres, tracks } from "@/db/schema";
+import { albumArtists, albumGenres, albums, albumSimilarityEdges, appSettings, artists, genres, tracks } from "@/db/schema";
+import {
+  ARTIST_ATLAS_FORCES, assignDeduplicatedGenreCovers, GENRE_ATLAS_FORCES,
+} from "@/lib/atlas-layout";
 import { getLinkedEditions } from "@/lib/duplicate-editions";
 import type { Transaction } from "@/lib/enrichment/catalog";
+import { computeGraphLayout, hasGraphPosition, type GraphForces, type GraphPositions } from "@/lib/graph-layout";
 import { popularityWeight } from "@/lib/popularity";
 import {
   albumSummaryFields, publicAlbum, publicArtistFields, publicGenreFields, queuedAlbum, withAlbumTaxonomy,
@@ -190,10 +197,123 @@ function publicAlbumAlias(aliasName: string) {
   return sql`(${col("hidden")} = false and ${col("status")} in ('reviewed', 'pending_review', 'listen_to'))`;
 }
 
+type StoredAtlasLayout = { revision: string; positions: GraphPositions };
+const ATLAS_LAYOUT_VERSION = "v1";
+const atlasMemoryCache = globalThis as typeof globalThis & {
+  albumlogAtlasLayouts?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, StoredAtlasLayout>>;
+  albumlogAtlasInflight?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, Promise<GraphPositions>>>;
+};
+
+function computeAtlasLayoutRevision(
+  version: string,
+  nodeIds: readonly string[],
+  edges: readonly AtlasEdge[],
+) {
+  const hash = createHash("sha256");
+  hash.update(version);
+  hash.update("\n");
+  for (const id of [...nodeIds].sort()) {
+    hash.update(id);
+    hash.update(",");
+  }
+  hash.update("\n");
+  const sortedEdges = [...edges].sort(
+    (a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target),
+  );
+  for (const e of sortedEdges) {
+    hash.update(e.source);
+    hash.update(":");
+    hash.update(e.target);
+    hash.update(":");
+    hash.update(e.similarity.toFixed(4));
+    hash.update(";");
+  }
+  return `${version}:${hash.digest("hex").slice(0, 24)}`;
+}
+
+async function resolveAtlasPositions(
+  db: ReturnType<typeof getDatabase>["db"],
+  layoutKey: string,
+  revision: string,
+  nodeIds: readonly string[],
+  edges: readonly AtlasEdge[],
+  forces: GraphForces,
+): Promise<GraphPositions> {
+  if (!nodeIds.length) return {};
+  const memMap = (atlasMemoryCache.albumlogAtlasLayouts ??= new WeakMap()).get(db)
+    ?? (() => {
+      const m = new Map<string, StoredAtlasLayout>();
+      atlasMemoryCache.albumlogAtlasLayouts!.set(db, m);
+      return m;
+    })();
+  const cached = memMap.get(layoutKey);
+  if (cached && cached.revision === revision && nodeIds.every((id) => {
+    const pt = cached.positions[id];
+    return Array.isArray(pt) && hasGraphPosition(pt[0], pt[1]);
+  })) {
+    return cached.positions;
+  }
+
+  const inflightMap = (atlasMemoryCache.albumlogAtlasInflight ??= new WeakMap()).get(db)
+    ?? (() => {
+      const m = new Map<string, Promise<GraphPositions>>();
+      atlasMemoryCache.albumlogAtlasInflight!.set(db, m);
+      return m;
+    })();
+  const inflightKey = `${layoutKey}:${revision}`;
+  const existingPromise = inflightMap.get(inflightKey);
+  if (existingPromise) return existingPromise;
+
+  const task = (async () => {
+    const [stored] = await db
+      .select({ value: sql<StoredAtlasLayout>`${appSettings.value}` })
+      .from(appSettings)
+      .where(eq(appSettings.key, layoutKey));
+    const storedPositions = stored?.value?.positions;
+    if (
+      storedPositions
+      && stored.value.revision === revision
+      && nodeIds.every((id) => {
+        const pt = storedPositions[id];
+        return Array.isArray(pt) && hasGraphPosition(pt[0], pt[1]);
+      })
+    ) {
+      memMap.set(layoutKey, { revision, positions: storedPositions });
+      return storedPositions;
+    }
+
+    const previousPositions = stored?.value?.revision?.startsWith(`${ATLAS_LAYOUT_VERSION}:`)
+      ? storedPositions
+      : undefined;
+    const { positions } = await computeGraphLayout(
+      nodeIds.map((id) => ({ id })),
+      edges.map((e) => ({ source: e.source, target: e.target, similarity: e.similarity })),
+      { previousPositions, forces, minSimilarity: 0, yieldControl: setImmediate },
+    );
+    const value: StoredAtlasLayout = { revision, positions };
+    await db
+      .insert(appSettings)
+      .values({ key: layoutKey, value })
+      .onConflictDoUpdate({
+        target: appSettings.key,
+        set: { value, updatedAt: new Date() },
+      });
+    memMap.set(layoutKey, value);
+    return positions;
+  })();
+
+  inflightMap.set(inflightKey, task);
+  try {
+    return await task;
+  } finally {
+    inflightMap.delete(inflightKey);
+  }
+}
+
 export async function getPublicGenresAtlas() {
   const { db } = getDatabase();
   const aPublic = publicAlbumAlias("a");
-  return db.transaction(async (tx) => {
+  const { items, edges } = await db.transaction(async (tx) => {
     const genreRows = await tx.execute<{
       id: string;
       slug: string;
@@ -238,6 +358,10 @@ export async function getPublicGenresAtlas() {
           row_number() over (
             partition by ag.genre_id
             order by (a.cover_path is not null or a.cover_url is not null) desc,
+              (
+                coalesce(ln(1.0 + greatest(0.0, a.lastfm_listeners::double precision)), 0.0) * 0.65
+                + coalesce(ln(1.0 + greatest(0.0, a.deezer_fans::double precision)), 0.0) * 0.35
+              ) desc,
               a.favorite desc,
               a.rating desc nulls last,
               a.listen_count desc,
@@ -247,7 +371,7 @@ export async function getPublicGenresAtlas() {
         join ${albums} a on a.id = ag.album_id
         where ${aPublic}
       ) ranked
-      where rn <= 3
+      where rn <= 20
       order by genre_id, rn
     `);
     const edgeRows = await tx.execute<{
@@ -309,9 +433,9 @@ export async function getPublicGenresAtlas() {
       order by similarity desc, source asc, target asc
     `);
 
-    const coversByGenre = new Map<string, AtlasCover[]>();
+    const candidatesByGenre = new Map<string, AtlasCover[]>();
     for (const row of coverRows.rows) {
-      const list = coversByGenre.get(row.genre_id) ?? [];
+      const list = candidatesByGenre.get(row.genre_id) ?? [];
       list.push({
         slug: row.slug,
         title: row.title,
@@ -319,10 +443,10 @@ export async function getPublicGenresAtlas() {
         coverUrl: row.cover_url,
         rating: row.rating,
       });
-      coversByGenre.set(row.genre_id, list);
+      candidatesByGenre.set(row.genre_id, list);
     }
 
-    const items = genreRows.rows.map((row) => ({
+    const baseItems = genreRows.rows.map((row) => ({
       id: row.id,
       slug: row.slug,
       name: row.name,
@@ -330,7 +454,11 @@ export async function getPublicGenresAtlas() {
       albumCount: Number(row.album_count),
       reviewedCount: Number(row.reviewed_count),
       avgRating: row.avg_rating === null ? null : Number(row.avg_rating),
-      covers: coversByGenre.get(row.id) ?? [],
+    }));
+    const coversByGenre = assignDeduplicatedGenreCovers(baseItems, candidatesByGenre);
+    const items = baseItems.map((item) => ({
+      ...item,
+      covers: coversByGenre.get(item.id) ?? [],
     }));
     const validIds = new Set(items.map((item) => item.id));
     const edges: AtlasEdge[] = edgeRows.rows
@@ -342,8 +470,20 @@ export async function getPublicGenresAtlas() {
         similarity: Number(row.similarity),
       }));
 
-    return { genres: items, edges };
+    return { items, edges };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
+
+  const nodeIds = items.map((item) => item.id);
+  const revision = computeAtlasLayoutRevision(ATLAS_LAYOUT_VERSION, nodeIds, edges);
+  const positions = await resolveAtlasPositions(db, "genres_atlas_layout", revision, nodeIds, edges, GENRE_ATLAS_FORCES);
+
+  return {
+    genres: items.map((item) => {
+      const [x, y] = positions[item.id] ?? [0, 0];
+      return { ...item, x, y };
+    }),
+    edges,
+  };
 }
 
 export async function getPublicGenreDetail(slug: string) {
@@ -497,7 +637,7 @@ export async function getPublicArtistsAtlas() {
   const aPublic = publicAlbumAlias("a");
   const a1Public = publicAlbumAlias("a1");
   const a2Public = publicAlbumAlias("a2");
-  return db.transaction(async (tx) => {
+  const { items, edges, allGenres } = await db.transaction(async (tx) => {
     const artistRows = await tx.execute<{
       id: string;
       slug: string;
@@ -694,8 +834,21 @@ export async function getPublicArtistsAtlas() {
         similarity: Number(row.similarity),
       }));
 
-    return { artists: items, edges, allGenres };
+    return { items, edges, allGenres };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
+
+  const nodeIds = items.map((item) => item.id);
+  const revision = computeAtlasLayoutRevision(ATLAS_LAYOUT_VERSION, nodeIds, edges);
+  const positions = await resolveAtlasPositions(db, "artists_atlas_layout", revision, nodeIds, edges, ARTIST_ATLAS_FORCES);
+
+  return {
+    artists: items.map((item) => {
+      const [x, y] = positions[item.id] ?? [0, 0];
+      return { ...item, x, y };
+    }),
+    edges,
+    allGenres,
+  };
 }
 
 export async function getPublicArtistDetail(slug: string) {
