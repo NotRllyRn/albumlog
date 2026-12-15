@@ -8,8 +8,10 @@ import { z } from "zod";
 import { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, albumSimilarityEdges, appSettings, artists, genres, tracks } from "@/db/schema";
 import {
-  ARTIST_ATLAS_FORCES, assignDeduplicatedGenreCovers, GENRE_ATLAS_FORCES,
+  ARTIST_ATLAS_FORCES, assignDeduplicatedGenreCovers, atlasNodeRadius, atlasNodeScore,
+  GENRE_ATLAS_FORCES, relaxAtlasOverlaps, type AtlasVariant,
 } from "@/lib/atlas-layout";
+import { ensureAtlasSprite } from "@/lib/atlas-sprite";
 import { getLinkedEditions } from "@/lib/duplicate-editions";
 import type { Transaction } from "@/lib/enrichment/catalog";
 import { computeGraphLayout, hasGraphPosition, type GraphForces, type GraphPositions } from "@/lib/graph-layout";
@@ -198,7 +200,7 @@ function publicAlbumAlias(aliasName: string) {
 }
 
 type StoredAtlasLayout = { revision: string; positions: GraphPositions };
-const ATLAS_LAYOUT_VERSION = "v1";
+const ATLAS_LAYOUT_VERSION = "v2";
 const atlasMemoryCache = globalThis as typeof globalThis & {
   albumlogAtlasLayouts?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, StoredAtlasLayout>>;
   albumlogAtlasInflight?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, Promise<GraphPositions>>>;
@@ -235,11 +237,13 @@ async function resolveAtlasPositions(
   db: ReturnType<typeof getDatabase>["db"],
   layoutKey: string,
   revision: string,
-  nodeIds: readonly string[],
+  nodes: readonly { id: string; weight: number }[],
   edges: readonly AtlasEdge[],
   forces: GraphForces,
+  variant: AtlasVariant,
 ): Promise<GraphPositions> {
-  if (!nodeIds.length) return {};
+  if (!nodes.length) return {};
+  const nodeIds = nodes.map((n) => n.id);
   const memMap = (atlasMemoryCache.albumlogAtlasLayouts ??= new WeakMap()).get(db)
     ?? (() => {
       const m = new Map<string, StoredAtlasLayout>();
@@ -285,11 +289,35 @@ async function resolveAtlasPositions(
     const previousPositions = stored?.value?.revision?.startsWith(`${ATLAS_LAYOUT_VERSION}:`)
       ? storedPositions
       : undefined;
-    const { positions } = await computeGraphLayout(
+    const { positions: rawPositions } = await computeGraphLayout(
       nodeIds.map((id) => ({ id })),
       edges.map((e) => ({ source: e.source, target: e.target, similarity: e.similarity })),
       { previousPositions, forces, minSimilarity: 0, yieldControl: setImmediate },
     );
+
+    // Relax overlaps in world space using each node's actual visual radius + breathing room.
+    const degrees = new Map<string, number>();
+    for (const e of edges) {
+      degrees.set(e.source, (degrees.get(e.source) ?? 0) + 1);
+      degrees.set(e.target, (degrees.get(e.target) ?? 0) + 1);
+    }
+    let maxScore = 1;
+    for (const node of nodes) {
+      const s = atlasNodeScore(node.weight, degrees.get(node.id) ?? 0, variant);
+      if (s > maxScore) maxScore = s;
+    }
+    const radii = new Map<string, number>();
+    for (const node of nodes) {
+      radii.set(node.id, atlasNodeRadius(node.weight, maxScore, variant, degrees.get(node.id) ?? 0));
+    }
+    const positions = relaxAtlasOverlaps(
+      nodeIds,
+      rawPositions,
+      radii,
+      variant === "genre" ? 26 : 20,
+      30,
+    );
+
     const value: StoredAtlasLayout = { revision, positions };
     await db
       .insert(appSettings)
@@ -428,7 +456,7 @@ export async function getPublicGenresAtlas() {
         max(shared)::int as shared,
         max(similarity)::double precision as similarity
       from ranked
-      where rn <= 4
+      where (rn <= 3 and shared >= 2 and similarity >= 0.16) or rn = 1
       group by least(a, b), greatest(a, b)
       order by similarity desc, source asc, target asc
     `);
@@ -475,14 +503,30 @@ export async function getPublicGenresAtlas() {
 
   const nodeIds = items.map((item) => item.id);
   const revision = computeAtlasLayoutRevision(ATLAS_LAYOUT_VERSION, nodeIds, edges);
-  const positions = await resolveAtlasPositions(db, "genres_atlas_layout", revision, nodeIds, edges, GENRE_ATLAS_FORCES);
+  const [positions, builtSprite] = await Promise.all([
+    resolveAtlasPositions(
+      db,
+      "genres_atlas_layout",
+      revision,
+      items.map((item) => ({ id: item.id, weight: item.albumCount })),
+      edges,
+      GENRE_ATLAS_FORCES,
+      "genre",
+    ),
+    ensureAtlasSprite(
+      "genres",
+      items.map((item) => ({ id: item.id, mediaPath: item.covers[0]?.coverPath ?? null })),
+      72,
+    ),
+  ]);
 
   return {
     genres: items.map((item) => {
       const [x, y] = positions[item.id] ?? [0, 0];
-      return { ...item, x, y };
+      return { ...item, x, y, spriteIndex: builtSprite.slots.get(item.id) ?? null };
     }),
     edges,
+    sprite: builtSprite.sprite,
   };
 }
 
@@ -767,7 +811,7 @@ export async function getPublicArtistsAtlas() {
         max(shared)::int as shared,
         max(similarity)::double precision as similarity
       from ranked
-      where rn <= 3
+      where (rn <= 3 and similarity >= 0.56) or rn = 1
       group by least(a, b), greatest(a, b)
       order by similarity desc, source asc, target asc
     `);
@@ -839,15 +883,31 @@ export async function getPublicArtistsAtlas() {
 
   const nodeIds = items.map((item) => item.id);
   const revision = computeAtlasLayoutRevision(ATLAS_LAYOUT_VERSION, nodeIds, edges);
-  const positions = await resolveAtlasPositions(db, "artists_atlas_layout", revision, nodeIds, edges, ARTIST_ATLAS_FORCES);
+  const [positions, builtSprite] = await Promise.all([
+    resolveAtlasPositions(
+      db,
+      "artists_atlas_layout",
+      revision,
+      items.map((item) => ({ id: item.id, weight: item.albumCount })),
+      edges,
+      ARTIST_ATLAS_FORCES,
+      "artist",
+    ),
+    ensureAtlasSprite(
+      "artists",
+      items.map((item) => ({ id: item.id, mediaPath: item.imagePath ?? null })),
+      64,
+    ),
+  ]);
 
   return {
     artists: items.map((item) => {
       const [x, y] = positions[item.id] ?? [0, 0];
-      return { ...item, x, y };
+      return { ...item, x, y, spriteIndex: builtSprite.slots.get(item.id) ?? null };
     }),
     edges,
     allGenres,
+    sprite: builtSprite.sprite,
   };
 }
 

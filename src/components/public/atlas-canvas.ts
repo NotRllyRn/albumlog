@@ -12,6 +12,12 @@ import { clamp } from "./graph/graph-renderer";
 
 export { atlasNodeRadius, atlasNodeScore, defaultAtlasForces, type AtlasVariant };
 
+export type AtlasSpriteSpec = {
+  url: string;
+  tileSize: number;
+  cols: number;
+};
+
 export type AtlasNodeInput = {
   id: string;
   slug: string;
@@ -23,6 +29,7 @@ export type AtlasNodeInput = {
   hue: number;
   initials: string;
   imageUrl: string | null;
+  spriteIndex?: number | null;
   x?: number;
   y?: number;
 };
@@ -141,6 +148,8 @@ export class AtlasCanvasEngine {
   private readonly reduced: boolean;
   private readonly cleanup: (() => void)[] = [];
   private readonly images = new Map<string, ImageEntry>();
+  private spriteSpec: AtlasSpriteSpec | null = null;
+  private spriteEntry: ImageEntry | null = null;
 
   private nodes = new Map<string, Node>();
   private list: Node[] = [];
@@ -205,6 +214,8 @@ export class AtlasCanvasEngine {
     this.clearSettleTimer();
     this.observer.disconnect();
     this.images.clear();
+    this.spriteSpec = null;
+    this.spriteEntry = null;
     for (const remove of this.cleanup) remove();
   }
 
@@ -221,7 +232,12 @@ export class AtlasCanvasEngine {
     this.requestDraw();
   }
 
-  setData(inputNodes: readonly AtlasNodeInput[], inputEdges: readonly AtlasEdgeInput[]) {
+  setData(
+    inputNodes: readonly AtlasNodeInput[],
+    inputEdges: readonly AtlasEdgeInput[],
+    sprite: AtlasSpriteSpec | null = null,
+  ) {
+    this.loadSprite(sprite);
     const map = new Map<string, Node>();
     let missingPositions = false;
     const list: Node[] = inputNodes.map((item, index) => {
@@ -804,7 +820,45 @@ export class AtlasCanvasEngine {
     this.requestDraw();
   }
 
-  // ---------- Image Loader ----------
+  // ---------- Image & Sprite Loader ----------
+
+  private loadSprite(spec: AtlasSpriteSpec | null) {
+    if (this.spriteSpec?.url === spec?.url) {
+      this.spriteSpec = spec;
+      return;
+    }
+    this.spriteSpec = spec;
+    this.spriteEntry = null;
+    if (!spec) return;
+    const img = new Image();
+    img.decoding = "async";
+    const entry: ImageEntry = { img, state: "loading" };
+    this.spriteEntry = entry;
+    img.onload = () => {
+      if (this.disposed || this.spriteEntry !== entry) return;
+      entry.state = "ready";
+      this.requestDraw();
+    };
+    img.onerror = () => {
+      if (this.disposed || this.spriteEntry !== entry) return;
+      entry.state = "error";
+      this.requestDraw();
+    };
+    img.src = spec.url;
+  }
+
+  private drawSpriteTile(ctx: CanvasRenderingContext2D, node: Node, x: number, y: number, r: number): boolean {
+    const spec = this.spriteSpec;
+    const entry = this.spriteEntry;
+    if (!spec || !entry || entry.state !== "ready") return false;
+    const idx = node.spriteIndex;
+    if (idx == null || idx < 0) return false;
+    const col = idx % spec.cols;
+    const row = Math.floor(idx / spec.cols);
+    const s = spec.tileSize;
+    ctx.drawImage(entry.img, col * s, row * s, s, s, x - r, y - r, r * 2, r * 2);
+    return true;
+  }
 
   private getImage(url: string | null, activeUrls: Set<string>): HTMLImageElement | null {
     if (!url || !activeUrls.has(url)) return null;
@@ -850,8 +904,8 @@ export class AtlasCanvasEngine {
 
     const focus = this.hovered ?? this.selected;
     const hasMatches = this.matches.size > 0;
-    const radiusScale = view.k ** 0.44;
-    const baseMinR = this.variant === "genre" ? 5.5 : 5.0;
+    const radiusScale = view.k ** (this.variant === "genre" ? 0.50 : 0.52);
+    const baseMinR = this.variant === "genre" ? 4.0 : 3.2;
     const minR = view.k < 0.02 ? Math.max(0.6, baseMinR * (view.k / 0.02)) : baseMinR;
 
     // Collect connected neighborhood of focused node first so neighbors get gentle scale & priority.
@@ -943,12 +997,18 @@ export class AtlasCanvasEngine {
     }
     ctx.restore();
 
-    // 3. Cap active image URLs strictly below cache capacity; top-ranked (hovered/selected/near/largest) go first.
-    const minImgR = this.variant === "genre" ? 5.0 : 4.5;
+    // 3. Cap fallback/hi-res individual image URLs; sprite-backed nodes render instantly from the 1-request sheet.
+    const spriteReady = Boolean(this.spriteSpec && this.spriteEntry?.state === "ready");
+    const spriteLoading = Boolean(this.spriteSpec && this.spriteEntry?.state === "loading");
+    const minImgR = this.variant === "genre" ? 4.5 : 3.5;
     const activeImageUrls = new Set<string>();
     for (let i = drawn.length - 1; i >= 0 && activeImageUrls.size < maxFrameImages; i--) {
       const node = drawn[i];
       if (!node.imageUrl) continue;
+      const hasSpriteSlot = node.spriteIndex != null && node.spriteIndex >= 0;
+      // While the compact sprite sheet is loading or ready, only request individual full-res images
+      // for nodes without a sprite slot or deeply zoomed-in focused/large nodes (r >= 46px).
+      if (hasSpriteSlot && (spriteLoading || (spriteReady && node.drawR < 46))) continue;
       const forceShow = node.id === this.hovered || node.id === this.selected || (focus && near.has(node.id)) || this.matches.has(node.id);
       if (forceShow || node.drawR >= minImgR) {
         activeImageUrls.add(node.imageUrl);
@@ -1002,13 +1062,15 @@ export class AtlasCanvasEngine {
       ctx.globalAlpha = alpha;
     }
 
-    const img = (hovered || selected || near || r >= 5.0)
+    const hiResImg = (hovered || selected || near || r >= 4.5)
       ? this.getImage(node.imageUrl, activeImageUrls)
       : null;
+    const canSprite = !hiResImg && (hovered || selected || near || r >= 3.2)
+      && Boolean(this.spriteSpec && this.spriteEntry?.state === "ready" && node.spriteIndex != null && node.spriteIndex >= 0);
 
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
-    if (img) {
+    if (hiResImg || canSprite) {
       ctx.save();
       if (hovered || selected) {
         ctx.shadowColor = palette.dark ? "rgb(0 0 0 / 0.55)" : "rgb(20 19 17 / 0.34)";
@@ -1023,7 +1085,8 @@ export class AtlasCanvasEngine {
       ctx.beginPath();
       ctx.arc(x, y, Math.max(1, r - 1), 0, Math.PI * 2);
       ctx.clip();
-      drawImageCover(ctx, img, x, y, r);
+      if (hiResImg) drawImageCover(ctx, hiResImg, x, y, r);
+      else this.drawSpriteTile(ctx, node, x, y, r);
       ctx.restore();
     } else {
       ctx.fillStyle = palette.surface;
@@ -1039,14 +1102,14 @@ export class AtlasCanvasEngine {
     // Crisp editorial tone ring framing the album cover
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.lineWidth = hovered ? 3.2 : selected ? 3.0 : matched ? 2.4 : clamp(r * 0.085, 1.4, 2.8);
+    ctx.lineWidth = hovered ? 3.2 : selected ? 3.0 : matched ? 2.4 : clamp(r * 0.085, 1.3, 2.5);
     ctx.strokeStyle = hovered || selected || matched
       ? node.tone
       : palette.dark ? `${node.tone}dd` : `${node.tone}cc`;
     ctx.stroke();
 
     // When zoomed very close on a giant genre hub without cover, show text inside
-    if (!img && r >= 26) {
+    if (!hiResImg && !canSprite && r >= 26) {
       const fontSize = clamp(r * 0.25, 9.5, 15);
       ctx.font = `700 ${fontSize}px ${palette.sans}`;
       ctx.textAlign = "center";
@@ -1082,9 +1145,11 @@ export class AtlasCanvasEngine {
       ctx.globalAlpha = alpha;
     }
 
-    const img = (hovered || selected || near || r >= 4.5)
+    const hiResImg = (hovered || selected || near || r >= 3.5)
       ? this.getImage(node.imageUrl, activeImageUrls)
       : null;
+    const canSprite = !hiResImg && (hovered || selected || near || r >= 2.8)
+      && Boolean(this.spriteSpec && this.spriteEntry?.state === "ready" && node.spriteIndex != null && node.spriteIndex >= 0);
 
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
@@ -1098,12 +1163,13 @@ export class AtlasCanvasEngine {
       ctx.restore();
     }
 
-    if (img) {
+    if (hiResImg || canSprite) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(x, y, Math.max(1, r - 0.5), 0, Math.PI * 2);
       ctx.clip();
-      drawImageCover(ctx, img, x, y, r);
+      if (hiResImg) drawImageCover(ctx, hiResImg, x, y, r);
+      else this.drawSpriteTile(ctx, node, x, y, r);
       ctx.restore();
     } else {
       ctx.beginPath();

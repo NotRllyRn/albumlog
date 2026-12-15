@@ -271,7 +271,7 @@ export function GenresIndex({
   atlas: PublicGenresAtlas;
   initialSlug?: string | null;
 }) {
-  const { genres, edges } = atlas;
+  const { genres, edges, sprite } = atlas;
   const theme = useTheme();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<AtlasCanvasEngine | null>(null);
@@ -318,6 +318,7 @@ export function GenresIndex({
     hue: albumHue(genre.slug),
     initials: initials(genre.name),
     imageUrl: coverSrc(genre.covers[0]),
+    spriteIndex: genre.spriteIndex,
     x: genre.x,
     y: genre.y,
   })), [genres]);
@@ -336,7 +337,7 @@ export function GenresIndex({
       onViewportLost: setViewportLost,
     });
     engineRef.current = instance;
-    instance.setData(canvasNodes, edges);
+    instance.setData(canvasNodes, edges, sprite);
     if (selectedIdRef.current) {
       instance.flyTo(selectedIdRef.current);
     }
@@ -346,7 +347,7 @@ export function GenresIndex({
       setHover(null);
       setViewportLost(false);
     };
-  }, [view, canvasNodes, edges]);
+  }, [view, canvasNodes, edges, sprite]);
 
   useEffect(() => {
     engineRef.current?.invalidateTheme();

@@ -269,7 +269,7 @@ export function ArtistsIndex({
   initialSlug?: string | null;
   initialGenre?: string | null;
 }) {
-  const { artists, edges, allGenres } = atlas;
+  const { artists, edges, allGenres, sprite } = atlas;
   const theme = useTheme();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<AtlasCanvasEngine | null>(null);
@@ -357,6 +357,7 @@ export function ArtistsIndex({
     hue: albumHue(artist.slug),
     initials: initials(artist.name),
     imageUrl: portraitSrc(artist),
+    spriteIndex: artist.spriteIndex,
     x: artist.x,
     y: artist.y,
   })), [artists]);
@@ -369,7 +370,7 @@ export function ArtistsIndex({
       onViewportLost: setViewportLost,
     });
     engineRef.current = instance;
-    instance.setData(canvasNodes, edges);
+    instance.setData(canvasNodes, edges, sprite);
     if (selectedIdRef.current && byId.has(selectedIdRef.current)) {
       instance.flyTo(selectedIdRef.current);
     }
@@ -379,7 +380,7 @@ export function ArtistsIndex({
       setHover(null);
       setViewportLost(false);
     };
-  }, [view, canvasNodes, edges, byId]);
+  }, [view, canvasNodes, edges, byId, sprite]);
 
   useEffect(() => {
     engineRef.current?.invalidateTheme();

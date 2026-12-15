@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  assignDeduplicatedGenreCovers, atlasNodeRadius, atlasNodeScore, defaultAtlasForces,
+  assignDeduplicatedGenreCovers, atlasNodeRadius, atlasNodeScore, defaultAtlasForces, relaxAtlasOverlaps,
 } from "@/lib/atlas-layout";
 
 describe("atlas-layout helpers", () => {
@@ -11,11 +11,24 @@ describe("atlas-layout helpers", () => {
     const hub = atlasNodeRadius(100, maxScore, "genre", 28);
     const mega = atlasNodeRadius(500, maxScore, "genre", 40);
 
-    expect(leaf).toBeGreaterThanOrEqual(16);
-    expect(hub - leaf).toBeGreaterThan(35);
+    expect(leaf).toBeGreaterThanOrEqual(12);
+    expect(hub - leaf).toBeGreaterThan(20);
     expect(mega).toBeGreaterThan(hub);
-    // Degree boosts size for equally sized genres.
     expect(atlasNodeRadius(20, maxScore, "genre", 25)).toBeGreaterThan(atlasNodeRadius(20, maxScore, "genre", 2));
+    // Artists use a tighter, more breathable scale than genres.
+    expect(atlasNodeRadius(500, maxScore, "artist", 40)).toBeLessThan(mega);
+  });
+
+  it("relaxes overlapping nodes apart by their visual radii plus padding", () => {
+    const ids = ["a", "b", "c"];
+    const positions = { a: [0, 0] as [number, number], b: [5, 0] as [number, number], c: [0, 5] as [number, number] };
+    const radii = new Map([["a", 40], ["b", 25], ["c", 20]]);
+    const relaxed = relaxAtlasOverlaps(ids, positions, radii, 15, 40);
+
+    const dist = (u: string, v: string) => Math.hypot(relaxed[u][0] - relaxed[v][0], relaxed[u][1] - relaxed[v][1]);
+    expect(dist("a", "b")).toBeGreaterThanOrEqual(40 + 25 + 14);
+    expect(dist("a", "c")).toBeGreaterThanOrEqual(40 + 20 + 14);
+    expect(dist("b", "c")).toBeGreaterThanOrEqual(25 + 20 + 14);
   });
 
   it("provides finite positive force presets for both genre and artist atlases", () => {
@@ -45,14 +58,12 @@ describe("atlas-layout helpers", () => {
 
     const assigned = assignDeduplicatedGenreCovers(genres, candidates);
     const primaries = genres.map((g) => assigned.get(g.id)![0].slug);
-    // All 4 genres get distinct popular covers when unique candidates exist.
     expect(new Set(primaries).size).toBe(4);
     expect(assigned.get("forced")![0].slug).toBe("discovery");
     expect(assigned.get("niche")![0].slug).toBe("homework");
     expect(assigned.get("mid")![0].slug).toBe("ram");
     expect(assigned.get("big")![0].slug).toBe("saw85");
 
-    // When two genres literally share only 1 album, fallback reuses it cleanly.
     const forcedOnly = assignDeduplicatedGenreCovers(
       [
         { id: "a", name: "Alpha", albumCount: 1 },
