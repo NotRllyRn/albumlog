@@ -575,14 +575,16 @@ export class AtlasCanvasEngine {
   }
 
   private flyAnchor() {
-    const topSafe = Math.min(this.topInset, this.height * 0.35);
     if (this.width < 720) {
-      const sheetTop = this.height * 0.32;
+      const topSafe = Math.min(this.topInset, this.height * 0.55);
+      const sheetHeight = Math.min(this.height * 0.58, Math.max(0, this.height - topSafe - 8));
+      const sheetTop = Math.max(topSafe + 32, this.height - sheetHeight);
       return {
         cx: this.width / 2,
-        cy: Math.max(topSafe + 16, Math.min(sheetTop - 18, (topSafe + sheetTop) / 2)),
+        cy: (topSafe + sheetTop) / 2,
       };
     }
+    const topSafe = Math.min(this.topInset, this.height * 0.35);
     return {
       cx: Math.max(80, (this.width - 372) / 2),
       cy: Math.max(topSafe + 24, (topSafe + this.height) / 2),
@@ -590,10 +592,13 @@ export class AtlasCanvasEngine {
   }
 
   private isObscuredByInspector(x: number, y: number, r: number) {
-    const topSafe = Math.min(this.topInset, this.height * 0.35);
     if (this.width < 720) {
-      return x - r < 8 || x + r > this.width - 8 || y + r > this.height * 0.32 - 10 || y - r < topSafe;
+      const topSafe = Math.min(this.topInset, this.height * 0.55);
+      const sheetHeight = Math.min(this.height * 0.58, Math.max(0, this.height - topSafe - 8));
+      const sheetTop = this.height - sheetHeight;
+      return x - r < 8 || x + r > this.width - 8 || y + r > sheetTop - 8 || y - r < topSafe;
     }
+    const topSafe = Math.min(this.topInset, this.height * 0.35);
     return x - r < 8 || x + r > this.width - 372 || y - r < topSafe || y + r > this.height - 8;
   }
 
@@ -1119,24 +1124,26 @@ export class AtlasCanvasEngine {
     this.drawnNodes = drawn;
     this.updateViewportLost(this.list.length > 0 && inViewport === 0 && !this.tween);
 
-    // 1. Background edges
+    // 1. Background edges (suppress large-graph background strokes during active pan/zoom to stay at 60fps; redraw on settle).
     ctx.save();
     ctx.lineCap = "round";
-    ctx.strokeStyle = palette.edge;
-    ctx.lineWidth = this.variant === "genre" ? 1.05 : 0.85;
-    ctx.globalAlpha = focusNode || filterActive ? 0.12 : (0.32 - 0.14 * overview);
-    ctx.beginPath();
-    for (let i = 0; i < this.edges.length; i++) {
-      const edge = this.edges[i];
-      const { source, target } = edge;
-      if (focusNode && (source === focusNode || target === focusNode)) continue;
-      const ax = source.drawX, ay = source.drawY, bx = target.drawX, by = target.drawY;
-      if ((ax < -20 && bx < -20) || (ax > width + 20 && bx > width + 20)
-        || (ay < -20 && by < -20) || (ay > height + 20 && by > height + 20)) continue;
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
+    if (!interacting || this.edges.length <= 700) {
+      ctx.strokeStyle = palette.edge;
+      ctx.lineWidth = this.variant === "genre" ? 1.05 : 0.85;
+      ctx.globalAlpha = focusNode || filterActive ? 0.12 : (0.32 - 0.14 * overview);
+      ctx.beginPath();
+      for (let i = 0; i < this.edges.length; i++) {
+        const edge = this.edges[i];
+        const { source, target } = edge;
+        if (focusNode && (source === focusNode || target === focusNode)) continue;
+        const ax = source.drawX, ay = source.drawY, bx = target.drawX, by = target.drawY;
+        if ((ax < -20 && bx < -20) || (ax > width + 20 && bx > width + 20)
+          || (ay < -20 && by < -20) || (ay > height + 20 && by > height + 20)) continue;
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+      }
+      ctx.stroke();
     }
-    ctx.stroke();
 
     // 2. Focused edges
     if (focusedEdges.length) {

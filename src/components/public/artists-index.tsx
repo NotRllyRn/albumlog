@@ -641,7 +641,7 @@ export function ArtistsIndex({
     const mapLoading = !mapPayload && mapState.status !== "error";
     const mapFailed = !mapPayload && mapState.status === "error";
     return (
-      <div className="atlas-page">
+      <div className="atlas-page" style={{ "--graph-top-offset": `${barInset}px` } as CSSProperties}>
         <h1 className="sr-only">Sonic artist map</h1>
 
         <div ref={atlasBarRef} className="atlas-bar">

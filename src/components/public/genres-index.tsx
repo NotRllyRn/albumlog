@@ -520,7 +520,7 @@ export function GenresIndex({
 
   if (view === "atlas") {
     return (
-      <div className="atlas-page">
+      <div className="atlas-page" style={{ "--graph-top-offset": `${barInset}px` } as CSSProperties}>
         <h1 className="sr-only">Genre constellation</h1>
 
         <div ref={atlasBarRef} className="atlas-bar">

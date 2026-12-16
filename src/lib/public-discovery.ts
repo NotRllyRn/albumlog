@@ -204,7 +204,64 @@ const ATLAS_LAYOUT_VERSION = "v3";
 const atlasMemoryCache = globalThis as typeof globalThis & {
   albumlogAtlasLayouts?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, StoredAtlasLayout>>;
   albumlogAtlasInflight?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, Promise<GraphPositions>>>;
+  albumlogDiscoveryResponses?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, { revision: string; value: unknown }>>;
+  albumlogDiscoveryInflight?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, Promise<unknown>>>;
 };
+
+async function readDiscoveryRevision(db: ReturnType<typeof getDatabase>["db"]): Promise<string> {
+  const { rows: [row] } = await db.execute<{ rev: string }>(sql`
+    select
+      (select count(*)::text || ':' || coalesce(max(xmin::text::bigint)::text, '') from ${albums})
+      || '|' || (select count(*)::text || ':' || coalesce(max(xmin::text::bigint)::text, '') from ${artists})
+      || '|' || (select count(*)::text || ':' || coalesce(max(xmin::text::bigint)::text, '') from ${genres})
+      || '|' || (select count(*)::text from ${albumGenres})
+      || '|' || (select count(*)::text from ${albumArtists})
+      || '|' || (select count(*)::text from ${albumSimilarityEdges} where mode = 'hybrid' and include_hidden = false)
+      || '|' || coalesce((select value::text from ${appSettings} where key = 'album_similarity_generation_v2'), '')
+      as rev
+  `);
+  return row?.rev ?? "";
+}
+
+async function cachedDiscoveryResponse<T>(
+  db: ReturnType<typeof getDatabase>["db"],
+  key: string,
+  loader: () => Promise<T>,
+): Promise<T> {
+  const revision = await readDiscoveryRevision(db);
+  const store = (atlasMemoryCache.albumlogDiscoveryResponses ??= new WeakMap()).get(db)
+    ?? (() => {
+      const m = new Map<string, { revision: string; value: unknown }>();
+      atlasMemoryCache.albumlogDiscoveryResponses!.set(db, m);
+      return m;
+    })();
+  const hit = store.get(key);
+  if (hit && hit.revision === revision) {
+    return hit.value as T;
+  }
+
+  const inflight = (atlasMemoryCache.albumlogDiscoveryInflight ??= new WeakMap()).get(db)
+    ?? (() => {
+      const m = new Map<string, Promise<unknown>>();
+      atlasMemoryCache.albumlogDiscoveryInflight!.set(db, m);
+      return m;
+    })();
+  const inflightKey = `${key}:${revision}`;
+  const pending = inflight.get(inflightKey);
+  if (pending) return pending as Promise<T>;
+
+  const task = (async () => {
+    const value = await loader();
+    store.set(key, { revision, value });
+    return value;
+  })();
+  inflight.set(inflightKey, task);
+  try {
+    return await task;
+  } finally {
+    inflight.delete(inflightKey);
+  }
+}
 
 function computeAtlasLayoutRevision(
   version: string,
@@ -340,6 +397,10 @@ async function resolveAtlasPositions(
 
 export async function getPublicGenresAtlas() {
   const { db } = getDatabase();
+  return cachedDiscoveryResponse(db, "genres_atlas", () => computePublicGenresAtlas(db));
+}
+
+async function computePublicGenresAtlas(db: ReturnType<typeof getDatabase>["db"]) {
   const aPublic = publicAlbumAlias("a");
   const { items, edges } = await db.transaction(async (tx) => {
     const genreRows = await tx.execute<{
@@ -918,6 +979,10 @@ export async function getPublicArtistsAtlas() {
  */
 export async function getPublicArtistsBrowse() {
   const { db } = getDatabase();
+  return cachedDiscoveryResponse(db, "artists_browse", () => computePublicArtistsBrowse(db));
+}
+
+async function computePublicArtistsBrowse(db: ReturnType<typeof getDatabase>["db"]) {
   const aPublic = publicAlbumAlias("a");
   return db.transaction(async (tx) => {
     const artistRows = await tx.execute<{
@@ -1065,22 +1130,25 @@ export async function getPublicArtistsBrowse() {
  * Uses integer node indices for edges instead of repeating UUID strings.
  */
 export async function getPublicArtistsMap() {
-  const atlas = await getPublicArtistsAtlas();
-  const idToIndex = new Map(atlas.artists.map((a, i) => [a.id, i]));
-  const nodes = atlas.artists.map((a) => ({
-    id: a.id,
-    x: Math.round(a.x * 10) / 10,
-    y: Math.round(a.y * 10) / 10,
-    spriteIndex: a.spriteIndex,
-  }));
-  const edges: [number, number, number, number][] = [];
-  for (const e of atlas.edges) {
-    const s = idToIndex.get(e.source);
-    const t = idToIndex.get(e.target);
-    if (s === undefined || t === undefined) continue;
-    edges.push([s, t, Math.round(e.similarity * 1000) / 1000, e.shared]);
-  }
-  return { nodes, edges, sprite: atlas.sprite };
+  const { db } = getDatabase();
+  return cachedDiscoveryResponse(db, "artists_map", async () => {
+    const atlas = await getPublicArtistsAtlas();
+    const idToIndex = new Map(atlas.artists.map((a, i) => [a.id, i]));
+    const nodes = atlas.artists.map((a) => ({
+      id: a.id,
+      x: Math.round(a.x * 10) / 10,
+      y: Math.round(a.y * 10) / 10,
+      spriteIndex: a.spriteIndex,
+    }));
+    const edges: [number, number, number, number][] = [];
+    for (const e of atlas.edges) {
+      const s = idToIndex.get(e.source);
+      const t = idToIndex.get(e.target);
+      if (s === undefined || t === undefined) continue;
+      edges.push([s, t, Math.round(e.similarity * 1000) / 1000, e.shared]);
+    }
+    return { nodes, edges, sprite: atlas.sprite };
+  });
 }
 
 export async function getPublicArtistDetail(slug: string) {
