@@ -4,7 +4,7 @@ export async function GET(request?: Request) {
   const view = request ? new URL(request.url).searchParams.get("view") : null;
   if (view === "map") {
     return Response.json(await getPublicArtistsMap(), {
-      headers: { "Cache-Control": "private, max-age=60" },
+      headers: { "Cache-Control": "no-store" },
     });
   }
   return Response.json({ artists: await getPublicArtists() });

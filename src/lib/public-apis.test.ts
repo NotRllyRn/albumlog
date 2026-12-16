@@ -677,6 +677,10 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
       expect(afterBrowse.artists.map((a) => a.slug)).not.toContain("mvcc-artist-secret");
       expect(afterMap.nodes.map((n) => n.id)).not.toContain(arSecret.id);
       expect(afterGenres.genres.map((g) => g.slug)).not.toContain("mvcc-genre-secret");
+
+      const mapRes = await artistIndex(request("/api/artists?view=map"));
+      expect(mapRes.status).toBe(200);
+      expect(mapRes.headers.get("cache-control")).toBe("no-store");
     } finally {
       await client1.query("ROLLBACK").catch(() => undefined);
       client1.release();
