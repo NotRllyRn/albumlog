@@ -1,26 +1,41 @@
 "use client";
 
-import { ArrowUpRight, List, LocateFixed, Maximize, Minus, Orbit, Plus, Search, X } from "lucide-react";
+import { ArrowUpRight, List, LocateFixed, Maximize, Minus, Orbit, Plus, RotateCw, Search, X } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
-import { AtlasCanvasEngine, type AtlasHover, type AtlasNodeInput } from "@/components/public/atlas-canvas";
+import { AtlasCanvasEngine, type AtlasEdgeInput, type AtlasNodeInput } from "@/components/public/atlas-canvas";
 import { albumHue, CoverArt } from "@/components/public/cover-art";
-import { IndexEmpty, normalizeName, plural, ViewToggle } from "@/components/public/discovery-index";
+import {
+  AtlasHoverTooltip, AtlasPagination, IndexEmpty, normalizeName, plural, ViewToggle,
+  type AtlasTooltipHandle,
+} from "@/components/public/discovery-index";
 import { useTheme } from "@/components/public/theme";
-import type { AtlasGenre, PublicGenreDetail, PublicGenresAtlas } from "@/components/public/types";
+import type { AtlasGenre, CompactGenresAtlas, PublicGenreDetail } from "@/components/public/types";
 import { formatRating } from "@/lib/catalog-filters";
-import { mediaUrl } from "@/lib/media-path";
+import { mediaUrl, type ThumbnailWidth } from "@/lib/media-path";
 
 type View = "atlas" | "list";
+type IndexedGenre = AtlasGenre & { searchKey: string };
 
 const views = [
   { value: "atlas" as const, label: "Constellation", icon: <Orbit aria-hidden="true" /> },
   { value: "list" as const, label: "List", icon: <List aria-hidden="true" /> },
 ];
 
+const LIST_PAGE_SIZE = 50;
+
 // Warm editorial inks: vermilion, amber, teal, ochre, olive, plum, slate, rust.
 const tones = ["#b8482f", "#b0741c", "#2a7a6e", "#9e7a2a", "#667a3a", "#7d4a68", "#4f6478", "#a35a3c"];
+
+const genreDetailCache = new Map<string, PublicGenreDetail>();
+function cacheGenreDetail(slug: string, data: PublicGenreDetail) {
+  if (genreDetailCache.size >= 40) {
+    const oldest = genreDetailCache.keys().next().value;
+    if (oldest) genreDetailCache.delete(oldest);
+  }
+  genreDetailCache.set(slug, data);
+}
 
 export function tone(genre: Pick<AtlasGenre, "slug" | "colorToken">) {
   return genre.colorToken && /^#[\da-f]{6}$/i.test(genre.colorToken)
@@ -32,13 +47,19 @@ export function genreHref(slug: string) {
   return `/?genre=${encodeURIComponent(slug)}`;
 }
 
-function coverSrc(cover: { coverPath: string | null; coverUrl: string | null } | undefined) {
+function coverSrc(
+  cover: { coverPath: string | null; coverUrl: string | null } | undefined,
+  thumbWidth?: ThumbnailWidth,
+) {
   if (!cover) return null;
-  return mediaUrl(cover.coverPath) ?? (cover.coverUrl?.startsWith("https://") ? cover.coverUrl : null);
+  return mediaUrl(cover.coverPath, thumbWidth) ?? (cover.coverUrl?.startsWith("https://") ? cover.coverUrl : null);
 }
 
-function portraitSrc(artist: { imagePath: string | null; imageUrl: string | null }) {
-  return mediaUrl(artist.imagePath) ?? (artist.imageUrl?.startsWith("https://") ? artist.imageUrl : null);
+function portraitSrc(
+  artist: { imagePath: string | null; imageUrl: string | null },
+  thumbWidth?: ThumbnailWidth,
+) {
+  return mediaUrl(artist.imagePath, thumbWidth) ?? (artist.imageUrl?.startsWith("https://") ? artist.imageUrl : null);
 }
 
 function initials(name: string) {
@@ -47,22 +68,48 @@ function initials(name: string) {
 }
 
 function useGenreDetail(slug: string | null) {
-  const [state, setState] = useState<{ slug: string; data: PublicGenreDetail | null; failed: boolean } | null>(null);
+  const [nonce, setNonce] = useState(0);
+  const [state, setState] = useState<{ slug: string; data: PublicGenreDetail | null; failed: boolean } | null>(() =>
+    slug && genreDetailCache.has(slug) ? { slug, data: genreDetailCache.get(slug)!, failed: false } : null,
+  );
   useEffect(() => {
     if (!slug) return;
+    const cached = genreDetailCache.get(slug);
+    if (cached && nonce === 0) return;
     const abort = new AbortController();
     fetch(`/api/genres/${encodeURIComponent(slug)}`, { signal: abort.signal })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
       .then((data: PublicGenreDetail) => {
-        if (!abort.signal.aborted) setState({ slug, data, failed: false });
+        if (!abort.signal.aborted) {
+          cacheGenreDetail(slug, data);
+          setState({ slug, data, failed: false });
+        }
       })
       .catch(() => {
         if (!abort.signal.aborted) setState({ slug, data: null, failed: true });
       });
     return () => abort.abort();
-  }, [slug]);
-  if (!slug || state?.slug !== slug) return { detail: null, loading: Boolean(slug), failed: false };
-  return { detail: state.data, loading: false, failed: state.failed };
+  }, [slug, nonce]);
+
+  const retry = useCallback(() => setNonce((n) => n + 1), []);
+  if (!slug) return { detail: null, loading: false, failed: false, retry };
+  const cached = genreDetailCache.get(slug);
+  if (cached && state?.slug !== slug) return { detail: cached, loading: false, failed: false, retry };
+  if (state?.slug !== slug) return { detail: null, loading: true, failed: false, retry };
+  return { detail: state.data, loading: false, failed: state.failed, retry };
+}
+
+function useCompactViewport() {
+  const [compact, setCompact] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 639px)");
+    const update = () => setCompact(mql.matches);
+    update();
+    mql.addEventListener("change", update);
+    return () => mql.removeEventListener("change", update);
+  }, []);
+  return compact;
 }
 
 function GenreInspector({
@@ -71,17 +118,26 @@ function GenreInspector({
   onClose,
   standalone = false,
 }: {
-  genre: AtlasGenre;
+  genre: IndexedGenre;
   onSelectGenre: (id: string) => void;
   onClose: () => void;
   standalone?: boolean;
 }) {
-  const { detail, loading, failed } = useGenreDetail(genre.slug);
+  const { detail, loading, failed, retry } = useGenreDetail(genre.slug);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   const genreTone = tone(genre);
   const rawAvg = detail?.genre.avgRating ?? genre.avgRating;
   const avg = rawAvg != null ? rawAvg.toFixed(1) : null;
 
+  // Keep standalone <dialog> open across neighbor clicks instead of closing & reopening.
   useEffect(() => {
     if (standalone) {
       const dialog = dialogRef.current;
@@ -97,25 +153,29 @@ function GenreInspector({
       if (event.defaultPrevented) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [standalone, onClose]);
+  }, [standalone]);
+
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    titleRef.current?.focus({ preventScroll: true });
+  }, [genre.slug]);
 
   const content = (
     <>
-      <div className="sheet-grip" aria-hidden="true" />
       <button type="button" className="icon-btn inspector-close" aria-label="Close genre inspector" onClick={onClose}>
         <X aria-hidden="true" />
       </button>
-      <div className="inspector-body">
+      <div ref={bodyRef} className="inspector-body">
         <div className="atlas-inspector-hero" style={{ "--tone": genreTone } as CSSProperties}>
           <div className="atlas-cover-fan" aria-hidden="true">
-            {genre.covers.slice(0, 3).map((cover, idx) => (
+            {genre.covers.slice(0, 2).map((cover, idx) => (
               <span key={cover.slug} className={`atlas-fan-sleeve fan-${idx}`}>
-                <CoverArt album={{ slug: cover.slug, title: cover.title, coverPath: cover.coverPath, coverUrl: cover.coverUrl }} artists={[]} eager />
+                <CoverArt album={cover} artists={[]} thumbWidth={192} />
               </span>
             ))}
             {genre.covers.length === 0 && (
@@ -127,7 +187,7 @@ function GenreInspector({
               <span className="atlas-tone-dot" aria-hidden="true" />
               Genre
             </span>
-            <h2 id="genre-inspector-title" className="inspector-title">{genre.name}</h2>
+            <h2 ref={titleRef} id="genre-inspector-title" className="inspector-title" tabIndex={-1}>{genre.name}</h2>
             <p className="inspector-facts num">
               <strong>{genre.albumCount.toLocaleString("en-US")}</strong> {genre.albumCount === 1 ? "album" : "albums"}
               {genre.reviewedCount > 0 && <> · {genre.reviewedCount} reviewed</>}
@@ -142,7 +202,8 @@ function GenreInspector({
         </Link>
 
         {loading && (
-          <div className="inspector-section">
+          <div className="inspector-section" role="status" aria-live="polite">
+            <span className="sr-only">Loading genre details…</span>
             <span className="skeleton-line" />
             <span className="skeleton-line short" />
             <span className="skeleton-line" />
@@ -150,9 +211,46 @@ function GenreInspector({
         )}
 
         {failed && (
-          <div className="inspector-section">
-            <p className="inspector-error" role="alert">Couldn’t load genre details right now.</p>
+          <div className="inspector-section inspector-error-box" role="alert">
+            <p className="inspector-error">Couldn’t load genre details right now.</p>
+            <button type="button" className="btn-secondary atlas-retry-btn" onClick={retry}>
+              <RotateCw aria-hidden="true" />
+              <span>Retry</span>
+            </button>
           </div>
+        )}
+
+        {detail && detail.albums.length > 0 && (
+          <section className="inspector-section" aria-labelledby="genre-albums-label">
+            <h3 id="genre-albums-label" className="section-label">Standout records</h3>
+            <ul className="atlas-album-list">
+              {detail.albums.slice(0, 12).map((album) => {
+                const score = formatRating(album.rating);
+                return (
+                  <li key={album.id}>
+                    <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="atlas-album-row">
+                      <span className="atlas-mini-cover">
+                        <CoverArt album={album} artists={album.artistNames.map((name) => ({ name }))} thumbWidth={96} />
+                      </span>
+                      <span className="atlas-album-copy">
+                        <strong className="atlas-album-title">{album.title}</strong>
+                        <small className="atlas-album-sub">
+                          {album.artistNames.join(", ") || "Various Artists"}
+                          {album.releaseYear ? ` · ${album.releaseYear}` : ""}
+                        </small>
+                      </span>
+                      <span
+                        className={`atlas-album-badge num ${album.status === "listen_to" ? "is-queued" : ""}`}
+                        aria-label={score ? `Rated ${score} out of 100` : album.status === "listen_to" ? "In listening queue" : "Unrated"}
+                      >
+                        {score ? `${score}` : album.status === "listen_to" ? "Queue" : "—"}
+                      </span>
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
         )}
 
         {detail && detail.relatedGenres.length > 0 && (
@@ -166,44 +264,14 @@ function GenreInspector({
                   className="atlas-neighbor-chip"
                   style={{ "--tone": tone(rel) } as CSSProperties}
                   onClick={() => onSelectGenre(rel.id)}
-                  title={`${plural(rel.shared, "shared album")}`}
+                  title={plural(rel.shared, "shared album")}
                 >
                   <span className="atlas-tone-dot" aria-hidden="true" />
                   <span>{rel.name}</span>
-                  <span className="num atlas-neighbor-pct">{rel.shared}</span>
+                  <span className="num atlas-neighbor-pct">{rel.shared} shared</span>
                 </button>
               ))}
             </div>
-          </section>
-        )}
-
-        {detail && detail.albums.length > 0 && (
-          <section className="inspector-section" aria-labelledby="genre-albums-label">
-            <h3 id="genre-albums-label" className="section-label">Standout records</h3>
-            <ul className="atlas-album-list">
-              {detail.albums.slice(0, 12).map((album) => {
-                const score = formatRating(album.rating);
-                return (
-                  <li key={album.id}>
-                    <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="atlas-album-row">
-                      <span className="atlas-mini-cover">
-                        <CoverArt album={album} artists={album.artistNames.map((name) => ({ name }))} />
-                      </span>
-                      <span className="atlas-album-copy">
-                        <strong className="atlas-album-title">{album.title}</strong>
-                        <small className="atlas-album-sub">
-                          {album.artistNames.join(", ") || "Various Artists"}
-                          {album.releaseYear ? ` · ${album.releaseYear}` : ""}
-                        </small>
-                      </span>
-                      <span className={`atlas-album-badge num ${album.status === "listen_to" ? "is-queued" : ""}`}>
-                        {score ? `${score}` : album.status === "listen_to" ? "Queue" : "—"}
-                      </span>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
           </section>
         )}
 
@@ -212,7 +280,7 @@ function GenreInspector({
             <h3 id="genre-artists-label" className="section-label">Key artists</h3>
             <ul className="atlas-artist-pills">
               {detail.artists.map((artist) => {
-                const src = portraitSrc(artist);
+                const src = portraitSrc(artist, 96);
                 return (
                   <li key={artist.id}>
                     <Link href={`/artists?artist=${encodeURIComponent(artist.slug)}`} className="atlas-artist-link">
@@ -227,7 +295,7 @@ function GenreInspector({
                         )}
                       </span>
                       <span className="atlas-artist-link-name">{artist.name}</span>
-                      <span className="num atlas-artist-link-count">{artist.albumCount}</span>
+                      <span className="num atlas-artist-link-count">{plural(artist.albumCount, "album")}</span>
                     </Link>
                   </li>
                 );
@@ -267,34 +335,48 @@ function GenreInspector({
 export function GenresIndex({
   atlas,
   initialSlug = null,
+  initialView = "atlas",
 }: {
-  atlas: PublicGenresAtlas;
+  atlas: CompactGenresAtlas;
   initialSlug?: string | null;
+  initialView?: View;
 }) {
-  const { genres, edges, sprite } = atlas;
+  const { sprite } = atlas;
   const theme = useTheme();
+  const compact = useCompactViewport();
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const atlasBarRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<AtlasCanvasEngine | null>(null);
+  const tooltipRef = useRef<AtlasTooltipHandle>(null);
+
+  const genres = useMemo<IndexedGenre[]>(
+    () => atlas.genres.map((g) => ({ ...g, searchKey: normalizeName(g.name) })),
+    [atlas.genres],
+  );
 
   const initialMatch = useMemo(
     () => (initialSlug ? genres.find((g) => g.slug === initialSlug)?.id ?? null : null),
     [genres, initialSlug],
   );
   const [prevInitialSlug, setPrevInitialSlug] = useState<string | null>(initialSlug);
-  const [view, setView] = useState<View>("atlas");
+  const [view, setView] = useState<View>(initialView);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeOption, setActiveOption] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(initialMatch);
+  const [viewportLost, setViewportLost] = useState(false);
+  const [page, setPage] = useState(1);
+  const [barInset, setBarInset] = useState(72);
+
   if (prevInitialSlug !== initialSlug) {
     setPrevInitialSlug(initialSlug);
     setSelectedId(initialMatch);
   }
-  const [hover, setHover] = useState<AtlasHover>(null);
-  const [viewportLost, setViewportLost] = useState(false);
 
   const deferred = useDeferredValue(query);
   const needle = normalizeName(deferred);
+  const liveNeedle = normalizeName(query);
 
   const byId = useMemo(() => new Map(genres.map((g) => [g.id, g])), [genres]);
   const ranked = useMemo(
@@ -302,8 +384,12 @@ export function GenresIndex({
     [genres],
   );
   const matched = useMemo(
-    () => (needle ? ranked.filter(({ name }) => normalizeName(name).includes(needle)) : ranked),
+    () => (needle ? ranked.filter((g) => g.searchKey.includes(needle)) : ranked),
     [ranked, needle],
+  );
+  const liveMatches = useMemo(
+    () => (liveNeedle ? ranked.filter((g) => g.searchKey.includes(liveNeedle)) : []),
+    [ranked, liveNeedle],
   );
   const most = ranked[0]?.albumCount ?? 1;
 
@@ -317,11 +403,21 @@ export function GenresIndex({
     tone: tone(genre),
     hue: albumHue(genre.slug),
     initials: initials(genre.name),
-    imageUrl: coverSrc(genre.covers[0]),
+    imageUrl: coverSrc(genre.covers[0], 192),
     spriteIndex: genre.spriteIndex,
     x: genre.x,
     y: genre.y,
   })), [genres]);
+
+  const canvasEdges = useMemo<AtlasEdgeInput[]>(() => {
+    const out: AtlasEdgeInput[] = [];
+    for (const [sIdx, tIdx, similarity, shared] of atlas.edges) {
+      const source = genres[sIdx]?.id;
+      const target = genres[tIdx]?.id;
+      if (source && target) out.push({ source, target, similarity, shared });
+    }
+    return out;
+  }, [atlas.edges, genres]);
 
   const selectedIdRef = useRef<string | null>(selectedId);
   useEffect(() => {
@@ -329,56 +425,115 @@ export function GenresIndex({
     if (!selectedId) engineRef.current?.select(null, false);
   }, [selectedId]);
 
+  const activeMatchSet = useMemo<ReadonlySet<string> | null>(
+    () => (needle ? new Set(matched.map((g) => g.id)) : null),
+    [needle, matched],
+  );
+  const activeMatchRef = useRef<ReadonlySet<string> | null>(activeMatchSet);
+  useEffect(() => {
+    activeMatchRef.current = activeMatchSet;
+    if (view === "atlas") engineRef.current?.setMatches(activeMatchSet);
+  }, [view, activeMatchSet]);
+
+  useEffect(() => {
+    if (view !== "atlas") return;
+    const bar = atlasBarRef.current;
+    if (!bar || typeof ResizeObserver === "undefined") return;
+    const update = () => {
+      const inset = Math.ceil(bar.getBoundingClientRect().height) + 24;
+      setBarInset(inset);
+      engineRef.current?.setTopInset(inset);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [view]);
+
   useEffect(() => {
     if (view !== "atlas" || !canvasRef.current) return;
+    const tooltip = tooltipRef.current;
     const instance = new AtlasCanvasEngine(canvasRef.current, "genre", {
-      onHover: setHover,
+      onHover: (hover) => tooltip?.setHover(hover),
       onSelect: setSelectedId,
       onViewportLost: setViewportLost,
     });
     engineRef.current = instance;
-    instance.setData(canvasNodes, edges, sprite);
+    instance.setTopInset(atlasBarRef.current ? Math.ceil(atlasBarRef.current.getBoundingClientRect().height) + 24 : 72);
+    instance.setData(canvasNodes, canvasEdges, sprite);
+    instance.setMatches(activeMatchRef.current);
     if (selectedIdRef.current) {
       instance.flyTo(selectedIdRef.current);
     }
     return () => {
       instance.destroy();
       engineRef.current = null;
-      setHover(null);
+      tooltip?.setHover(null);
       setViewportLost(false);
     };
-  }, [view, canvasNodes, edges, sprite]);
+  }, [view, canvasNodes, canvasEdges, sprite]);
 
   useEffect(() => {
     engineRef.current?.invalidateTheme();
   }, [theme]);
 
-  useEffect(() => {
-    if (view !== "atlas") return;
-    engineRef.current?.setMatches(needle ? new Set(matched.map((g) => g.id)) : new Set());
-  }, [view, needle, matched]);
-
   const selectGenre = useCallback((id: string | null, fly = true) => {
     setSelectedId(id);
     setSearchOpen(false);
-    if (id && fly) engineRef.current?.flyTo(id);
-    else engineRef.current?.select(id, false);
-  }, []);
+    if (view === "atlas") {
+      if (id && fly) engineRef.current?.flyTo(id);
+      else engineRef.current?.select(id, false);
+      if (!id) canvasRef.current?.focus({ preventScroll: true });
+    }
+  }, [view]);
+
+  const resolveTooltip = useCallback((id: string) => {
+    const genre = byId.get(id);
+    if (!genre) return null;
+    return {
+      title: genre.name,
+      subtitle: `${plural(genre.albumCount, "album")}${genre.avgRating != null ? ` · avg ${genre.avgRating.toFixed(1)}` : ""}`,
+    };
+  }, [byId]);
 
   const selectedGenre = selectedId ? byId.get(selectedId) ?? null : null;
-  const hoveredGenre = hover && hover.id !== selectedId ? byId.get(hover.id) ?? null : null;
-  const searchResults = needle ? matched.slice(0, 10) : [];
-  const showDropdown = view === "atlas" && searchOpen && Boolean(needle);
+  const searchResults = liveNeedle ? liveMatches.slice(0, 10) : [];
+  const safeActiveOption = searchResults.length ? Math.min(activeOption, searchResults.length - 1) : 0;
+  const showDropdown = view === "atlas" && searchOpen && Boolean(liveNeedle);
   const hasListbox = showDropdown && searchResults.length > 0;
+
+  const totalPages = Math.max(1, Math.ceil(matched.length / LIST_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const startIdx = (safePage - 1) * LIST_PAGE_SIZE;
+  const displayed = matched.slice(startIdx, startIdx + LIST_PAGE_SIZE);
+  const rangeStart = matched.length ? startIdx + 1 : 0;
+  const rangeEnd = startIdx + displayed.length;
+
+  const goToPage = useCallback((next: number) => {
+    setPage(next);
+    const target = toolbarRef.current;
+    if (target) {
+      const top = target.getBoundingClientRect().top + window.scrollY - 84;
+      window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+    }
+  }, []);
 
   if (view === "atlas") {
     return (
       <div className="atlas-page">
         <h1 className="sr-only">Genre constellation</h1>
 
-        <div className="atlas-bar">
+        <div ref={atlasBarRef} className="atlas-bar">
           <div className="atlas-bar-group">
-            <ViewToggle value={view} options={views} onChange={(next) => { setView(next); setSearchOpen(false); }} />
+            <ViewToggle
+              value={view}
+              options={views}
+              onChange={(next) => {
+                setView(next);
+                setSearchOpen(false);
+                setPage(1);
+              }}
+            />
           </div>
 
           <div
@@ -397,7 +552,7 @@ export function GenresIndex({
               aria-expanded={hasListbox}
               aria-controls={hasListbox ? "genre-atlas-results" : undefined}
               aria-autocomplete="list"
-              aria-activedescendant={hasListbox && searchResults[activeOption] ? `genre-opt-${searchResults[activeOption].id}` : undefined}
+              aria-activedescendant={hasListbox && searchResults[safeActiveOption] ? `genre-opt-${searchResults[safeActiveOption].id}` : undefined}
               value={query}
               autoComplete="off"
               spellCheck={false}
@@ -411,19 +566,19 @@ export function GenresIndex({
                 if (event.key === "ArrowDown") {
                   event.preventDefault();
                   setSearchOpen(true);
-                  const next = Math.max(0, Math.min(activeOption + 1, searchResults.length - 1));
+                  const next = Math.max(0, Math.min(safeActiveOption + 1, searchResults.length - 1));
                   setActiveOption(next);
                   const target = searchResults[next];
                   if (target) document.getElementById(`genre-opt-${target.id}`)?.scrollIntoView({ block: "nearest" });
                 } else if (event.key === "ArrowUp") {
                   event.preventDefault();
-                  const next = Math.max(0, activeOption - 1);
+                  const next = Math.max(0, safeActiveOption - 1);
                   setActiveOption(next);
                   const target = searchResults[next];
                   if (target) document.getElementById(`genre-opt-${target.id}`)?.scrollIntoView({ block: "nearest" });
-                } else if (event.key === "Enter" && hasListbox && searchResults[activeOption]) {
+                } else if (event.key === "Enter" && hasListbox && searchResults[safeActiveOption]) {
                   event.preventDefault();
-                  selectGenre(searchResults[activeOption].id, true);
+                  selectGenre(searchResults[safeActiveOption].id, true);
                 } else if (event.key === "Escape") {
                   if (showDropdown) {
                     event.preventDefault();
@@ -445,11 +600,11 @@ export function GenresIndex({
             {showDropdown && (
               <div className="vibe-pop">
                 {searchResults.length === 0 ? (
-                  <p className="vibe-status">No genres match “{deferred.trim()}”.</p>
+                  <p className="vibe-status">No genres match “{query.trim()}”.</p>
                 ) : (
                   <>
                     <p className="vibe-status">
-                      {plural(matched.length, "genre")} · press Enter to fly there
+                      {plural(liveMatches.length, "genre")} · press Enter to fly there
                     </p>
                     <ul id="genre-atlas-results" role="listbox" aria-label="Matching genres" className="vibe-list">
                       {searchResults.map((genre, index) => (
@@ -457,7 +612,7 @@ export function GenresIndex({
                           key={genre.id}
                           id={`genre-opt-${genre.id}`}
                           role="option"
-                          aria-selected={index === activeOption}
+                          aria-selected={index === safeActiveOption}
                           className="atlas-search-option"
                           style={{ "--tone": tone(genre) } as CSSProperties}
                           onPointerDown={(e) => e.preventDefault()}
@@ -478,8 +633,6 @@ export function GenresIndex({
 
           <div className="atlas-meta-pill num" aria-label="Catalog genre count">
             <span>{genres.length.toLocaleString("en-US")}</span> genres
-            <span className="dot" aria-hidden="true">·</span>
-            <span>{edges.length.toLocaleString("en-US")}</span> links
           </div>
         </div>
 
@@ -488,22 +641,32 @@ export function GenresIndex({
             ref={canvasRef}
             className="graph-canvas"
             tabIndex={0}
-            aria-label={`Interactive constellation of ${genres.length} genres positioned by album co-occurrence. Drag to pan, scroll or pinch to zoom, click a genre to inspect.`}
+            aria-label={`Interactive constellation of ${genres.length} genres linked by shared albums. Drag to pan, scroll or pinch to zoom, tap a genre to inspect.`}
           />
 
           {!genres.length && (
             <div className="graph-status" role="status">No genres logged yet.</div>
           )}
 
-          {hover && hoveredGenre && (
-            <div className="graph-tooltip" style={{ left: hover.x, top: hover.y }} aria-hidden="true">
-              <strong>{hoveredGenre.name}</strong>
+          {genres.length > 0 && Boolean(needle) && (
+            <div className={`graph-status ${matched.length === 0 ? "is-empty" : ""}`} role="status" aria-live="polite">
               <span>
-                {plural(hoveredGenre.albumCount, "album")}
-                {hoveredGenre.avgRating != null ? ` · avg ${hoveredGenre.avgRating.toFixed(1)}` : ""}
+                {matched.length === 0
+                  ? `No genres match “${deferred.trim()}”`
+                  : `${plural(matched.length, "matching genre")}`}
               </span>
+              <button type="button" className="atlas-status-action" onClick={() => setQuery("")}>
+                Clear
+              </button>
             </div>
           )}
+
+          <AtlasHoverTooltip
+            ref={tooltipRef}
+            selectedId={selectedId}
+            topInset={barInset}
+            resolve={resolveTooltip}
+          />
 
           {viewportLost && (
             <button
@@ -518,7 +681,9 @@ export function GenresIndex({
           )}
 
           <div className="atlas-caption">
-            Positioned by shared albums · covers by popularity
+            <strong>Genre Constellation</strong>
+            <span className="dot" aria-hidden="true">·</span>
+            <span>Linked by shared albums · Tap to inspect</span>
           </div>
 
           <div className="graph-controls-br">
@@ -562,7 +727,7 @@ export function GenresIndex({
         </p>
       </header>
 
-      <div className="index-toolbar atlas-sticky-toolbar">
+      <div ref={toolbarRef} className="index-toolbar atlas-sticky-toolbar">
         <div className="search-box" role="search">
           <Search className="search-icon" aria-hidden="true" />
           <input
@@ -573,73 +738,116 @@ export function GenresIndex({
             aria-label="Search genres"
             autoComplete="off"
             spellCheck={false}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setPage(1);
+            }}
             onKeyDown={(event) => {
               if (event.key === "Escape" && query) {
                 event.preventDefault();
                 setQuery("");
+                setPage(1);
               }
             }}
           />
           {query && (
-            <button type="button" className="search-clear" aria-label="Clear search" onClick={() => setQuery("")}>
+            <button
+              type="button"
+              className="search-clear"
+              aria-label="Clear search"
+              onClick={() => {
+                setQuery("");
+                setPage(1);
+              }}
+            >
               <X aria-hidden="true" />
             </button>
           )}
         </div>
         <div className="toolbar-actions">
-          <ViewToggle value={view} options={views} onChange={setView} />
+          <ViewToggle
+            value={view}
+            options={views}
+            onChange={(next) => {
+              setView(next);
+              setPage(1);
+            }}
+          />
         </div>
       </div>
 
       <p className="index-hint" aria-live="polite">
         {needle
           ? `${plural(matched.length, "match")} for “${deferred.trim()}”`
-          : "Ranked by albums tagged. Click any genre to inspect its standout records and neighbors."}
+          : "Ranked by albums tagged. Select any genre to inspect standout records and neighbors."}
       </p>
 
       {!matched.length ? (
-        <IndexEmpty query={deferred.trim()} onClear={() => setQuery("")} />
+        <IndexEmpty
+          query={deferred}
+          emptyTitle="No genres logged yet"
+          emptyNote="Published albums with genre tags will appear here."
+          onClear={needle ? () => { setQuery(""); setPage(1); } : undefined}
+        />
       ) : (
-        <ul className="index-list genre-list atlas-genre-list">
-          <li className="index-list-head" aria-hidden="true">
-            <span />
-            <span>Genre</span>
-            <span className="atlas-list-covers-col">Records</span>
-            <span>Avg</span>
-            <span>Albums</span>
-          </li>
-          {matched.map((genre) => {
-            const avg = genre.avgRating != null ? genre.avgRating.toFixed(1) : null;
-            return (
-              <li key={genre.id}>
-                <button
-                  type="button"
-                  className="index-row atlas-row-btn"
-                  style={{ "--tone": tone(genre) } as CSSProperties}
-                  onClick={() => setSelectedId(genre.id)}
-                >
-                  <span className="genre-swatch" aria-hidden="true" />
-                  <span className="index-row-name">{genre.name}</span>
-                  <span className="atlas-row-covers" aria-hidden="true">
-                    {genre.covers.slice(0, 3).map((cover) => (
-                      <span key={cover.slug} className="atlas-row-thumb">
-                        <CoverArt album={cover} artists={[]} />
+        <>
+          <ul className="index-list genre-list atlas-genre-list">
+            <li className="index-list-head" aria-hidden="true">
+              <span />
+              <span>Genre</span>
+              {!compact && <span className="atlas-list-covers-col">Records</span>}
+              <span>Avg</span>
+              <span>Albums</span>
+            </li>
+            {displayed.map((genre) => {
+              const avg = genre.avgRating != null ? genre.avgRating.toFixed(1) : null;
+              const rowLabel = [
+                genre.name,
+                plural(genre.albumCount, "album"),
+                avg ? `average rating ${avg} out of 100` : "unrated",
+              ].join(", ");
+              return (
+                <li key={genre.id}>
+                  <button
+                    type="button"
+                    className="index-row atlas-row-btn"
+                    style={{ "--tone": tone(genre) } as CSSProperties}
+                    aria-label={rowLabel}
+                    onClick={() => setSelectedId(genre.id)}
+                  >
+                    <span className="genre-swatch" aria-hidden="true" />
+                    <span className="index-row-name" aria-hidden="true">{genre.name}</span>
+                    {!compact && (
+                      <span className="atlas-row-covers" aria-hidden="true">
+                        {genre.covers.slice(0, 2).map((cover) => (
+                          <span key={cover.slug} className="atlas-row-thumb">
+                            <CoverArt album={cover} artists={[]} thumbWidth={96} />
+                          </span>
+                        ))}
                       </span>
-                    ))}
-                  </span>
-                  <span className="index-row-meta num">{avg ? `${avg}` : "—"}</span>
-                  <span className="index-row-count num">
-                    <span className="genre-meter inline-meter" aria-hidden="true">
-                      <span style={{ width: `${Math.max(4, (genre.albumCount / most) * 100)}%` }} />
+                    )}
+                    <span className="index-row-meta num" aria-hidden="true">{avg ?? "—"}</span>
+                    <span className="index-row-count num" aria-hidden="true">
+                      <span className="genre-meter inline-meter">
+                        <span style={{ width: `${Math.max(4, (genre.albumCount / most) * 100)}%` }} />
+                      </span>
+                      {genre.albumCount}
                     </span>
-                    {genre.albumCount}
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <AtlasPagination
+            page={safePage}
+            totalPages={totalPages}
+            start={rangeStart}
+            end={rangeEnd}
+            total={matched.length}
+            noun="genre"
+            onPage={goToPage}
+          />
+        </>
       )}
 
       {selectedGenre && (

@@ -1,9 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { isMediaPath, mediaType } from "@/lib/media-path";
+import sharp from "sharp";
+
+import { isMediaPath, mediaType, type ThumbnailWidth } from "@/lib/media-path";
 
 export const maxImageBytes = 8 * 1024 * 1024;
 
@@ -55,5 +57,56 @@ export async function readImage(path: string) {
     if (error && typeof error === "object" && "code" in error &&
       ["ENOENT", "ENOTDIR", "ELOOP"].includes(String(error.code))) return null;
     throw error;
+  }
+}
+
+const thumbCacheState = globalThis as typeof globalThis & {
+  albumlogThumbsInflight?: Map<string, Promise<{ bytes: Buffer; type: string } | null>>;
+};
+
+export async function readImageThumbnail(path: string, width: ThumbnailWidth) {
+  if (!isMediaPath(path)) return null;
+  const key = `${width}:${path}`;
+  const hash = createHash("sha256").update(path).digest("hex").slice(0, 24);
+  const thumbDir = resolve(mediaDirectory(), ".thumbs", String(width));
+  const thumbPath = resolve(thumbDir, `${hash}.webp`);
+
+  try {
+    const cached = await readFile(thumbPath);
+    return { bytes: cached, type: "image/webp" };
+  } catch (error) {
+    if (!error || typeof error !== "object" || !("code" in error) || !["ENOENT", "ENOTDIR"].includes(String(error.code))) {
+      throw error;
+    }
+  }
+
+  const inflight = (thumbCacheState.albumlogThumbsInflight ??= new Map());
+  const existing = inflight.get(key);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const original = await readImage(path);
+    if (!original) return null;
+    try {
+      const bytes = await sharp(original.bytes)
+        .rotate()
+        .resize(width, width, { fit: "cover", position: "centre", withoutEnlargement: true })
+        .webp({ quality: 76, effort: 3 })
+        .toBuffer();
+      await mkdir(thumbDir, { recursive: true });
+      const tempPath = resolve(thumbDir, `.${hash}.${process.pid}.${Date.now()}.tmp`);
+      await writeFile(tempPath, bytes, { mode: 0o644 });
+      await rename(tempPath, thumbPath);
+      return { bytes, type: "image/webp" };
+    } catch {
+      return original;
+    }
+  })();
+
+  inflight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    inflight.delete(key);
   }
 }

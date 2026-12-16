@@ -2,13 +2,13 @@
 
 import { useState } from "react";
 
-import { mediaUrl } from "@/lib/media-path";
+import { mediaUrl, type ThumbnailWidth } from "@/lib/media-path";
 
 type CoverSource = { slug: string; title: string; coverPath: string | null; coverUrl: string | null };
 type Credit = { name: string };
 
-export function coverSrc(album: Pick<CoverSource, "coverPath" | "coverUrl">) {
-  return mediaUrl(album.coverPath) ?? (album.coverUrl?.startsWith("https://") ? album.coverUrl : null);
+export function coverSrc(album: Pick<CoverSource, "coverPath" | "coverUrl">, thumbWidth?: ThumbnailWidth) {
+  return mediaUrl(album.coverPath, thumbWidth) ?? (album.coverUrl?.startsWith("https://") ? album.coverUrl : null);
 }
 
 export function artistLine(artists: Credit[]) {
@@ -22,10 +22,10 @@ export function albumHue(slug: string) {
   return Math.abs(hash) % 360;
 }
 
-export function CoverArt({ album, artists, eager = false, sizes }: {
-  album: CoverSource; artists: Credit[]; eager?: boolean; sizes?: string;
+export function CoverArt({ album, artists, eager = false, sizes, thumbWidth }: {
+  album: CoverSource; artists: Credit[]; eager?: boolean; sizes?: string; thumbWidth?: ThumbnailWidth;
 }) {
-  const src = coverSrc(album);
+  const src = coverSrc(album, thumbWidth);
   const [failed, setFailed] = useState<string | null>(null);
 
   if (!src || failed === src) {

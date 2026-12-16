@@ -2,10 +2,11 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import sharp from "sharp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GET } from "@/app/api/media/[...path]/route";
-import { isMediaPath, mediaUrl } from "./media-path";
+import { isMediaPath, mediaUrl, parseThumbnailWidth } from "./media-path";
 import { imageExtension, maxImageBytes, readImage, storeImage } from "./media";
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0]);
@@ -83,5 +84,38 @@ describe("media", () => {
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(Buffer.from(await response.arrayBuffer())).toEqual(png);
     expect((await GET(request, { params: Promise.resolve({ path: ["..", "secret.png"] }) })).status).toBe(404);
+  });
+
+  it("serves cached WebP thumbnails only for allow-listed widths and rejects arbitrary sizes", async () => {
+    expect(parseThumbnailWidth("96")).toBe(96);
+    expect(parseThumbnailWidth("192")).toBe(192);
+    expect(parseThumbnailWidth("320")).toBe(320);
+    expect(parseThumbnailWidth("500")).toBeNull();
+    expect(parseThumbnailWidth("abc")).toBeNull();
+
+    const large = await sharp({
+      create: { width: 600, height: 600, channels: 3, background: { r: 180, g: 60, b: 40 } },
+    }).jpeg().toBuffer();
+    const stored = await storeImage(large);
+    expect(stored).not.toBeNull();
+    expect(mediaUrl(stored!.path, 192)).toBe(`/api/media/${stored!.path}?w=192`);
+
+    const bad = await GET(
+      new Request(`http://albumlog.test/api/media/${stored!.path}?w=999`),
+      { params: Promise.resolve({ path: [stored!.path] }) },
+    );
+    expect(bad.status).toBe(400);
+
+    const thumbRes = await GET(
+      new Request(`http://albumlog.test${mediaUrl(stored!.path, 192)}`),
+      { params: Promise.resolve({ path: [stored!.path] }) },
+    );
+    expect(thumbRes.status).toBe(200);
+    expect(thumbRes.headers.get("content-type")).toBe("image/webp");
+    const thumbBytes = Buffer.from(await thumbRes.arrayBuffer());
+    const meta = await sharp(thumbBytes).metadata();
+    expect(meta.format).toBe("webp");
+    expect(meta.width).toBe(192);
+    expect(meta.height).toBe(192);
   });
 });

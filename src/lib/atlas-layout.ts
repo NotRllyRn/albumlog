@@ -74,6 +74,7 @@ export type AtlasLandmarkCandidate = {
   weightNorm: number;
   degree: number;
   forced?: boolean;
+  matched?: boolean;
 };
 
 export type AtlasDisc = {
@@ -92,9 +93,10 @@ export type AtlasBox = {
 
 /**
  * Greedy screen-space landmark promotion: walks visible nodes in rank order
- * (forced hover/selection first, then catalog weight desc -> degree desc -> id asc)
+ * (forced hover/selection first, then matching/catalog weight desc -> degree desc -> id asc)
  * and promotes non-overlapping top hubs to readable overview portraits/covers.
- * Colliding runners-up remain at their quiet background size until zoom opens room.
+ * Broad filters never bypass the collision or count cap; colliding runners-up stay dots
+ * until zoom opens room.
  */
 export function selectAtlasLandmarks(
   candidates: readonly AtlasLandmarkCandidate[],
@@ -104,23 +106,28 @@ export function selectAtlasLandmarks(
     farOutScale: number;
     width: number;
     height: number;
+    filterActive?: boolean;
+    preSorted?: boolean;
   },
 ): { radii: Map<string, number>; discs: AtlasDisc[] } {
   const radii = new Map<string, number>();
   const discs: AtlasDisc[] = [];
-  const { variant, overviewFactor, farOutScale, width, height } = options;
+  const { variant, overviewFactor, farOutScale, width, height, filterActive = false, preSorted = false } = options;
   if (overviewFactor <= 0.02 || !candidates.length || width <= 0 || height <= 0) {
     return { radii, discs };
   }
 
-  const ordered = [...candidates].sort((a, b) =>
-    Number(Boolean(b.forced)) - Number(Boolean(a.forced))
-    || b.weight - a.weight
-    || b.degree - a.degree
-    || a.id.localeCompare(b.id),
-  );
+  const ordered = preSorted
+    ? candidates
+    : [...candidates].sort((a, b) =>
+        Number(Boolean(b.forced)) - Number(Boolean(a.forced))
+        || Number(Boolean(b.matched)) - Number(Boolean(a.matched))
+        || b.weight - a.weight
+        || b.degree - a.degree
+        || a.id.localeCompare(b.id),
+      );
 
-  const hasMultiAlbum = ordered.some((c) => c.weight >= 2);
+  const hasMultiAlbum = ordered.some((c) => (!filterActive || c.matched) && c.weight >= 2);
   const baseLimit = width < 640
     ? (variant === "genre" ? 9 : 8)
     : width < 960
@@ -130,38 +137,47 @@ export function selectAtlasLandmarks(
   const limit = Math.round(baseLimit + (1 - overviewFactor) * 28);
   const pad = (width < 640 ? 7 : 10) * overviewFactor + 4;
 
-  let nonForcedCount = 0;
-  for (let i = 0; i < ordered.length; i++) {
-    const c = ordered[i];
-    if (!c.forced) {
-      if (nonForcedCount >= limit) break;
-      if (hasMultiAlbum && c.weight < 2) continue;
-    }
-
+  const targetRadiusOf = (c: AtlasLandmarkCandidate) => {
     const rawTarget = variant === "genre"
       ? (12 + c.weightNorm ** 1.25 * 11) * farOutScale
       : (10.5 + c.weightNorm ** 1.3 * 9.5) * farOutScale;
-    const targetR = Math.max(c.baseR, c.baseR + (rawTarget - c.baseR) * overviewFactor);
+    return Math.max(c.baseR, c.baseR + (rawTarget - c.baseR) * overviewFactor);
+  };
 
-    if (!c.forced) {
-      if (c.x < targetR + 4 || c.x > width - targetR - 4 || c.y < targetR + 4 || c.y > height - targetR - 4) {
-        continue;
-      }
-      let clashes = false;
-      for (let j = 0; j < discs.length; j++) {
-        const d = discs[j];
-        const minDist = targetR + d.r + pad;
-        const dx = c.x - d.x;
-        const dy = c.y - d.y;
-        if (dx * dx + dy * dy < minDist * minDist) {
-          clashes = true;
-          break;
-        }
-      }
-      if (clashes) continue;
-      nonForcedCount++;
+  // Pass 1: forced nodes (hovered / selected) always reserve their disc first.
+  for (let i = 0; i < ordered.length; i++) {
+    const c = ordered[i];
+    if (!c.forced) continue;
+    const targetR = targetRadiusOf(c);
+    radii.set(c.id, targetR);
+    discs.push({ id: c.id, x: c.x, y: c.y, r: targetR });
+  }
+
+  // Pass 2: bounded, collision-checked promotion in rank order.
+  let nonForcedCount = 0;
+  for (let i = 0; i < ordered.length && nonForcedCount < limit; i++) {
+    const c = ordered[i];
+    if (c.forced) continue;
+    if (filterActive && !c.matched) continue;
+    if (hasMultiAlbum && c.weight < 2) continue;
+
+    const targetR = targetRadiusOf(c);
+    if (c.x < targetR + 4 || c.x > width - targetR - 4 || c.y < targetR + 4 || c.y > height - targetR - 4) {
+      continue;
     }
-
+    let clashes = false;
+    for (let j = 0; j < discs.length; j++) {
+      const d = discs[j];
+      const minDist = targetR + d.r + pad;
+      const dx = c.x - d.x;
+      const dy = c.y - d.y;
+      if (dx * dx + dy * dy < minDist * minDist) {
+        clashes = true;
+        break;
+      }
+    }
+    if (clashes) continue;
+    nonForcedCount++;
     radii.set(c.id, targetR);
     discs.push({ id: c.id, x: c.x, y: c.y, r: targetR });
   }

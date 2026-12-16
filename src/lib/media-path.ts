@@ -15,6 +15,16 @@ export function isMediaPath(path: string) {
     mediaType(path) !== null;
 }
 
-export function mediaUrl(path: string | null | undefined) {
-  return path && isMediaPath(path) ? `/api/media/${path}` : null;
+export const THUMBNAIL_WIDTHS = [96, 192, 320] as const;
+export type ThumbnailWidth = (typeof THUMBNAIL_WIDTHS)[number];
+
+export function parseThumbnailWidth(raw: string | null): ThumbnailWidth | null {
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return (THUMBNAIL_WIDTHS as readonly number[]).includes(parsed) ? (parsed as ThumbnailWidth) : null;
+}
+
+export function mediaUrl(path: string | null | undefined, width?: ThumbnailWidth) {
+  if (!path || !isMediaPath(path)) return null;
+  return width ? `/api/media/${path}?w=${width}` : `/api/media/${path}`;
 }

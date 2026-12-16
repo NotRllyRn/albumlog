@@ -61,7 +61,8 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
     &:hover { background: var(--paper-sunk); & .index-row-name { color: var(--accent); } }
   }
   & .index-row-face { width: 40px; height: 40px; overflow: hidden; border-radius: 50%; box-shadow: var(--shadow-sm); --mono-size: 0.95rem; }
-  & .index-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 1.15rem/1.2 var(--sans); transition: color 140ms; }
+  & .index-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  & .index-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 1.04rem/1.22 var(--sans); transition: color 140ms; }
   & .index-row-meta, & .index-row-count { text-align: right; font-size: 0.82rem; color: var(--ink-2); }
   & .index-row-count { font-weight: 600; color: var(--ink); }
   & .genre-list .index-row, & .genre-list .index-list-head { grid-template-columns: 14px minmax(0, 1fr) minmax(60px, 32%) 56px; }
@@ -261,15 +262,25 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
   & .graph-canvas:active { cursor: grabbing; }
   & .graph-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
   & .graph-status {
-    position: absolute; top: var(--graph-top-offset); left: 50%; translate: -50% 0; z-index: 5; padding: 6px 14px; border-radius: 999px;
-    background: var(--paper-raised); border: 1px solid var(--line); box-shadow: var(--shadow-sm); font-size: 0.8rem; font-weight: 600; color: var(--ink-2);
-    white-space: nowrap; max-width: calc(100% - 28px); overflow: hidden; text-overflow: ellipsis;
+    position: absolute; top: var(--graph-top-offset); left: 50%; translate: -50% 0; z-index: 6;
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px;
+    background: var(--paper-raised); border: 1px solid var(--line-strong); box-shadow: var(--shadow-sm);
+    font-size: 0.8rem; font-weight: 600; color: var(--ink-2);
+    white-space: nowrap; max-width: calc(100% - 28px);
+    & > span { overflow: hidden; text-overflow: ellipsis; }
+    &.is-empty, &.atlas-status-error { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--ink); }
+  }
+  & .atlas-status-action {
+    flex: none; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line-strong);
+    background: var(--paper-sunk); color: var(--ink); font-size: 0.72rem; font-weight: 700; cursor: pointer;
+    transition: border-color 140ms, color 140ms;
+    &:hover { border-color: var(--accent); color: var(--accent); }
   }
   & .graph-lost-pill {
     position: absolute; left: 50%; top: 50%; translate: -50% -50%; z-index: 6;
     display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 15px; border-radius: 999px;
     border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
-    background: color-mix(in srgb, var(--paper-raised) 94%, transparent); backdrop-filter: blur(12px);
+    background: var(--paper-raised);
     box-shadow: var(--shadow-md); color: var(--ink); font-size: 0.8rem; font-weight: 700; cursor: pointer;
     animation: fade-in 180ms ease;
     transition: border-color 140ms, background-color 140ms, transform 140ms;
@@ -278,11 +289,12 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
     &:active { transform: scale(0.97); }
   }
   & .graph-tooltip {
-    position: absolute; z-index: 6; translate: -50% calc(-100% - 16px); display: flex; flex-direction: column; gap: 1px;
-    max-width: 240px; padding: 7px 11px; border-radius: 10px; pointer-events: none; animation: fade-in 120ms ease;
+    position: absolute; z-index: 6; translate: -50% -100%; display: flex; flex-direction: column; gap: 1px;
+    max-width: 240px; padding: 7px 11px; border-radius: 10px; pointer-events: none; animation: fade-in 100ms ease;
     background: var(--ink); color: var(--paper); box-shadow: var(--shadow-md);
-    & strong { font: 600 1rem/1.2 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    & span { font-size: 0.7rem; font-weight: 600; opacity: 0.72; }
+    &.is-below { translate: -50% 0; }
+    & strong { font: 600 0.96rem/1.2 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    & span { font-size: 0.7rem; font-weight: 600; opacity: 0.78; white-space: nowrap; }
   }
   & .graph-legend {
     position: absolute; left: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5;
@@ -336,7 +348,7 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
   & .graph-zoom {
     display: flex; flex-direction: column; gap: 6px;
     & .icon-btn {
-      background: color-mix(in srgb, var(--paper-raised) 92%, transparent); backdrop-filter: blur(8px);
+      background: var(--paper-raised);
       box-shadow: var(--shadow-sm);
     }
   }
@@ -377,8 +389,8 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
 
   & .inspector {
     position: absolute; z-index: 10; top: var(--graph-top-offset); right: 12px; bottom: 12px; width: 360px; display: flex; flex-direction: column;
-    border-radius: 18px; border: 1px solid var(--line); background: color-mix(in srgb, var(--paper-raised) 96%, transparent);
-    backdrop-filter: blur(14px); box-shadow: var(--shadow-md); animation: slide-in 240ms var(--ease);
+    border-radius: 18px; border: 1px solid var(--line-strong); background: var(--paper-raised);
+    box-shadow: var(--shadow-md); animation: slide-in 200ms var(--ease);
   }
   & .graph-stage[data-inspecting] .graph-controls-br { right: 384px; }
   & .graph-stage[data-inspecting] .graph-legend { max-width: calc(100% - 540px); }
@@ -449,35 +461,33 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
     display: flex; align-items: center; gap: 10px; pointer-events: none;
     & > * { pointer-events: auto; }
     &:has(.vibe-pop) { z-index: 16; }
-    & .view-toggle {
-      background: color-mix(in srgb, var(--paper-raised) 88%, transparent);
-      backdrop-filter: blur(12px);
-    }
+    & .view-toggle { background: var(--paper-raised); }
   }
   & .atlas-bar-group { flex: none; }
   & .atlas-search { position: relative; flex: 1; min-width: 0; max-width: 520px; }
   & .atlas-search-input {
     height: 42px;
-    background: color-mix(in srgb, var(--paper-raised) 88%, transparent);
-    backdrop-filter: blur(12px);
+    background: var(--paper-raised);
     box-shadow: var(--shadow-sm);
   }
   & .atlas-meta-pill {
     margin-left: auto; display: inline-flex; align-items: center; gap: 6px; height: 38px; padding: 0 14px; border-radius: 999px;
-    border: 1px solid var(--line); background: color-mix(in srgb, var(--paper-raised) 88%, transparent); backdrop-filter: blur(12px);
+    border: 1px solid var(--line-strong); background: var(--paper-raised);
     box-shadow: var(--shadow-sm); font-size: 0.76rem; font-weight: 600; color: var(--ink-2); white-space: nowrap;
     & span:not(.dot) { color: var(--ink); font-weight: 700; }
   }
   & .atlas-caption {
     position: absolute; left: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5;
-    padding: 7px 13px; border-radius: 999px; border: 1px solid var(--line);
-    background: color-mix(in srgb, var(--paper-raised) 90%, transparent); backdrop-filter: blur(10px);
-    box-shadow: var(--shadow-sm); font-size: 0.75rem; font-weight: 600; color: var(--ink-2); pointer-events: none;
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 13px; border-radius: 999px; border: 1px solid var(--line-strong);
+    background: var(--paper-raised);
+    box-shadow: var(--shadow-sm); font-size: 0.74rem; font-weight: 600; color: var(--ink-2); pointer-events: none;
+    & strong { color: var(--ink); font-weight: 700; }
   }
   & .atlas-select {
-    height: 42px; padding: 0 30px 0 12px; border-radius: 10px;
+    height: 42px; padding: 0 28px 0 12px; border-radius: 10px;
     border: 1px solid var(--line-strong);
-    background: color-mix(in srgb, var(--paper-raised) 90%, transparent); backdrop-filter: blur(12px);
+    background: var(--paper-raised);
     box-shadow: var(--shadow-sm); color: var(--ink); font: 600 0.82rem/1 var(--sans);
     cursor: pointer; max-width: 210px;
     &:hover { border-color: var(--ink-3); }
@@ -485,10 +495,24 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
   & .atlas-sticky-toolbar {
     position: sticky; top: calc(var(--header-h) + 10px); z-index: 20;
     padding: 8px; margin: 14px -8px 0; border-radius: 14px;
-    border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
-    background: color-mix(in srgb, var(--paper) 84%, transparent); backdrop-filter: blur(14px) saturate(1.15);
+    border: 1px solid var(--line);
+    background: var(--paper); box-shadow: var(--shadow-sm);
   }
   & .atlas-toolbar-filters { flex-wrap: wrap; }
+  & .atlas-filter-selects { display: inline-flex; align-items: center; gap: 8px; }
+  & .atlas-subbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+    margin-top: 8px;
+    & .index-hint { margin: 0 2px; }
+  }
+  & .atlas-active-chip {
+    display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+    background: color-mix(in srgb, var(--accent) 10%, var(--paper-raised));
+    color: var(--ink); font-size: 0.74rem; font-weight: 600; cursor: pointer;
+    & svg { width: 13px; height: 13px; color: var(--accent); }
+    &:hover { border-color: var(--accent); }
+  }
   & .atlas-search-option {
     display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
     min-height: 42px; padding: 6px 10px; border-radius: 10px; cursor: pointer;
@@ -500,54 +524,50 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
   /* Artist Contact Sheet / Discography Shelf */
   & .artist-shelf-grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(238px, 1fr)); gap: 18px;
-    margin: 18px 0 0; padding: 0; list-style: none;
+    margin: 16px 0 0; padding: 0; list-style: none;
   }
   & .artist-shelf-card {
     width: 100%; height: 100%; display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 18px;
     border: 1px solid var(--line); background: var(--paper-raised); box-shadow: var(--shadow-sm); text-align: left;
-    transition: transform 220ms var(--ease), box-shadow 220ms var(--ease), border-color 180ms;
+    transition: transform 200ms var(--ease), box-shadow 200ms var(--ease), border-color 160ms;
     &:hover, &:focus-visible {
-      transform: translateY(-3px); border-color: var(--line-strong); box-shadow: var(--shadow-md);
-      & .artist-fan-sleeve.fan-0 { transform: translate(-6px, -4px) rotate(-6deg); }
-      & .artist-fan-sleeve.fan-1 { transform: translate(0, -6px) rotate(1deg); }
-      & .artist-fan-sleeve.fan-2 { transform: translate(6px, -4px) rotate(8deg); }
+      transform: translateY(-2px); border-color: var(--line-strong); box-shadow: var(--shadow-md);
+      & .artist-fan-sleeve.fan-0 { transform: translate(-3px, -3px) rotate(4deg); }
+      & .artist-fan-sleeve.fan-1 { transform: translate(-6px, -4px) rotate(-6deg); }
       & .artist-shelf-face { box-shadow: var(--shadow-lift), 0 0 0 2px var(--accent); }
       & .artist-shelf-name { color: var(--accent); }
     }
   }
   & .artist-shelf-visual {
-    position: relative; height: 108px; display: flex; align-items: center; justify-content: flex-end;
+    position: relative; height: 106px; display: flex; align-items: center; justify-content: flex-end;
     padding: 8px 10px; border-radius: 12px; overflow: hidden;
-    background:
-      radial-gradient(circle, color-mix(in srgb, var(--ink) 7%, transparent) 1px, transparent 1.2px) 0 0 / 16px 16px,
-      var(--paper-sunk);
+    background: var(--paper-sunk);
   }
   & .artist-shelf-face {
     position: absolute; left: 12px; top: 50%; translate: 0 -50%; z-index: 3;
-    width: 78px; height: 78px; overflow: hidden; border-radius: 50%;
+    width: 76px; height: 76px; overflow: hidden; border-radius: 50%;
     border: 2.5px solid var(--paper-raised); box-shadow: var(--shadow-sleeve);
-    --mono-size: 1.55rem; transition: box-shadow 220ms var(--ease);
+    --mono-size: 1.5rem; transition: box-shadow 200ms var(--ease);
   }
   & .artist-sleeve-fan {
-    position: relative; width: 118px; height: 86px; margin-right: 2px;
+    position: relative; width: 104px; height: 84px; margin-right: 2px;
   }
   & .artist-fan-sleeve {
-    position: absolute; right: 0; top: 5px; width: 76px; height: 76px; overflow: hidden; border-radius: 4px;
+    position: absolute; right: 0; top: 4px; width: 76px; height: 76px; overflow: hidden; border-radius: 4px;
     background: #17181b; box-shadow: var(--shadow-sleeve); --sleeve: 76px;
-    transition: transform 280ms var(--ease);
-    &.fan-0 { z-index: 3; right: 0; transform: rotate(2deg); }
-    &.fan-1 { z-index: 2; right: 20px; transform: rotate(-4deg) translateY(2px); opacity: 0.94; }
-    &.fan-2 { z-index: 1; right: 38px; transform: rotate(-9deg) translateY(4px); opacity: 0.84; }
+    transition: transform 240ms var(--ease);
+    &.fan-0 { z-index: 2; right: 0; transform: rotate(2deg); }
+    &.fan-1 { z-index: 1; right: 24px; transform: rotate(-5deg) translateY(2px); opacity: 0.92; }
   }
   & .artist-shelf-score {
     position: absolute; top: 8px; right: 8px; z-index: 4; padding: 2px 7px; border-radius: 999px;
-    background: color-mix(in srgb, var(--ink) 88%, transparent); color: var(--paper);
-    font-size: 0.7rem; font-weight: 700; box-shadow: var(--shadow-sm);
+    background: var(--ink); color: var(--paper);
+    font-size: 0.68rem; font-weight: 700; box-shadow: var(--shadow-sm);
   }
   & .artist-shelf-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   & .artist-shelf-name {
-    font: 700 1.06rem/1.2 var(--sans); color: var(--ink); transition: color 140ms;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+    font: 700 1.02rem/1.22 var(--sans); color: var(--ink); transition: color 140ms;
   }
   & .artist-shelf-meta { font-size: 0.76rem; color: var(--ink-3); }
   & .artist-shelf-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
@@ -558,25 +578,34 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
     border: 1px solid color-mix(in srgb, var(--tone, var(--accent)) 28%, var(--line));
     max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  & .atlas-load-more { display: flex; justify-content: center; margin-top: 24px; }
+  & .atlas-pagination {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    margin-top: 22px; padding: 12px 16px; border-radius: 14px;
+    border: 1px solid var(--line); background: var(--paper-raised); box-shadow: var(--shadow-sm);
+  }
+  & .atlas-pagination-range { margin: 0; font-size: 0.8rem; color: var(--ink-2); & strong { color: var(--ink); } }
+  & .atlas-pagination-controls { display: inline-flex; align-items: center; gap: 8px; }
+  & .atlas-page-btn { height: 36px; padding: 0 12px; font-size: 0.8rem; & svg { width: 15px; height: 15px; } }
+  & .atlas-pagination-status { min-width: 56px; text-align: center; font-size: 0.78rem; font-weight: 700; color: var(--ink-2); }
 
   /* Rich List Rows */
   & .atlas-row-btn { width: 100%; text-align: left; }
   & .atlas-genre-list .index-row, & .atlas-genre-list .index-list-head {
-    grid-template-columns: 14px minmax(0, 1fr) 92px 54px minmax(88px, 140px);
+    grid-template-columns: 14px minmax(0, 1fr) 64px 54px minmax(88px, 140px);
   }
   & .atlas-row-covers { display: inline-flex; align-items: center; }
   & .atlas-row-thumb {
     width: 28px; height: 28px; overflow: hidden; border-radius: 4px; background: #17181b;
     box-shadow: var(--shadow-sm), 0 0 0 1.5px var(--paper-raised); --sleeve: 28px;
-    &:not(:first-child) { margin-left: -8px; }
+    &:not(:first-child) { margin-left: -6px; }
   }
   & .atlas-genre-list .index-row-count {
     display: flex; align-items: center; justify-content: flex-end; gap: 8px;
   }
   & .inline-meter { flex: 1; min-width: 36px; }
   & .atlas-row-genre {
-    margin-left: 8px; font: 600 0.74rem var(--sans); color: var(--ink-3);
+    font: 600 0.73rem/1.2 var(--sans); color: var(--ink-3);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
 
   /* Slide-Over Genre & Artist Inspector Dossier */
@@ -585,14 +614,19 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
     margin: 0; padding: calc(var(--header-h) + 12px) 12px 12px; border: 0; background: transparent;
     color: var(--ink); overflow: hidden; overscroll-behavior: contain;
     &[open] { display: flex; justify-content: flex-end; align-items: stretch; }
-    &::backdrop { background: rgb(20 19 17 / 0.36); backdrop-filter: blur(4px); animation: fade-in 160ms ease; }
+    &::backdrop { background: rgb(20 19 17 / 0.42); animation: fade-in 140ms ease; }
   }
   & .atlas-drawer-sheet {
     position: relative; width: min(380px, 100%); height: 100%; display: flex; flex-direction: column;
-    border-radius: 18px; border: 1px solid var(--line);
-    background: color-mix(in srgb, var(--paper-raised) 97%, transparent);
-    backdrop-filter: blur(14px); box-shadow: var(--shadow-md); animation: slide-in 240ms var(--ease);
+    border-radius: 18px; border: 1px solid var(--line-strong);
+    background: var(--paper-raised);
+    box-shadow: var(--shadow-md); animation: slide-in 200ms var(--ease);
   }
+  & .inspector-title:focus { outline: none; }
+  & .inspector-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  & .inspector-error-box { align-items: flex-start; gap: 10px; }
+  & .atlas-retry-btn { height: 34px; padding: 0 12px; font-size: 0.78rem; & svg { width: 14px; height: 14px; } }
+  & .atlas-inline-more { width: 100%; height: 36px; margin-top: 6px; font-size: 0.78rem; }
   & .atlas-inspector-hero {
     display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 14px; align-items: center; padding-right: 40px;
   }
@@ -739,20 +773,25 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
 
 @media (max-width: 639px) {
   .public-theme {
-    & .index-toolbar { flex-wrap: wrap; }
+    & .index-toolbar { flex-wrap: wrap; gap: 8px; }
     & .index-toolbar .search-box { flex-basis: 100%; max-width: none; }
-    & .toolbar-actions { margin-left: 0; width: 100%; }
-    & .view-toggle { flex: 1; & .view-btn { flex: 1; justify-content: center; padding: 0 10px; } }
+    & .toolbar-actions { margin-left: 0; width: 100%; flex-direction: column; align-items: stretch; gap: 8px; }
+    & .atlas-filter-selects { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; }
+    & .view-toggle { width: 100%; & .view-btn { flex: 1; justify-content: center; padding: 0 10px; } }
     & .index-row, & .index-list-head { grid-template-columns: 36px minmax(0, 1fr) 44px 44px; gap: 10px; padding: 0 8px; }
     & .index-row-face { width: 36px; height: 36px; }
     & .genre-list .index-row, & .genre-list .index-list-head { grid-template-columns: 12px minmax(0, 1fr) 54px 40px; }
-    & .atlas-genre-list .index-row, & .atlas-genre-list .index-list-head { grid-template-columns: 12px minmax(0, 1fr) 44px 44px; }
+    & .atlas-genre-list .index-row, & .atlas-genre-list .index-list-head { grid-template-columns: 12px minmax(0, 1fr) 44px 48px; }
     & .atlas-row-covers, & .atlas-list-covers-col, & .inline-meter { display: none; }
-    & .artist-shelf-grid { grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 12px; }
-    & .artist-shelf-visual { height: 92px; }
-    & .artist-shelf-face { width: 62px; height: 62px; left: 10px; }
-    & .artist-fan-sleeve { width: 62px; height: 62px; --sleeve: 62px; }
-    & .atlas-select { flex: 1; max-width: none; min-width: 0; }
+    & .artist-shelf-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    & .artist-shelf-card { padding: 11px; gap: 10px; }
+    & .artist-shelf-visual { height: 86px; padding: 6px 8px; }
+    & .artist-shelf-face { width: 58px; height: 58px; left: 8px; }
+    & .artist-sleeve-fan { width: 62px; height: 62px; margin-right: 0; }
+    & .artist-fan-sleeve { width: 58px; height: 58px; top: 2px; --sleeve: 58px; }
+    & .atlas-select { width: 100%; max-width: none; min-width: 0; height: 40px; padding: 0 24px 0 10px; }
+    & .atlas-bar .atlas-select { flex: 1 1 100%; }
+    & .atlas-pagination { justify-content: center; }
     & .picker-strip { flex-direction: column; align-items: stretch; padding: 14px; gap: 14px; }
     & .picker-strip-controls { flex-direction: column; align-items: stretch; gap: 12px; }
     & .picker-strip-controls .focus-control { max-width: none; }
@@ -780,8 +819,17 @@ html:has(.atlas-drawer-dialog[open]) { overflow: hidden; }
 
 @media (pointer: coarse) {
   .public-theme {
-    & .view-btn, & .model-btn, & .legend-pill, & .links-pill, & .add-btn, & .model-match, & .release-pick, & .switch-row { min-height: 44px; }
+    & .view-btn, & .model-btn, & .legend-pill, & .links-pill, & .add-btn, & .model-match, & .release-pick, & .switch-row, & .atlas-page-btn { min-height: 44px; }
     & .graph-zoom .icon-btn { width: 44px; height: 44px; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .public-theme {
+    & .artist-shelf-card, & .artist-fan-sleeve, & .artist-shelf-face, & .inspector, & .atlas-drawer-sheet, & .graph-tooltip {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 }
 

@@ -137,4 +137,28 @@ describe("atlas-layout helpers", () => {
     // Should flip above 'a' instead of covering 'blocker' below.
     expect(placed!.y + placed!.h).toBeLessThan(300 - 18);
   });
+
+  it("keeps broad active filter matches bounded by landmark count and collision clearance", () => {
+    const denseMatches = Array.from({ length: 450 }, (_, i) => ({
+      id: `rock-${i}`,
+      x: 100 + (i % 30) * 34,
+      y: 100 + Math.floor(i / 30) * 45,
+      baseR: 3.2,
+      weight: 10 - (i % 8),
+      weightNorm: 0.7,
+      degree: 4,
+      matched: true,
+    }));
+
+    const result = selectAtlasLandmarks(denseMatches, {
+      variant: "artist",
+      overviewFactor: 1,
+      farOutScale: 1,
+      width: 1280,
+      height: 800,
+      filterActive: true,
+    });
+    expect(result.radii.size).toBeGreaterThan(0);
+    expect(result.radii.size).toBeLessThanOrEqual(26);
+  });
 });

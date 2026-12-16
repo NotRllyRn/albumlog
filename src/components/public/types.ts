@@ -1,7 +1,8 @@
 import type { getCatalogFacets, getPublicAlbum, getPublicCatalog } from "@/lib/public-catalog";
 import type {
   getListenTo, getPublicArtistDetail, getPublicArtists, getPublicArtistsAtlas,
-  getPublicGenreDetail, getPublicGenres, getPublicGenresAtlas,
+  getPublicArtistsBrowse, getPublicArtistsMap, getPublicGenreDetail, getPublicGenres,
+  getPublicGenresAtlas,
 } from "@/lib/public-discovery";
 import type { getSimilarAlbums } from "@/lib/similarity";
 import type { getNowPlaying, getRecap, getStats } from "@/lib/stats";
@@ -21,9 +22,19 @@ export type SimilarAlbumMatch = Json<NonNullable<Awaited<ReturnType<typeof getSi
 export type PublicArtist = Json<Awaited<ReturnType<typeof getPublicArtists>>>[number];
 export type PublicGenre = Json<Awaited<ReturnType<typeof getPublicGenres>>>[number];
 export type PublicGenresAtlas = Json<Awaited<ReturnType<typeof getPublicGenresAtlas>>>;
-export type AtlasGenre = PublicGenresAtlas["genres"][number];
+export type CompactGenreCover = { slug: string; title: string; coverPath: string | null; coverUrl: string | null };
+export type CompactGenreItem = Omit<PublicGenresAtlas["genres"][number], "covers"> & { covers: CompactGenreCover[] };
+export type CompactGenresAtlas = {
+  genres: CompactGenreItem[];
+  edges: [number, number, number, number][];
+  sprite: PublicGenresAtlas["sprite"];
+};
+export type AtlasGenre = CompactGenreItem;
 export type PublicGenreDetail = Json<NonNullable<Awaited<ReturnType<typeof getPublicGenreDetail>>>>;
 export type PublicArtistsAtlas = Json<Awaited<ReturnType<typeof getPublicArtistsAtlas>>>;
+export type PublicArtistsBrowse = Json<Awaited<ReturnType<typeof getPublicArtistsBrowse>>>;
+export type PublicArtistsMap = Json<Awaited<ReturnType<typeof getPublicArtistsMap>>>;
+export type BrowseArtist = PublicArtistsBrowse["artists"][number];
 export type AtlasArtist = PublicArtistsAtlas["artists"][number];
 export type PublicArtistDetail = Json<NonNullable<Awaited<ReturnType<typeof getPublicArtistDetail>>>>;
 export type QueueAlbum = Json<Awaited<ReturnType<typeof getListenTo>>>[number];

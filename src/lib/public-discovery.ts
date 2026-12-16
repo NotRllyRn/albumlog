@@ -566,7 +566,7 @@ export async function getPublicGenreDetail(slug: string) {
       .innerJoin(albums, and(eq(albumGenres.albumId, albums.id), publicAlbum))
       .where(eq(albumGenres.genreId, genreRow.id))
       .orderBy(desc(albums.favorite), sql`${albums.rating} desc nulls last`, desc(albums.listenCount), asc(albums.title))
-      .limit(24);
+      .limit(12);
     const topArtists = await tx.execute<{
       id: string;
       slug: string;
@@ -909,6 +909,178 @@ export async function getPublicArtistsAtlas() {
     allGenres,
     sprite: builtSprite.sprite,
   };
+}
+
+/**
+ * Compact browse-only payload for /artists Shelf & List: skips graph edge SQL,
+ * layout simulation, and sprite generation on initial page load, and deduplicates
+ * genre metadata via integer indices into `allGenres`.
+ */
+export async function getPublicArtistsBrowse() {
+  const { db } = getDatabase();
+  const aPublic = publicAlbumAlias("a");
+  return db.transaction(async (tx) => {
+    const artistRows = await tx.execute<{
+      id: string;
+      slug: string;
+      name: string;
+      image_path: string | null;
+      image_url: string | null;
+      album_count: number;
+      reviewed_count: number;
+      avg_rating: number | null;
+      earliest_year: number | null;
+      latest_year: number | null;
+      last_listened_at: string | null;
+    }>(sql`
+      select
+        ar.id,
+        ar.slug,
+        ar.name,
+        ar.image_path,
+        ar.image_url,
+        count(distinct a.id)::int as album_count,
+        count(distinct a.id) filter (where a.status = 'reviewed')::int as reviewed_count,
+        avg(a.rating)::double precision as avg_rating,
+        min(a.release_year)::int as earliest_year,
+        max(a.release_year)::int as latest_year,
+        max(a.last_listened_at)::text as last_listened_at
+      from ${artists} ar
+      join ${albumArtists} aa on aa.artist_id = ar.id
+      join ${albums} a on a.id = aa.album_id
+      where ${aPublic}
+      group by ar.id
+      order by album_count desc, ar.name asc, ar.id asc
+    `);
+    const coverRows = await tx.execute<{
+      artist_id: string;
+      slug: string;
+      title: string;
+      cover_path: string | null;
+      cover_url: string | null;
+    }>(sql`
+      select artist_id, slug, title, cover_path, cover_url
+      from (
+        select
+          aa.artist_id,
+          a.slug,
+          a.title,
+          a.cover_path,
+          a.cover_url,
+          row_number() over (
+            partition by aa.artist_id
+            order by (a.cover_path is not null or a.cover_url is not null) desc,
+              a.favorite desc,
+              a.rating desc nulls last,
+              a.release_year desc nulls last,
+              a.id asc
+          ) as rn
+        from ${albumArtists} aa
+        join ${albums} a on a.id = aa.album_id
+        where ${aPublic}
+      ) ranked
+      where rn <= 2
+      order by artist_id, rn
+    `);
+    const genreRows = await tx.execute<{
+      artist_id: string;
+      slug: string;
+      name: string;
+      color_token: string | null;
+      rn: number;
+    }>(sql`
+      select
+        aa.artist_id,
+        g.slug,
+        g.name,
+        g.color_token,
+        row_number() over (
+          partition by aa.artist_id
+          order by count(distinct a.id) desc, g.name asc, g.id asc
+        )::int as rn
+      from ${albumArtists} aa
+      join ${albums} a on a.id = aa.album_id
+      join ${albumGenres} ag on ag.album_id = a.id
+      join ${genres} g on g.id = ag.genre_id
+      where ${aPublic}
+      group by aa.artist_id, g.id
+      order by aa.artist_id, rn
+    `);
+
+    const coversByArtist = new Map<string, { slug: string; title: string; coverPath: string | null; coverUrl: string | null }[]>();
+    for (const row of coverRows.rows) {
+      const list = coversByArtist.get(row.artist_id) ?? [];
+      list.push({
+        slug: row.slug,
+        title: row.title,
+        coverPath: row.cover_path,
+        coverUrl: row.cover_url,
+      });
+      coversByArtist.set(row.artist_id, list);
+    }
+
+    const genreSlugsByArtist = new Map<string, string[]>();
+    const genreCounts = new Map<string, { slug: string; name: string; colorToken: string | null; artistCount: number }>();
+    for (const row of genreRows.rows) {
+      const slugs = genreSlugsByArtist.get(row.artist_id) ?? [];
+      slugs.push(row.slug);
+      genreSlugsByArtist.set(row.artist_id, slugs);
+      const entry = genreCounts.get(row.slug) ?? {
+        slug: row.slug,
+        name: row.name,
+        colorToken: row.color_token,
+        artistCount: 0,
+      };
+      entry.artistCount++;
+      genreCounts.set(row.slug, entry);
+    }
+
+    const allGenres = [...genreCounts.values()].sort((a, b) => b.artistCount - a.artistCount || a.name.localeCompare(b.name));
+    const genreIndexBySlug = new Map(allGenres.map((g, idx) => [g.slug, idx]));
+
+    const items = artistRows.rows.map((row) => ({
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      imagePath: row.image_path,
+      imageUrl: row.image_url,
+      albumCount: Number(row.album_count),
+      reviewedCount: Number(row.reviewed_count),
+      avgRating: row.avg_rating === null ? null : Math.round(Number(row.avg_rating) * 10) / 10,
+      earliestYear: row.earliest_year === null ? null : Number(row.earliest_year),
+      latestYear: row.latest_year === null ? null : Number(row.latest_year),
+      lastListenedAt: row.last_listened_at,
+      covers: coversByArtist.get(row.id) ?? [],
+      genreIndices: (genreSlugsByArtist.get(row.id) ?? [])
+        .map((s) => genreIndexBySlug.get(s))
+        .filter((idx): idx is number => idx !== undefined),
+    }));
+
+    return { artists: items, allGenres };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+/**
+ * Compact on-demand geometry + sprite payload for the /artists Sonic Map view.
+ * Uses integer node indices for edges instead of repeating UUID strings.
+ */
+export async function getPublicArtistsMap() {
+  const atlas = await getPublicArtistsAtlas();
+  const idToIndex = new Map(atlas.artists.map((a, i) => [a.id, i]));
+  const nodes = atlas.artists.map((a) => ({
+    id: a.id,
+    x: Math.round(a.x * 10) / 10,
+    y: Math.round(a.y * 10) / 10,
+    spriteIndex: a.spriteIndex,
+  }));
+  const edges: [number, number, number, number][] = [];
+  for (const e of atlas.edges) {
+    const s = idToIndex.get(e.source);
+    const t = idToIndex.get(e.target);
+    if (s === undefined || t === undefined) continue;
+    edges.push([s, t, Math.round(e.similarity * 1000) / 1000, e.shared]);
+  }
+  return { nodes, edges, sprite: atlas.sprite };
 }
 
 export async function getPublicArtistDetail(slug: string) {
