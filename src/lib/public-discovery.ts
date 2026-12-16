@@ -208,15 +208,17 @@ const atlasMemoryCache = globalThis as typeof globalThis & {
   albumlogDiscoveryInflight?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, Promise<unknown>>>;
 };
 
-async function readDiscoveryRevision(db: ReturnType<typeof getDatabase>["db"]): Promise<string> {
-  const { rows: [row] } = await db.execute<{ rev: string }>(sql`
+type DiscoveryDb = ReturnType<typeof getDatabase>["db"];
+
+async function readDiscoveryRevision(runner: Pick<DiscoveryDb, "execute">): Promise<string> {
+  const { rows: [row] } = await runner.execute<{ rev: string }>(sql`
     select
-      (select count(*)::text || ':' || coalesce(max(xmin::text::bigint)::text, '') from ${albums})
-      || '|' || (select count(*)::text || ':' || coalesce(max(xmin::text::bigint)::text, '') from ${artists})
-      || '|' || (select count(*)::text || ':' || coalesce(max(xmin::text::bigint)::text, '') from ${genres})
-      || '|' || (select count(*)::text from ${albumGenres})
-      || '|' || (select count(*)::text from ${albumArtists})
-      || '|' || (select count(*)::text from ${albumSimilarityEdges} where mode = 'hybrid' and include_hidden = false)
+      (select coalesce(md5(string_agg(id::text || ':' || xmin::text, ',' order by id)), '') from ${albums})
+      || '|' || (select coalesce(md5(string_agg(id::text || ':' || xmin::text, ',' order by id)), '') from ${artists})
+      || '|' || (select coalesce(md5(string_agg(id::text || ':' || xmin::text, ',' order by id)), '') from ${genres})
+      || '|' || (select count(*)::text || ':' || coalesce(sum(hashtext(album_id::text || ':' || genre_id::text))::text, '0') from ${albumGenres})
+      || '|' || (select count(*)::text || ':' || coalesce(sum(hashtext(album_id::text || ':' || artist_id::text))::text, '0') from ${albumArtists})
+      || '|' || (select count(*)::text || ':' || coalesce(sum(hashtext(source_album_id::text || ':' || target_album_id::text || ':' || round((score * 1000)::numeric)::text))::text, '0') from ${albumSimilarityEdges} where mode = 'hybrid' and include_hidden = false)
       || '|' || coalesce((select value::text from ${appSettings} where key = 'album_similarity_generation_v2'), '')
       as rev
   `);
@@ -224,9 +226,9 @@ async function readDiscoveryRevision(db: ReturnType<typeof getDatabase>["db"]): 
 }
 
 async function cachedDiscoveryResponse<T>(
-  db: ReturnType<typeof getDatabase>["db"],
+  db: DiscoveryDb,
   key: string,
-  loader: () => Promise<T>,
+  loader: () => Promise<{ revision: string; value: T }>,
 ): Promise<T> {
   const revision = await readDiscoveryRevision(db);
   const store = (atlasMemoryCache.albumlogDiscoveryResponses ??= new WeakMap()).get(db)
@@ -251,9 +253,10 @@ async function cachedDiscoveryResponse<T>(
   if (pending) return pending as Promise<T>;
 
   const task = (async () => {
-    const value = await loader();
-    store.set(key, { revision, value });
-    return value;
+    const computed = await loader();
+    // Store under the snapshot revision captured inside the loader's repeatable-read tx.
+    store.set(key, { revision: computed.revision, value: computed.value });
+    return computed.value;
   })();
   inflight.set(inflightKey, task);
   try {
@@ -400,9 +403,10 @@ export async function getPublicGenresAtlas() {
   return cachedDiscoveryResponse(db, "genres_atlas", () => computePublicGenresAtlas(db));
 }
 
-async function computePublicGenresAtlas(db: ReturnType<typeof getDatabase>["db"]) {
+async function computePublicGenresAtlas(db: DiscoveryDb) {
   const aPublic = publicAlbumAlias("a");
-  const { items, edges } = await db.transaction(async (tx) => {
+  const { snapshotRevision, items, edges } = await db.transaction(async (tx) => {
+    const snapshotRevision = await readDiscoveryRevision(tx);
     const genreRows = await tx.execute<{
       id: string;
       slug: string;
@@ -559,7 +563,7 @@ async function computePublicGenresAtlas(db: ReturnType<typeof getDatabase>["db"]
         similarity: Number(row.similarity),
       }));
 
-    return { items, edges };
+    return { snapshotRevision, items, edges };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 
   const nodeIds = items.map((item) => item.id);
@@ -582,12 +586,15 @@ async function computePublicGenresAtlas(db: ReturnType<typeof getDatabase>["db"]
   ]);
 
   return {
-    genres: items.map((item) => {
-      const [x, y] = positions[item.id] ?? [0, 0];
-      return { ...item, x, y, spriteIndex: builtSprite.slots.get(item.id) ?? null };
-    }),
-    edges,
-    sprite: builtSprite.sprite,
+    revision: snapshotRevision,
+    value: {
+      genres: items.map((item) => {
+        const [x, y] = positions[item.id] ?? [0, 0];
+        return { ...item, x, y, spriteIndex: builtSprite.slots.get(item.id) ?? null };
+      }),
+      edges,
+      sprite: builtSprite.sprite,
+    },
   };
 }
 
@@ -739,10 +746,15 @@ export async function getPublicGenreDetail(slug: string) {
 
 export async function getPublicArtistsAtlas() {
   const { db } = getDatabase();
+  return cachedDiscoveryResponse(db, "artists_atlas", () => computePublicArtistsAtlas(db));
+}
+
+async function computePublicArtistsAtlas(db: DiscoveryDb) {
   const aPublic = publicAlbumAlias("a");
   const a1Public = publicAlbumAlias("a1");
   const a2Public = publicAlbumAlias("a2");
-  const { items, edges, allGenres } = await db.transaction(async (tx) => {
+  const { snapshotRevision, items, edges, allGenres } = await db.transaction(async (tx) => {
+    const snapshotRevision = await readDiscoveryRevision(tx);
     const artistRows = await tx.execute<{
       id: string;
       slug: string;
@@ -939,7 +951,7 @@ export async function getPublicArtistsAtlas() {
         similarity: Number(row.similarity),
       }));
 
-    return { items, edges, allGenres };
+    return { snapshotRevision, items, edges, allGenres };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 
   const nodeIds = items.map((item) => item.id);
@@ -962,13 +974,16 @@ export async function getPublicArtistsAtlas() {
   ]);
 
   return {
-    artists: items.map((item) => {
-      const [x, y] = positions[item.id] ?? [0, 0];
-      return { ...item, x, y, spriteIndex: builtSprite.slots.get(item.id) ?? null };
-    }),
-    edges,
-    allGenres,
-    sprite: builtSprite.sprite,
+    revision: snapshotRevision,
+    value: {
+      artists: items.map((item) => {
+        const [x, y] = positions[item.id] ?? [0, 0];
+        return { ...item, x, y, spriteIndex: builtSprite.slots.get(item.id) ?? null };
+      }),
+      edges,
+      allGenres,
+      sprite: builtSprite.sprite,
+    },
   };
 }
 
@@ -982,9 +997,10 @@ export async function getPublicArtistsBrowse() {
   return cachedDiscoveryResponse(db, "artists_browse", () => computePublicArtistsBrowse(db));
 }
 
-async function computePublicArtistsBrowse(db: ReturnType<typeof getDatabase>["db"]) {
+async function computePublicArtistsBrowse(db: DiscoveryDb) {
   const aPublic = publicAlbumAlias("a");
   return db.transaction(async (tx) => {
+    const snapshotRevision = await readDiscoveryRevision(tx);
     const artistRows = await tx.execute<{
       id: string;
       slug: string;
@@ -1121,7 +1137,7 @@ async function computePublicArtistsBrowse(db: ReturnType<typeof getDatabase>["db
         .filter((idx): idx is number => idx !== undefined),
     }));
 
-    return { artists: items, allGenres };
+    return { revision: snapshotRevision, value: { artists: items, allGenres } };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
@@ -1132,7 +1148,8 @@ async function computePublicArtistsBrowse(db: ReturnType<typeof getDatabase>["db
 export async function getPublicArtistsMap() {
   const { db } = getDatabase();
   return cachedDiscoveryResponse(db, "artists_map", async () => {
-    const atlas = await getPublicArtistsAtlas();
+    const computed = await computePublicArtistsAtlas(db);
+    const atlas = computed.value;
     const idToIndex = new Map(atlas.artists.map((a, i) => [a.id, i]));
     const nodes = atlas.artists.map((a) => ({
       id: a.id,
@@ -1147,7 +1164,7 @@ export async function getPublicArtistsMap() {
       if (s === undefined || t === undefined) continue;
       edges.push([s, t, Math.round(e.similarity * 1000) / 1000, e.shared]);
     }
-    return { nodes, edges, sprite: atlas.sprite };
+    return { revision: computed.revision, value: { nodes, edges, sprite: atlas.sprite } };
   });
 }
 

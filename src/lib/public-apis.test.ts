@@ -18,7 +18,9 @@ import { GET as recap } from "@/app/api/recap/route";
 import { GET as stats } from "@/app/api/stats/route";
 import { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, albumSimilarityEdges, appSettings, artists, externalDiscoveryCache, genres, jobs, listenEvents, playbackState, tracks } from "@/db/schema";
-import { getPublicArtistsAtlas, getPublicGenresAtlas, popularityWeight } from "@/lib/public-discovery";
+import {
+  getPublicArtistsAtlas, getPublicArtistsBrowse, getPublicArtistsMap, getPublicGenresAtlas, popularityWeight,
+} from "@/lib/public-discovery";
 import { SpotifyError } from "@/lib/spotify";
 import { pollSpotifyPlayback } from "@/lib/tracker";
 
@@ -623,5 +625,61 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
     expect(aDetailTwoBody.relatedArtists[0].slug).toBe("artist-one");
     expect(aDetailTwoBody.relatedArtists[0].similarity).toBeCloseTo(0.62, 4);
     expect((await artistDetail(request("/artists/missing"), slugContext("missing"))).status).toBe(404);
+  });
+
+  it("invalidates discovery caches when an older-xmin hide transaction commits after a newer unrelated edit", async () => {
+    const [aSecret, aOther] = await db.insert(albums).values([
+      { slug: "mvcc-secret", title: "Secret Record", status: "reviewed", rating: 88, releaseYear: 2021 },
+      { slug: "mvcc-other", title: "Other Record", status: "reviewed", rating: 80, releaseYear: 2020 },
+    ]).returning();
+    const [arSecret, arOther] = await db.insert(artists).values([
+      { slug: "mvcc-artist-secret", name: "MVCC Secret Artist" },
+      { slug: "mvcc-artist-other", name: "MVCC Other Artist" },
+    ]).returning();
+    const [gSecret, gOther] = await db.insert(genres).values([
+      { slug: "mvcc-genre-secret", name: "MVCC Secret Genre" },
+      { slug: "mvcc-genre-other", name: "MVCC Other Genre" },
+    ]).returning();
+    await db.insert(albumArtists).values([
+      { albumId: aSecret.id, artistId: arSecret.id, position: 0 },
+      { albumId: aOther.id, artistId: arOther.id, position: 0 },
+    ]);
+    await db.insert(albumGenres).values([
+      { albumId: aSecret.id, genreId: gSecret.id },
+      { albumId: aOther.id, genreId: gOther.id },
+    ]);
+
+    // Begin tx1 (gets lower xid) and hide aSecret, but keep tx1 uncommitted.
+    const { pool } = getDatabase();
+    const client1 = await pool.connect();
+    try {
+      await client1.query("BEGIN");
+      await client1.query("UPDATE albums SET hidden = true WHERE id = $1", [aSecret.id]);
+
+      // Commit tx2 (higher xid) editing an unrelated album so max(xmin) advances past tx1.
+      await db.update(albums).set({ title: "Other Record Edited" }).where(eq(albums.id, aOther.id));
+
+      // Warm all three discovery caches while tx1 is still uncommitted (aSecret is still visible).
+      const beforeBrowse = await getPublicArtistsBrowse();
+      const beforeMap = await getPublicArtistsMap();
+      const beforeGenres = await getPublicGenresAtlas();
+      expect(beforeBrowse.artists.map((a) => a.slug)).toContain("mvcc-artist-secret");
+      expect(beforeMap.nodes.map((n) => n.id)).toContain(arSecret.id);
+      expect(beforeGenres.genres.map((g) => g.slug)).toContain("mvcc-genre-secret");
+
+      // Now commit tx1 (whose xmin is smaller than tx2's xmin!).
+      await client1.query("COMMIT");
+
+      // Caches MUST immediately invalidate and exclude all data tied exclusively to the hidden album.
+      const afterBrowse = await getPublicArtistsBrowse();
+      const afterMap = await getPublicArtistsMap();
+      const afterGenres = await getPublicGenresAtlas();
+      expect(afterBrowse.artists.map((a) => a.slug)).not.toContain("mvcc-artist-secret");
+      expect(afterMap.nodes.map((n) => n.id)).not.toContain(arSecret.id);
+      expect(afterGenres.genres.map((g) => g.slug)).not.toContain("mvcc-genre-secret");
+    } finally {
+      await client1.query("ROLLBACK").catch(() => undefined);
+      client1.release();
+    }
   });
 });

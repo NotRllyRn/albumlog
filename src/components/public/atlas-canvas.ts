@@ -574,32 +574,41 @@ export class AtlasCanvasEngine {
     this.requestDraw();
   }
 
-  private flyAnchor() {
-    if (this.width < 720) {
-      const topSafe = Math.min(this.topInset, this.height * 0.55);
-      const sheetHeight = Math.min(this.height * 0.58, Math.max(0, this.height - topSafe - 8));
-      const sheetTop = Math.max(topSafe + 32, this.height - sheetHeight);
+  private inspectorBounds() {
+    const viewW = typeof window !== "undefined" ? window.innerWidth : this.width;
+    const viewH = typeof window !== "undefined" ? window.innerHeight : this.height;
+    const isLandscapeSide = viewW < 720 && viewW >= 500 && viewH <= 480;
+    if (viewW >= 720 || isLandscapeSide) {
+      const topSafe = Math.min(this.topInset, this.height * 0.45);
+      const panelW = viewW >= 720 ? 372 : Math.min(300, this.width * 0.48) + 12;
       return {
-        cx: this.width / 2,
-        cy: (topSafe + sheetTop) / 2,
+        left: 8,
+        right: Math.max(96, this.width - panelW),
+        top: topSafe,
+        bottom: this.height - 8,
       };
     }
-    const topSafe = Math.min(this.topInset, this.height * 0.35);
+    const topSafe = Math.min(this.topInset, this.height * 0.45);
+    const sheetHeight = Math.min(this.height * 0.54, Math.max(0, this.height - topSafe - 8));
     return {
-      cx: Math.max(80, (this.width - 372) / 2),
-      cy: Math.max(topSafe + 24, (topSafe + this.height) / 2),
+      left: 8,
+      right: this.width - 8,
+      top: topSafe,
+      bottom: Math.max(topSafe + 36, this.height - sheetHeight - 8),
+    };
+  }
+
+  private flyAnchor() {
+    const box = this.inspectorBounds();
+    return {
+      cx: (box.left + box.right) / 2,
+      cy: (box.top + box.bottom) / 2,
     };
   }
 
   private isObscuredByInspector(x: number, y: number, r: number) {
-    if (this.width < 720) {
-      const topSafe = Math.min(this.topInset, this.height * 0.55);
-      const sheetHeight = Math.min(this.height * 0.58, Math.max(0, this.height - topSafe - 8));
-      const sheetTop = this.height - sheetHeight;
-      return x - r < 8 || x + r > this.width - 8 || y + r > sheetTop - 8 || y - r < topSafe;
-    }
-    const topSafe = Math.min(this.topInset, this.height * 0.35);
-    return x - r < 8 || x + r > this.width - 372 || y - r < topSafe || y + r > this.height - 8;
+    const box = this.inspectorBounds();
+    return x - r < box.left || x + r > box.right || y - r < box.top || y + r > box.bottom;
   }
 
   private ensureSelectedClearance(animate: boolean) {
