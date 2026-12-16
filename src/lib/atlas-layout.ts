@@ -45,6 +45,202 @@ export function atlasNodeRadius(
   return variant === "genre" ? 12 + curved * 48 : 9 + curved * 33;
 }
 
+/** Log-normalized catalog weight in [0, 1] where 1-album leaves map to 0 and top hub maps to 1. */
+export function atlasWeightNorm(weight: number, maxWeight: number) {
+  const w = Math.max(1, weight);
+  const max = Math.max(1, maxWeight);
+  if (max <= 1) return 1;
+  return Math.min(1, Math.max(0, Math.log(w) / Math.log(max)));
+}
+
+/**
+ * 1 at or zoomed out past fitted overview; smoothly decays to 0 by ~10x fitted zoom
+ * so cartographic landmark promotion hands off seamlessly into normal detail view.
+ */
+export function atlasOverviewFactor(viewK: number, fittedK: number) {
+  const safeFit = Math.max(1e-6, fittedK);
+  const ratio = viewK / safeFit;
+  if (ratio <= 1) return 1;
+  if (ratio >= 10) return 0;
+  return Math.max(0, Math.min(1, 1 - Math.log(ratio) / Math.log(10)));
+}
+
+export type AtlasLandmarkCandidate = {
+  id: string;
+  x: number;
+  y: number;
+  baseR: number;
+  weight: number;
+  weightNorm: number;
+  degree: number;
+  forced?: boolean;
+};
+
+export type AtlasDisc = {
+  id: string;
+  x: number;
+  y: number;
+  r: number;
+};
+
+export type AtlasBox = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
+/**
+ * Greedy screen-space landmark promotion: walks visible nodes in rank order
+ * (forced hover/selection first, then catalog weight desc -> degree desc -> id asc)
+ * and promotes non-overlapping top hubs to readable overview portraits/covers.
+ * Colliding runners-up remain at their quiet background size until zoom opens room.
+ */
+export function selectAtlasLandmarks(
+  candidates: readonly AtlasLandmarkCandidate[],
+  options: {
+    variant: AtlasVariant;
+    overviewFactor: number;
+    farOutScale: number;
+    width: number;
+    height: number;
+  },
+): { radii: Map<string, number>; discs: AtlasDisc[] } {
+  const radii = new Map<string, number>();
+  const discs: AtlasDisc[] = [];
+  const { variant, overviewFactor, farOutScale, width, height } = options;
+  if (overviewFactor <= 0.02 || !candidates.length || width <= 0 || height <= 0) {
+    return { radii, discs };
+  }
+
+  const ordered = [...candidates].sort((a, b) =>
+    Number(Boolean(b.forced)) - Number(Boolean(a.forced))
+    || b.weight - a.weight
+    || b.degree - a.degree
+    || a.id.localeCompare(b.id),
+  );
+
+  const hasMultiAlbum = ordered.some((c) => c.weight >= 2);
+  const baseLimit = width < 640
+    ? (variant === "genre" ? 9 : 8)
+    : width < 960
+      ? (variant === "genre" ? 15 : 14)
+      : (variant === "genre" ? 24 : 26);
+  // As the user zooms in (overviewFactor -> 0), allow more runners-up to promote cleanly.
+  const limit = Math.round(baseLimit + (1 - overviewFactor) * 28);
+  const pad = (width < 640 ? 7 : 10) * overviewFactor + 4;
+
+  let nonForcedCount = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const c = ordered[i];
+    if (!c.forced) {
+      if (nonForcedCount >= limit) break;
+      if (hasMultiAlbum && c.weight < 2) continue;
+    }
+
+    const rawTarget = variant === "genre"
+      ? (12 + c.weightNorm ** 1.25 * 11) * farOutScale
+      : (10.5 + c.weightNorm ** 1.3 * 9.5) * farOutScale;
+    const targetR = Math.max(c.baseR, c.baseR + (rawTarget - c.baseR) * overviewFactor);
+
+    if (!c.forced) {
+      if (c.x < targetR + 4 || c.x > width - targetR - 4 || c.y < targetR + 4 || c.y > height - targetR - 4) {
+        continue;
+      }
+      let clashes = false;
+      for (let j = 0; j < discs.length; j++) {
+        const d = discs[j];
+        const minDist = targetR + d.r + pad;
+        const dx = c.x - d.x;
+        const dy = c.y - d.y;
+        if (dx * dx + dy * dy < minDist * minDist) {
+          clashes = true;
+          break;
+        }
+      }
+      if (clashes) continue;
+      nonForcedCount++;
+    }
+
+    radii.set(c.id, targetR);
+    discs.push({ id: c.id, x: c.x, y: c.y, r: targetR });
+  }
+
+  return { radii, discs };
+}
+
+export function circleIntersectsBox(cx: number, cy: number, r: number, box: AtlasBox, pad = 0) {
+  const nearestX = Math.max(box.x, Math.min(cx, box.x + box.w));
+  const nearestY = Math.max(box.y, Math.min(cy, box.y + box.h));
+  const dx = cx - nearestX;
+  const dy = cy - nearestY;
+  const rr = r + pad;
+  return dx * dx + dy * dy < rr * rr;
+}
+
+/**
+ * Try 4 cardinal positions (below, above, right, left) around a node and pick the
+ * first in-bounds box that clears all placed labels and all other landmark discs.
+ */
+export function pickAtlasLabelPlacement(
+  node: { id: string; x: number; y: number; r: number },
+  size: { w: number; h: number },
+  bounds: { width: number; height: number },
+  placedBoxes: readonly AtlasBox[],
+  landmarkDiscs: readonly AtlasDisc[],
+  strong: boolean,
+): AtlasBox | null {
+  const gap = 5;
+  const { w, h } = size;
+  const clampX = (x: number) => Math.max(4, Math.min(bounds.width - w - 4, x));
+  const candidates: AtlasBox[] = [
+    { x: clampX(node.x - w / 2), y: node.y + node.r + gap, w, h },
+    { x: clampX(node.x - w / 2), y: node.y - node.r - gap - h, w, h },
+    { x: clampX(node.x + node.r + gap + 1), y: node.y - h / 2, w, h },
+    { x: clampX(node.x - node.r - gap - 1 - w), y: node.y - h / 2, w, h },
+  ];
+
+  const boxClashes = (box: AtlasBox) =>
+    placedBoxes.some(
+      (other) => box.x < other.x + other.w + 4 && box.x + box.w + 4 > other.x
+        && box.y < other.y + other.h + 3 && box.y + box.h + 3 > other.y,
+    );
+  const discHits = (box: AtlasBox) => {
+    let hits = 0;
+    for (let i = 0; i < landmarkDiscs.length; i++) {
+      const d = landmarkDiscs[i];
+      if (d.id === node.id) continue;
+      if (circleIntersectsBox(d.x, d.y, d.r, box, 3)) hits++;
+    }
+    return hits;
+  };
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (c.y < 4 || c.y + h > bounds.height - 4) continue;
+    if (boxClashes(c)) continue;
+    if (discHits(c) > 0) continue;
+    return c;
+  }
+
+  if (!strong) return null;
+
+  let best: AtlasBox | null = null;
+  let bestScore = Infinity;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = {
+      ...candidates[i],
+      y: Math.max(4, Math.min(bounds.height - h - 4, candidates[i].y)),
+    };
+    const score = discHits(c) * 10 + (boxClashes(c) ? 1 : 0);
+    if (score < bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+  return best;
+}
+
 /**
  * Push overlapping circles apart in world space using each node's actual visual
  * radius + padding so settled server layouts have clean separation and zero pileups.

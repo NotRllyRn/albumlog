@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  assignDeduplicatedGenreCovers, atlasNodeRadius, atlasNodeScore, defaultAtlasForces, relaxAtlasOverlaps,
+  assignDeduplicatedGenreCovers, atlasNodeRadius, atlasNodeScore, atlasOverviewFactor,
+  atlasWeightNorm, defaultAtlasForces, pickAtlasLabelPlacement, relaxAtlasOverlaps,
+  selectAtlasLandmarks,
 } from "@/lib/atlas-layout";
 
 describe("atlas-layout helpers", () => {
@@ -76,5 +78,63 @@ describe("atlas-layout helpers", () => {
     );
     expect(forcedOnly.get("a")![0].slug).toBe("only-one");
     expect(forcedOnly.get("b")![0].slug).toBe("only-one");
+  });
+
+  it("promotes top landmarks without screen-space overlap and lets runners-up emerge on zoom", () => {
+    expect(atlasWeightNorm(1, 15)).toBe(0);
+    expect(atlasWeightNorm(15, 15)).toBe(1);
+    expect(atlasWeightNorm(785, 785)).toBe(1);
+
+    expect(atlasOverviewFactor(0.018, 0.018)).toBe(1);
+    expect(atlasOverviewFactor(0.009, 0.018)).toBe(1);
+    expect(atlasOverviewFactor(0.18, 0.018)).toBe(0);
+    expect(atlasOverviewFactor(0.054, 0.018)).toBeGreaterThan(0.4);
+    expect(atlasOverviewFactor(0.054, 0.018)).toBeLessThan(0.6);
+
+    const candidates = [
+      { id: "top", x: 500, y: 400, baseR: 3.5, weight: 15, weightNorm: 1, degree: 5 },
+      { id: "crowded-2", x: 515, y: 405, baseR: 3.2, weight: 14, weightNorm: 0.97, degree: 4 },
+      { id: "far-3", x: 760, y: 400, baseR: 3.0, weight: 10, weightNorm: 0.85, degree: 3 },
+      { id: "leaf", x: 250, y: 250, baseR: 2.0, weight: 1, weightNorm: 0, degree: 1 },
+    ];
+
+    const overview = selectAtlasLandmarks(candidates, {
+      variant: "artist",
+      overviewFactor: 1,
+      farOutScale: 1,
+      width: 1200,
+      height: 900,
+    });
+    expect(overview.radii.get("top")).toBeGreaterThanOrEqual(18);
+    expect(overview.radii.has("crowded-2")).toBe(false); // collides with #1 at overview
+    expect(overview.radii.has("far-3")).toBe(true); // clear on screen -> promoted
+    expect(overview.radii.has("leaf")).toBe(false); // 1-album tail stays quiet
+
+    // After zooming in 4x, screen separation between top and crowded-2 quadruples -> both promote cleanly.
+    const zoomed = selectAtlasLandmarks(
+      candidates.map((c) => ({ ...c, x: 500 + (c.x - 500) * 4, y: 400 + (c.y - 400) * 4 })),
+      { variant: "artist", overviewFactor: 0.4, farOutScale: 1, width: 1200, height: 900 },
+    );
+    expect(zoomed.radii.has("top")).toBe(true);
+    expect(zoomed.radii.has("crowded-2")).toBe(true);
+  });
+
+  it("places labels across 4 cardinal positions to avoid covering other landmark portraits", () => {
+    const landmarkDiscs = [
+      { id: "a", x: 400, y: 300, r: 18 },
+      // Blocking portrait directly below 'a' where default below-label would land.
+      { id: "blocker", x: 400, y: 336, r: 16 },
+    ];
+    const placed = pickAtlasLabelPlacement(
+      { id: "a", x: 400, y: 300, r: 18 },
+      { w: 90, h: 17 },
+      { width: 1200, height: 900 },
+      [],
+      landmarkDiscs,
+      false,
+    );
+    expect(placed).not.toBeNull();
+    // Should flip above 'a' instead of covering 'blocker' below.
+    expect(placed!.y + placed!.h).toBeLessThan(300 - 18);
   });
 });

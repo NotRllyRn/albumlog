@@ -1,5 +1,7 @@
 import {
-  atlasNodeRadius, atlasNodeScore, defaultAtlasForces, type AtlasVariant,
+  atlasNodeRadius, atlasNodeScore, atlasOverviewFactor, atlasWeightNorm,
+  defaultAtlasForces, pickAtlasLabelPlacement, selectAtlasLandmarks,
+  type AtlasBox, type AtlasDisc, type AtlasLandmarkCandidate, type AtlasVariant,
 } from "@/lib/atlas-layout";
 import {
   createLayoutData, GraphLayout, hasGraphPosition, WARM_TICK_LIMIT, type GraphPositions,
@@ -52,8 +54,11 @@ type Node = AtlasNodeInput & {
   x: number;
   y: number;
   r: number;
+  weightNorm: number;
   degree: number;
   scale: number;
+  animR: number | null;
+  landmark: boolean;
   drawX: number;
   drawY: number;
   drawR: number;
@@ -68,7 +73,6 @@ type Edge = {
 };
 
 type View = { x: number; y: number; k: number };
-type Box = { x: number; y: number; w: number; h: number };
 
 type Palette = {
   dark: boolean;
@@ -157,6 +161,7 @@ export class AtlasCanvasEngine {
   private drawnNodes: Node[] = [];
   private layout: GraphLayout | null = null;
   private view: View = { x: 0, y: 0, k: 1 };
+  private fittedK = 0.02;
   private width = 0;
   private height = 0;
   private dpr = 1;
@@ -249,8 +254,11 @@ export class AtlasCanvasEngine {
         x: hasPos ? item.x! : 0,
         y: hasPos ? item.y! : 0,
         r: 18,
+        weightNorm: 0,
         degree: 0,
         scale: 1,
+        animR: null,
+        landmark: false,
         drawX: 0,
         drawY: 0,
         drawR: 0,
@@ -271,12 +279,15 @@ export class AtlasCanvasEngine {
 
     // Compute perceptual radii AFTER degrees are known so well-connected hubs stand out cleanly.
     let maxScore = 1;
+    let maxWeight = 1;
     for (const node of list) {
       const s = atlasNodeScore(node.weight, node.degree, this.variant);
       if (s > maxScore) maxScore = s;
+      if (node.weight > maxWeight) maxWeight = node.weight;
     }
     for (const node of list) {
       node.r = atlasNodeRadius(node.weight, maxScore, this.variant, node.degree);
+      node.weightNorm = atlasWeightNorm(node.weight, maxWeight);
     }
 
     this.nodes = map;
@@ -487,7 +498,15 @@ export class AtlasCanvasEngine {
       const ys = Float64Array.from(this.list, (n) => n.y).sort();
       const lo = Math.floor(this.list.length * 0.02);
       const hi = Math.min(this.list.length - 1, Math.ceil(this.list.length * 0.98));
-      const core = this.list.filter((n) => n.x >= xs[lo] && n.x <= xs[hi] && n.y >= ys[lo] && n.y <= ys[hi]);
+      const topHubIds = new Set(
+        [...this.list]
+          .sort((a, b) => b.weight - a.weight || b.degree - a.degree || a.id.localeCompare(b.id))
+          .slice(0, 10)
+          .map((n) => n.id),
+      );
+      const core = this.list.filter(
+        (n) => topHubIds.has(n.id) || (n.x >= xs[lo] && n.x <= xs[hi] && n.y >= ys[lo] && n.y <= ys[hi]),
+      );
       if (core.length > 20) framed = core;
     }
 
@@ -501,6 +520,7 @@ export class AtlasCanvasEngine {
     const spanX = Math.max(120, maxX - minX + 120);
     const spanY = Math.max(120, maxY - minY + 120);
     const k = clamp(Math.min(availW / spanX, availH / spanY), 0.0001, 2.0);
+    this.fittedK = k;
     const midX = (minX + maxX) / 2;
     const midY = (minY + maxY) / 2;
     const to: View = {
@@ -904,8 +924,12 @@ export class AtlasCanvasEngine {
 
     const focus = this.hovered ?? this.selected;
     const hasMatches = this.matches.size > 0;
+    const overview = atlasOverviewFactor(view.k, this.fittedK);
+    const farOutScale = this.fittedK > 0 ? clamp(view.k / (this.fittedK * 0.45), 0.12, 1) : 1;
     const radiusScale = view.k ** (this.variant === "genre" ? 0.50 : 0.52);
-    const baseMinR = this.variant === "genre" ? 4.0 : 3.2;
+    const baseMinR = this.variant === "genre"
+      ? 4.0 - 1.5 * overview
+      : 3.2 - 1.2 * overview;
     const minR = view.k < 0.02 ? Math.max(0.6, baseMinR * (view.k / 0.02)) : baseMinR;
 
     // Collect connected neighborhood of focused node first so neighbors get gentle scale & priority.
@@ -922,12 +946,15 @@ export class AtlasCanvasEngine {
     }
 
     const drawn: Node[] = [];
-    let inViewport = 0;
+    const restRadii = new Map<string, number>();
+    const landmarkCandidates: AtlasLandmarkCandidate[] = [];
+    const quietCap = this.variant === "genre" ? 4.4 : 3.5;
     let animatingScale = false;
     for (let i = 0; i < this.list.length; i++) {
       const node = this.list[i];
       const isSelected = node.id === this.selected;
       const isHovered = node.id === this.hovered;
+      const isMatch = this.matches.has(node.id);
       const isNear = !!focus && near.has(node.id);
       const targetScale = isHovered && isSelected ? 1.38
         : isHovered ? 1.34
@@ -946,19 +973,69 @@ export class AtlasCanvasEngine {
       const x = node.drawX = node.x * view.k + view.x;
       const y = node.drawY = node.y * view.k + view.y;
       const baseR = Math.max(minR, node.r * radiusScale);
-      const r = node.drawR = baseR * node.scale;
-      if (isNodeInViewport(x, y, r, width, height)) inViewport++;
-      const pad = Math.max(56, r + 18);
+      const restR = baseR + (Math.min(baseR, quietCap) - baseR) * overview;
+      const pad = Math.max(64, Math.max(baseR, 26) + 18);
       if (x >= -pad && x <= width + pad && y >= -pad && y <= height + pad) {
         drawn.push(node);
+        restRadii.set(node.id, restR);
+        if (overview > 0.02) {
+          landmarkCandidates.push({
+            id: node.id,
+            x,
+            y,
+            baseR,
+            weight: node.weight,
+            weightNorm: node.weightNorm,
+            degree: node.degree,
+            forced: isHovered || isSelected || isMatch,
+          });
+        }
+      } else {
+        node.landmark = false;
+        node.drawR = restR * node.scale;
+        node.animR = null;
       }
     }
 
-    // Paint smaller background nodes first, connected neighbors above them, and hovered/selected on very top.
+    const { radii: landmarkRadii } = selectAtlasLandmarks(landmarkCandidates, {
+      variant: this.variant,
+      overviewFactor: overview,
+      farOutScale,
+      width,
+      height,
+    });
+
+    let inViewport = 0;
+    const landmarkDiscs: AtlasDisc[] = [];
+    for (let i = 0; i < drawn.length; i++) {
+      const node = drawn[i];
+      const promotedR = landmarkRadii.get(node.id);
+      const isLandmark = promotedR !== undefined;
+      node.landmark = isLandmark;
+      const targetR = (promotedR ?? restRadii.get(node.id) ?? minR) * node.scale;
+      if (this.reduced || node.animR === null || Math.abs(node.animR - targetR) < 0.25) {
+        node.animR = targetR;
+      } else {
+        node.animR += (targetR - node.animR) * 0.28;
+        animatingScale = true;
+      }
+      node.drawR = node.animR;
+      if (isLandmark) {
+        landmarkDiscs.push({ id: node.id, x: node.drawX, y: node.drawY, r: node.drawR });
+      }
+      if (isNodeInViewport(node.drawX, node.drawY, node.drawR, width, height)) inViewport++;
+    }
+
+    // Paint quiet background dots first, promoted landmarks above them, then focus/selection on top.
     drawn.sort((a, b) => {
-      const aRank = a.id === this.hovered ? 4 : a.id === this.selected ? 3 : (focus && near.has(a.id)) ? 2 : this.matches.has(a.id) ? 1 : 0;
-      const bRank = b.id === this.hovered ? 4 : b.id === this.selected ? 3 : (focus && near.has(b.id)) ? 2 : this.matches.has(b.id) ? 1 : 0;
-      return aRank - bRank || a.drawR - b.drawR;
+      const rankOf = (n: Node) =>
+        n.id === this.hovered ? 5
+          : n.id === this.selected ? 4
+            : (focus && near.has(n.id)) ? 3
+              : this.matches.has(n.id) ? 2
+                : n.landmark ? 1
+                  : 0;
+      return rankOf(a) - rankOf(b) || a.drawR - b.drawR;
     });
     this.drawnNodes = drawn;
     this.updateViewportLost(this.list.length > 0 && inViewport === 0 && !this.tween);
@@ -967,8 +1044,8 @@ export class AtlasCanvasEngine {
     ctx.save();
     ctx.lineCap = "round";
     ctx.strokeStyle = palette.edge;
-    ctx.lineWidth = this.variant === "genre" ? 1.15 : 0.95;
-    ctx.globalAlpha = focus || hasMatches ? 0.14 : 0.36;
+    ctx.lineWidth = this.variant === "genre" ? 1.1 : 0.9;
+    ctx.globalAlpha = focus || hasMatches ? 0.14 : (0.34 - 0.14 * overview);
     ctx.beginPath();
     for (let i = 0; i < this.edges.length; i++) {
       const edge = this.edges[i];
@@ -1000,7 +1077,7 @@ export class AtlasCanvasEngine {
     // 3. Cap fallback/hi-res individual image URLs; sprite-backed nodes render instantly from the 1-request sheet.
     const spriteReady = Boolean(this.spriteSpec && this.spriteEntry?.state === "ready");
     const spriteLoading = Boolean(this.spriteSpec && this.spriteEntry?.state === "loading");
-    const minImgR = this.variant === "genre" ? 4.5 : 3.5;
+    const minImgR = 6.5;
     const activeImageUrls = new Set<string>();
     for (let i = drawn.length - 1; i >= 0 && activeImageUrls.size < maxFrameImages; i--) {
       const node = drawn[i];
@@ -1009,7 +1086,7 @@ export class AtlasCanvasEngine {
       // While the compact sprite sheet is loading or ready, only request individual full-res images
       // for nodes without a sprite slot or deeply zoomed-in focused/large nodes (r >= 46px).
       if (hasSpriteSlot && (spriteLoading || (spriteReady && node.drawR < 46))) continue;
-      const forceShow = node.id === this.hovered || node.id === this.selected || (focus && near.has(node.id)) || this.matches.has(node.id);
+      const forceShow = node.id === this.hovered || node.id === this.selected || (focus && near.has(node.id)) || this.matches.has(node.id) || node.landmark;
       if (forceShow || node.drawR >= minImgR) {
         activeImageUrls.add(node.imageUrl);
       }
@@ -1023,7 +1100,8 @@ export class AtlasCanvasEngine {
       const isMatch = this.matches.has(node.id);
       const isNear = !!focus && near.has(node.id);
       const dimmed = (focus && !isNear) || (hasMatches && !isMatch && !isSelected && !isHovered);
-      const alpha = dimmed ? 0.18 : 1;
+      const quietOverview = !dimmed && !isSelected && !isHovered && !isMatch && !isNear && !node.landmark && node.drawR < minImgR;
+      const alpha = dimmed ? 0.18 : quietOverview ? (1 - 0.28 * overview) : 1;
       if (this.variant === "genre") {
         this.drawGenreNode(ctx, node, palette, alpha, isSelected, isHovered, isMatch, isNear, activeImageUrls);
       } else {
@@ -1032,7 +1110,7 @@ export class AtlasCanvasEngine {
     }
 
     // 5. Labels
-    this.drawExternalLabels(ctx, drawn, palette, focus, near, hasMatches);
+    this.drawExternalLabels(ctx, drawn, palette, focus, near, hasMatches, overview, landmarkDiscs);
     if (animatingScale) this.needsDraw = true;
     return animatingScale;
   }
@@ -1062,19 +1140,28 @@ export class AtlasCanvasEngine {
       ctx.globalAlpha = alpha;
     }
 
-    const hiResImg = (hovered || selected || near || r >= 4.5)
+    const showArt = hovered || selected || matched || near || node.landmark || r >= 6.5;
+    const hiResImg = showArt
       ? this.getImage(node.imageUrl, activeImageUrls)
       : null;
-    const canSprite = !hiResImg && (hovered || selected || near || r >= 3.2)
+    const canSprite = !hiResImg && showArt
       && Boolean(this.spriteSpec && this.spriteEntry?.state === "ready" && node.spriteIndex != null && node.spriteIndex >= 0);
+
+    // Subtle paper knockout halo so promoted landmarks punch cleanly off dense starfields.
+    if (node.landmark || hovered || selected) {
+      ctx.beginPath();
+      ctx.arc(x, y, r + 2, 0, Math.PI * 2);
+      ctx.fillStyle = palette.paper;
+      ctx.fill();
+    }
 
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     if (hiResImg || canSprite) {
       ctx.save();
-      if (hovered || selected) {
-        ctx.shadowColor = palette.dark ? "rgb(0 0 0 / 0.55)" : "rgb(20 19 17 / 0.34)";
-        ctx.shadowBlur = hovered ? 18 : 12;
+      if (hovered || selected || node.landmark) {
+        ctx.shadowColor = palette.dark ? "rgb(0 0 0 / 0.55)" : "rgb(20 19 17 / 0.28)";
+        ctx.shadowBlur = hovered ? 18 : selected ? 12 : 8;
         ctx.shadowOffsetY = hovered ? 4 : 2;
       }
       ctx.fillStyle = palette.surface;
@@ -1088,6 +1175,9 @@ export class AtlasCanvasEngine {
       if (hiResImg) drawImageCover(ctx, hiResImg, x, y, r);
       else this.drawSpriteTile(ctx, node, x, y, r);
       ctx.restore();
+    } else if (!showArt) {
+      ctx.fillStyle = node.tone;
+      ctx.fill();
     } else {
       ctx.fillStyle = palette.surface;
       ctx.fill();
@@ -1100,13 +1190,15 @@ export class AtlasCanvasEngine {
     }
 
     // Crisp editorial tone ring framing the album cover
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.lineWidth = hovered ? 3.2 : selected ? 3.0 : matched ? 2.4 : clamp(r * 0.085, 1.3, 2.5);
-    ctx.strokeStyle = hovered || selected || matched
-      ? node.tone
-      : palette.dark ? `${node.tone}dd` : `${node.tone}cc`;
-    ctx.stroke();
+    if (showArt || hovered || selected || matched) {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.lineWidth = hovered ? 3.2 : selected ? 3.0 : matched ? 2.4 : node.landmark ? 2.2 : clamp(r * 0.085, 1.2, 2.5);
+      ctx.strokeStyle = hovered || selected || matched || node.landmark
+        ? node.tone
+        : palette.dark ? `${node.tone}dd` : `${node.tone}cc`;
+      ctx.stroke();
+    }
 
     // When zoomed very close on a giant genre hub without cover, show text inside
     if (!hiResImg && !canSprite && r >= 26) {
@@ -1145,18 +1237,27 @@ export class AtlasCanvasEngine {
       ctx.globalAlpha = alpha;
     }
 
-    const hiResImg = (hovered || selected || near || r >= 3.5)
+    const showArt = hovered || selected || matched || near || node.landmark || r >= 6.5;
+    const hiResImg = showArt
       ? this.getImage(node.imageUrl, activeImageUrls)
       : null;
-    const canSprite = !hiResImg && (hovered || selected || near || r >= 2.8)
+    const canSprite = !hiResImg && showArt
       && Boolean(this.spriteSpec && this.spriteEntry?.state === "ready" && node.spriteIndex != null && node.spriteIndex >= 0);
+
+    // Subtle paper knockout halo so promoted landmark portraits stand cleanly off background dots.
+    if (node.landmark || hovered || selected) {
+      ctx.beginPath();
+      ctx.arc(x, y, r + 2, 0, Math.PI * 2);
+      ctx.fillStyle = palette.paper;
+      ctx.fill();
+    }
 
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
-    if (hovered || selected) {
+    if (hovered || selected || node.landmark) {
       ctx.save();
-      ctx.shadowColor = palette.dark ? "rgb(0 0 0 / 0.55)" : "rgb(20 19 17 / 0.34)";
-      ctx.shadowBlur = hovered ? 18 : 12;
+      ctx.shadowColor = palette.dark ? "rgb(0 0 0 / 0.55)" : "rgb(20 19 17 / 0.28)";
+      ctx.shadowBlur = hovered ? 18 : selected ? 12 : 8;
       ctx.shadowOffsetY = hovered ? 4 : 2;
       ctx.fillStyle = palette.surface;
       ctx.fill();
@@ -1174,7 +1275,7 @@ export class AtlasCanvasEngine {
     } else {
       ctx.beginPath();
       ctx.arc(x, y, r, 0, Math.PI * 2);
-      ctx.fillStyle = `hsl(${node.hue} 36% ${palette.dark ? 32 : 42}%)`;
+      ctx.fillStyle = `hsl(${node.hue} 36% ${palette.dark ? 36 : 44}%)`;
       ctx.fill();
       if (r >= 11) {
         ctx.font = `700 ${clamp(r * 0.58, 8, 22)}px ${palette.sans}`;
@@ -1186,13 +1287,17 @@ export class AtlasCanvasEngine {
     }
 
     // Crisp rim
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.lineWidth = hovered ? 3.0 : selected ? 2.8 : matched ? 2.2 : clamp(r * 0.06, 1.1, 2.0);
-    ctx.strokeStyle = hovered || selected || matched
-      ? palette.accent
-      : palette.dark ? "rgb(255 255 255 / 0.24)" : "rgb(20 19 17 / 0.18)";
-    ctx.stroke();
+    if (showArt || hovered || selected || matched) {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.lineWidth = hovered ? 3.0 : selected ? 2.8 : matched ? 2.2 : node.landmark ? 1.8 : clamp(r * 0.06, 1.1, 2.0);
+      ctx.strokeStyle = hovered || selected || matched
+        ? palette.accent
+        : node.landmark
+          ? (palette.dark ? "rgb(255 255 255 / 0.38)" : "rgb(20 19 17 / 0.28)")
+          : (palette.dark ? "rgb(255 255 255 / 0.24)" : "rgb(20 19 17 / 0.18)");
+      ctx.stroke();
+    }
 
     ctx.restore();
   }
@@ -1204,6 +1309,8 @@ export class AtlasCanvasEngine {
     focus: string | null,
     near: Set<string>,
     hasMatches: boolean,
+    overview: number,
+    landmarkDiscs: readonly AtlasDisc[],
   ) {
     const candidates: { node: Node; priority: number }[] = [];
     for (let i = 0; i < drawn.length; i++) {
@@ -1212,22 +1319,25 @@ export class AtlasCanvasEngine {
       const isHovered = node.id === this.hovered;
       const isMatch = this.matches.has(node.id);
       const isNear = !!focus && near.has(node.id);
-      const visibleAtZoom = this.variant === "genre"
-        ? node.drawR >= 16 || this.view.k >= 0.42
-        : node.drawR >= 15 || this.view.k >= 0.55;
+      const visibleAtZoom = node.landmark || (this.variant === "genre"
+        ? node.drawR >= 14 || this.view.k >= 0.35
+        : node.drawR >= 13 || this.view.k >= 0.45);
       if (!isSelected && !isHovered && !isMatch && !isNear && !visibleAtZoom) continue;
-      const priority = isHovered ? 2e7 : isSelected ? 1e7 : isMatch ? 1e5 : isNear ? 1e4 + node.drawR * 10 : node.drawR * 100 + node.weight;
+      const priority = isHovered ? 2e7
+        : isSelected ? 1e7
+          : isMatch ? 1e5
+            : isNear ? 1e4 + node.drawR * 10
+              : node.landmark ? 2000 + node.weightNorm * 1000 + node.weight
+                : node.drawR * 100 + node.weight;
       candidates.push({ node, priority });
     }
     if (!candidates.length) return;
-    candidates.sort((a, b) => b.priority - a.priority);
+    candidates.sort((a, b) => b.priority - a.priority || a.node.id.localeCompare(b.node.id));
 
-    const placed: Box[] = [];
-    const limit = this.layout?.active ? 42 : 120;
-    const clashes = (box: Box) => placed.some(
-      (other) => box.x < other.x + other.w + 4 && box.x + box.w + 4 > other.x
-        && box.y < other.y + other.h + 3 && box.y + box.h + 3 > other.y,
-    );
+    const placed: AtlasBox[] = [];
+    const overviewLimit = this.width < 640 ? 6 : this.width < 960 ? 12 : 18;
+    const detailLimit = this.layout?.active ? 42 : 120;
+    const limit = Math.round(detailLimit + (overviewLimit - detailLimit) * overview);
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -1239,11 +1349,15 @@ export class AtlasCanvasEngine {
       const textW = strong ? ctx.measureText(text).width : (node.labelWidth ??= ctx.measureText(text).width);
       const w = Math.min(textW + 12, this.width - 12);
       const h = strong ? 20 : 17;
-      const x = clamp(node.drawX - w / 2, 4, this.width - w - 4);
-      const y = node.drawY + node.drawR + 5;
-      if (y + h > this.height - 4 || y < 4) continue;
-      const box = { x, y, w, h };
-      if (!strong && clashes(box)) continue;
+      const box = pickAtlasLabelPlacement(
+        { id: node.id, x: node.drawX, y: node.drawY, r: node.drawR },
+        { w, h },
+        { width: this.width, height: this.height },
+        placed,
+        landmarkDiscs,
+        strong,
+      );
+      if (!box) continue;
       placed.push(box);
 
       const dimmed = (focus && !near.has(node.id)) || (hasMatches && !this.matches.has(node.id) && !strong);
@@ -1251,7 +1365,7 @@ export class AtlasCanvasEngine {
       ctx.globalAlpha = dimmed ? 0.22 : 0.94;
       ctx.fillStyle = strong ? palette.ink : palette.surface;
       ctx.beginPath();
-      ctx.roundRect(x, y, w, h, 999);
+      ctx.roundRect(box.x, box.y, box.w, box.h, 999);
       ctx.fill();
       if (!strong) {
         ctx.strokeStyle = palette.line;
@@ -1259,7 +1373,7 @@ export class AtlasCanvasEngine {
         ctx.stroke();
       }
       ctx.fillStyle = strong ? palette.paper : palette.ink;
-      ctx.fillText(text, x + w / 2, y + h / 2 + 0.5, w - 10);
+      ctx.fillText(text, box.x + box.w / 2, box.y + box.h / 2 + 0.5, box.w - 10);
       ctx.restore();
     }
   }
