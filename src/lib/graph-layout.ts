@@ -12,7 +12,7 @@ export const DEFAULT_GRAPH_FORCES: GraphForces = {
   linkDistance: 600,
 };
 
-export const DEFAULT_HYBRID_MIN_SIMILARITY = 0.6;
+export const DEFAULT_HYBRID_MIN_SIMILARITY = 0.73;
 export const SETTLED_SPEED = 0.005;
 export const COLD_TICK_LIMIT = 4000;
 export const WARM_TICK_LIMIT = 1500;

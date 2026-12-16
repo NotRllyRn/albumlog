@@ -200,7 +200,7 @@ function publicAlbumAlias(aliasName: string) {
 }
 
 type StoredAtlasLayout = { revision: string; positions: GraphPositions };
-const ATLAS_LAYOUT_VERSION = "v2";
+const ATLAS_LAYOUT_VERSION = "v3";
 const atlasMemoryCache = globalThis as typeof globalThis & {
   albumlogAtlasLayouts?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, StoredAtlasLayout>>;
   albumlogAtlasInflight?: WeakMap<ReturnType<typeof getDatabase>["db"], Map<string, Promise<GraphPositions>>>;
@@ -811,7 +811,7 @@ export async function getPublicArtistsAtlas() {
         max(shared)::int as shared,
         max(similarity)::double precision as similarity
       from ranked
-      where (rn <= 3 and similarity >= 0.56) or rn = 1
+      where (rn <= 3 and similarity >= 0.73) or rn = 1
       group by least(a, b), greatest(a, b)
       order by similarity desc, source asc, target asc
     `);

@@ -313,7 +313,7 @@ export type AlbumGraph = Omit<Awaited<ReturnType<typeof getAlbumGraphData>>, "no
   nodes: (AlbumSummary & { x: number; y: number })[];
 };
 
-const layoutVersion = "2";
+const layoutVersion = "3";
 type GraphRevision = { revision: string; layoutRevision: string };
 async function readGraphRevision(db: GraphReader, includeHidden: boolean) {
   const { rows: [revision] } = await db.execute<GraphRevision>(sql`
