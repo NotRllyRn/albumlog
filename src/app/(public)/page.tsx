@@ -5,7 +5,7 @@ import { HomeHero } from "@/components/public/home-hero";
 import { toJson } from "@/components/public/types";
 import { catalogPageSize, emptyFilters, filtersFromParams, filtersToParams } from "@/lib/catalog-filters";
 import { hashVisitorToken, visitorCookie } from "@/lib/likes";
-import { getCatalogFacets, getPublicAlbum, getPublicCatalog, parseCatalogQuery } from "@/lib/public-catalog";
+import { getInitialCatalogFacets, getPublicAlbum, getPublicCatalog, parseCatalogQuery } from "@/lib/public-catalog";
 import { getHomeHeroStats } from "@/lib/stats";
 
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;
@@ -33,7 +33,7 @@ export default async function CatalogPage({ searchParams }: { searchParams: Sear
   const visitorHash = hashVisitorToken((await cookies()).get(visitorCookie)?.value);
   const [page, facets, album, stats] = await Promise.all([
     getPublicCatalog(query.data!),
-    getCatalogFacets(),
+    getInitialCatalogFacets(filters.artist, filters.genre),
     slug && slug.length <= 255 && !slug.includes("\0") ? getPublicAlbum(slug, visitorHash) : null,
     getHomeHeroStats(),
   ]);

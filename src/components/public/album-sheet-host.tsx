@@ -105,6 +105,7 @@ function AlbumSheetSession({ seed, onClose }: { seed: SheetSeed; onClose: () => 
           requestRef.current?.abort();
           setStack((prev) => prev.slice(0, -1));
           setCurrent({ album: backTarget.album, detail: backTarget.detail, error: null });
+          if (!backTarget.detail) fetchDetail(backTarget.album.slug);
         },
       }
     : undefined;

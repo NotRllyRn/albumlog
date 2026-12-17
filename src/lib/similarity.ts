@@ -350,14 +350,35 @@ export function compactAlbumGraph(graph: AlbumGraph): CompactAlbumGraph {
     const s = idToIndex.get(edge.source);
     const t = idToIndex.get(edge.target);
     if (s === undefined || t === undefined) continue;
-    edges.push([s, t, Math.round(edge.similarity * 1000) / 1000]);
+    // Floor at 4 decimals so an edge just below a threshold (e.g. 0.7299) never rounds up across the cutoff.
+    edges.push([s, t, Math.floor(edge.similarity * 10000) / 10000]);
   }
   return { nodes, edges, modelCoverage: graph.modelCoverage };
 }
 
+const compactGraphCache = globalThis as typeof globalThis & {
+  albumlogCompactGraphCache?: WeakMap<Database, Map<string, { fullBody: string; compactBody: string }>>;
+};
+
 export async function getCompactAlbumGraphJson(db: Database, options: GraphOptions = {}) {
-  const full = JSON.parse(await getAlbumGraphJson(db, options)) as AlbumGraph;
-  return JSON.stringify(compactAlbumGraph(full));
+  const fullBody = await getAlbumGraphJson(db, options);
+  const resolved = resolveGraphOptions(options);
+  const key = JSON.stringify([resolved.mode, resolved.k, resolved.minSimilarity, resolved.includeHidden]);
+  const caches = (compactGraphCache.albumlogCompactGraphCache ??= new WeakMap());
+  let cache = caches.get(db);
+  if (!cache) {
+    cache = new Map();
+    caches.set(db, cache);
+  }
+  const hit = cache.get(key);
+  if (hit && hit.fullBody === fullBody) return hit.compactBody;
+  const compactBody = JSON.stringify(compactAlbumGraph(JSON.parse(fullBody) as AlbumGraph));
+  if (cache.size >= 16) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
+  }
+  cache.set(key, { fullBody, compactBody });
+  return compactBody;
 }
 
 const layoutVersion = "3";

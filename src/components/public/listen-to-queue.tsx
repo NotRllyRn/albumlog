@@ -88,6 +88,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
   const request = useRef<AbortController | null>(null);
   const pageRequest = useRef<AbortController | null>(null);
   const searchRequest = useRef<AbortController | null>(null);
+  const activeQueryRef = useRef("");
   const levels = useMemo(() => popularityLevels(albums), [albums]);
 
   useEffect(() => () => {
@@ -101,9 +102,15 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
     const trimmed = searchText.trim();
     const nextQuery = [...trimmed].length >= 2 ? trimmed : "";
     if (nextQuery === activeQuery) return;
+    // Cancel any in-flight pagination immediately so stale pages can never merge into search results.
+    pageRequest.current?.abort();
     const timer = window.setTimeout(() => {
       searchRequest.current?.abort();
+      pageRequest.current?.abort();
+      pageRequest.current = null;
+      setLoadingMore(false);
       if (!nextQuery) {
+        activeQueryRef.current = "";
         setActiveQuery("");
         setSearching(false);
         setQueue({ albums: initialAlbums, total: initialTotal, page: 1, hasMore: initialAlbums.length < initialTotal });
@@ -117,6 +124,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
         .then((res) => (res.ok ? res.json() : Promise.reject(new Error())))
         .then((body: Json<Awaited<ReturnType<typeof getListenToPage>>>) => {
           if (controller.signal.aborted) return;
+          activeQueryRef.current = nextQuery;
           setActiveQuery(nextQuery);
           setQueue({ albums: body.albums, total: body.total, page: body.page, hasMore: body.hasMore });
         })
@@ -154,7 +162,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
       if (!response.ok) throw new Error();
       const body = await response.json() as Json<Awaited<ReturnType<typeof getRandomListenTo>>>;
       if (signal.aborted) return;
-      if (!activeQuery) {
+      if (!activeQueryRef.current) {
         setQueue((current) => ({
           ...current,
           total: body.totalQueued,
@@ -174,18 +182,19 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
   }
 
   async function loadMore() {
-    if (pageRequest.current || !hasMore) return;
+    if (pageRequest.current || !hasMore || searching) return;
+    const requestQuery = activeQuery;
     const controller = new AbortController();
     pageRequest.current = controller;
     const { signal } = controller;
     setLoadingMore(true);
     setPageError(false);
     try {
-      const qParam = activeQuery ? `&q=${encodeURIComponent(activeQuery)}` : "";
+      const qParam = requestQuery ? `&q=${encodeURIComponent(requestQuery)}` : "";
       const response = await fetch(`/api/listen-to?page=${page + 1}&limit=${PAGE_SIZE}${qParam}`, { cache: "no-store", signal });
       if (!response.ok) throw new Error();
       const body = await response.json() as Json<Awaited<ReturnType<typeof getListenToPage>>>;
-      if (signal.aborted) return;
+      if (signal.aborted || activeQueryRef.current !== requestQuery) return;
       setQueue((current) => {
         const merged = new Map(current.albums.map((album) => [album.id, album]));
         for (const album of body.albums) merged.set(album.id, album);
@@ -197,10 +206,12 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
         };
       });
     } catch {
-      if (!signal.aborted) setPageError(true);
+      if (!signal.aborted && activeQueryRef.current === requestQuery) setPageError(true);
     } finally {
-      pageRequest.current = null;
-      if (!signal.aborted) setLoadingMore(false);
+      if (pageRequest.current === controller) {
+        pageRequest.current = null;
+        setLoadingMore(false);
+      }
     }
   }
 
@@ -239,7 +250,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
           <div className="picker-strip-cta">
             <button type="button" className="btn-primary pick-btn" onClick={pickRandom} disabled={busy || !initialTotal}>
               {busy ? <LoaderCircle className="spin" aria-hidden="true" /> : <Dices aria-hidden="true" />}
-              {busy ? "Digging…" : pick ? "Spin again" : "Pick random"}
+              {busy ? "Digging…" : pick ? "Spin again" : activeQuery ? "Pick from all" : "Pick random"}
             </button>
             {error && <p className="picker-error" role="alert">{error}</p>}
           </div>
@@ -299,13 +310,13 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
                     <LoggedEditionLink
                       edition={album.loggedEdition}
                       onInspect={() => setSheetSeed({
-                        id: album.loggedEdition!.slug,
+                        id: "",
                         slug: album.loggedEdition!.slug,
                         title: album.loggedEdition!.title,
-                        status: "reviewed",
+                        status: "pending_review",
                         rating: null,
-                        coverPath: album.coverPath,
-                        coverUrl: album.coverUrl,
+                        coverPath: null,
+                        coverUrl: null,
                         artists: album.artists,
                       })}
                     />

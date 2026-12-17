@@ -210,6 +210,7 @@ export function SimilarityGraph({ initial, initialAlbumSlug = null }: {
     if (!initialAlbumSlug) return null;
     return initialUnpacked.nodes.find((n) => n.slug === initialAlbumSlug)?.id ?? null;
   });
+  const [syncedSlug, setSyncedSlug] = useState<string | null>(initialAlbumSlug);
   const [hover, setHover] = useState<HoverInfo>(null);
   const [hidden, setHidden] = useState<Set<NodeKind>>(() => new Set());
   const [minSimilarity, setMinSimilarity] = useState(DEFAULT_HYBRID_MIN_SIMILARITY);
@@ -232,6 +233,15 @@ export function SimilarityGraph({ initial, initialAlbumSlug = null }: {
   const failed = needsGraph && failedMode === mode;
   const loading = needsGraph && !failed;
   const albums = useMemo(() => new Map(data.nodes.map((node) => [node.id, node])), [data]);
+
+  // Sync same-page navigation to /graph?album=<slug> (e.g. clicking "On graph" from an in-context album sheet).
+  if (initialAlbumSlug !== syncedSlug) {
+    setSyncedSlug(initialAlbumSlug);
+    if (initialAlbumSlug) {
+      const targetNode = data.nodes.find((n) => n.slug === initialAlbumSlug);
+      if (targetNode) setSelectedId(targetNode.id);
+    }
+  }
   const releases = useMemo(() => {
     const found = new Map<string, { release: Release; anchor: string }>();
     for (const [anchor, discovery] of Object.entries(discoveries)) {
@@ -266,6 +276,12 @@ export function SimilarityGraph({ initial, initialAlbumSlug = null }: {
   useEffect(() => {
     if (currentGraph) setGraph(currentGraph, mode);
   }, [currentGraph, mode]);
+
+  useEffect(() => {
+    if (!initialAlbumSlug) return;
+    const match = data.nodes.find((n) => n.slug === initialAlbumSlug);
+    if (match) engine.current?.select(match.id, true);
+  }, [initialAlbumSlug, data.nodes]);
 
   useEffect(() => { engine.current?.invalidateTheme(); }, [theme]);
   useEffect(() => { engine.current?.setHidden(hidden); }, [hidden]);

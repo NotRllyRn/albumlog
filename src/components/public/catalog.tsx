@@ -71,19 +71,21 @@ function seedAlbumFromSimilar(match: SimilarAlbumMatch): CatalogAlbum {
   };
 }
 
-export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
+export function Catalog({ initialFilters, initialPage, facets: initialFacets, initialAlbum }: {
   initialFilters: CatalogFilters;
   initialPage: CatalogPage;
   facets: CatalogFacets;
   initialAlbum: AlbumDetailData | null;
 }) {
   const [filters, setFilters] = useState(initialFilters);
+  const [facets, setFacets] = useState(initialFacets);
+  const [facetsLoaded, setFacetsLoaded] = useState(false);
   const [searchText, setSearchText] = useState(initialFilters.q);
   const [data, setData] = useState(initialPage);
   const [loadedKey, setLoadedKey] = useState(() => filtersToParams(initialFilters).toString());
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(() => activeFilterCount(initialFilters) > 0);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [lifted, setLifted] = useState<{ index: number; picked: boolean } | null>(null);
   const [preview, setPreview] = useState<number | null>(null);
   const [open, setOpen] = useState<OpenAlbum | null>(
@@ -169,6 +171,21 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
     const search = params.size ? `?${params}` : "";
     if (search !== window.location.search) window.history.replaceState(window.history.state, "", `/${search}`);
   }, [key, open]);
+
+  useEffect(() => {
+    if (!drawerOpen || facetsLoaded) return;
+    const controller = new AbortController();
+    fetch("/api/catalog/facets?lean=1", { cache: "no-store", signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((loaded: CatalogFacets | null) => {
+        if (!controller.signal.aborted && loaded) {
+          setFacets(loaded);
+          setFacetsLoaded(true);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [drawerOpen, facetsLoaded]);
 
   useEffect(() => {
     const onMonth = (event: Event) => {
@@ -426,8 +443,22 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
   }, []);
 
   const filterLinks = {
-    onArtist: (slug: string) => { closeAlbumModal(true); update({ ...drawerDefaults, q: "", artist: [slug] }); },
-    onGenre: (slug: string) => { closeAlbumModal(true); update({ ...drawerDefaults, q: "", genre: [slug] }); },
+    onArtist: (slug: string) => {
+      const match = openRef.current?.album.artists.find((a) => a.slug === slug);
+      if (match) {
+        setFacets((prev) => prev.artists.some((a) => a.slug === slug) ? prev : { ...prev, artists: [...prev.artists, { slug: match.slug, name: match.name }] });
+      }
+      closeAlbumModal(true);
+      update({ ...drawerDefaults, q: "", artist: [slug] });
+    },
+    onGenre: (slug: string) => {
+      const match = openRef.current?.album.genres.find((g) => g.slug === slug);
+      if (match) {
+        setFacets((prev) => prev.genres.some((g) => g.slug === slug) ? prev : { ...prev, genres: [...prev.genres, { slug: match.slug, name: match.name }] });
+      }
+      closeAlbumModal(true);
+      update({ ...drawerDefaults, q: "", genre: [slug] });
+    },
   };
   const openIndex = open ? albums.findIndex(({ id }) => id === open.album.id) : -1;
   const nav = {
@@ -603,6 +634,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
           back={back}
           onSelectAlbum={openSimilarAlbum}
           onClose={() => closeAlbumModal(false)}
+          onNavigate={() => closeAlbumModal(true)}
           returnFocus={() => sleeveButton(open.returnSlug)}
         />
       )}

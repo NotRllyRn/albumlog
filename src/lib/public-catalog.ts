@@ -219,3 +219,24 @@ export function getCatalogFacets() {
     };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
+
+/** Lean SSR facets: only resolves currently active chip labels; full option lists load on-demand when Filters opens. */
+export function getInitialCatalogFacets(selectedArtists: string[], selectedGenres: string[]) {
+  const { db } = getDatabase();
+  return db.transaction(async (tx) => {
+    const [artistRows, genreRows, releaseTypes] = await Promise.all([
+      selectedArtists.length
+        ? tx.select({ slug: artists.slug, name: artists.name }).from(artists).where(inArray(artists.slug, selectedArtists))
+        : Promise.resolve([]),
+      selectedGenres.length
+        ? tx.select({ slug: genres.slug, name: genres.name }).from(genres).where(inArray(genres.slug, selectedGenres))
+        : Promise.resolve([]),
+      tx.selectDistinct({ releaseType: albums.releaseType }).from(albums).where(publicAlbum).orderBy(asc(albums.releaseType)),
+    ]);
+    return {
+      artists: artistRows,
+      genres: genreRows,
+      releaseTypes: releaseTypes.map((row) => row.releaseType),
+    };
+  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}

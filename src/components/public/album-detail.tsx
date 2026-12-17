@@ -400,7 +400,7 @@ function FilterLink({ slug, kind, onPick, children, className }: {
   return <Link className={className} href={`/?${kind}=${encodeURIComponent(slug)}`}>{children}</Link>;
 }
 
-export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onClose, onSelectAlbum }: {
+export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onClose, onNavigate, onSelectAlbum }: {
   album: CatalogAlbum;
   detail: AlbumDetailData | null;
   titleId: string;
@@ -408,6 +408,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
   nav?: { prev?: () => void; next?: () => void };
   back?: { label: string; onClick: () => void };
   onClose?: () => void;
+  onNavigate?: () => void;
   onSelectAlbum?: (album: SimilarAlbumMatch) => void;
 }) {
   const rating = formatRating(album.rating);
@@ -432,7 +433,8 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
   const pointerArmedRef = useRef(true);
   const armOriginRef = useRef<{ x: number; y: number } | null>(null);
 
-  const showSimilar = Boolean(onClose || onSelectAlbum);
+  const hasAlbumUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(album.id);
+  const showSimilar = Boolean((onClose || onSelectAlbum) && hasAlbumUuid);
   const [similarRetry, setSimilarRetry] = useState(0);
   const [similarState, setSimilarState] = useState<{
     albumId: string;
@@ -739,7 +741,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
                 </a>
               )}
               {album.status !== "in_progress" && (
-                <Link className="btn-secondary" href={`/graph?album=${encodeURIComponent(album.slug)}`} onClick={onClose}>
+                <Link className="btn-secondary" href={`/graph?album=${encodeURIComponent(album.slug)}`} onClick={onNavigate ?? onClose}>
                   <Compass aria-hidden="true" /> On graph
                 </Link>
               )}

@@ -11,11 +11,12 @@ const focusable = 'a[href], button:not([disabled]), input:not([disabled]), selec
  * Native modal <dialog>: the top layer makes the page inert. On top of that we trap Tab inside,
  * close on Escape, and send focus back to the sleeve that opened it.
  */
-export function AlbumDialog({ album, detail, error, onClose, returnFocus, links, nav, back, onSelectAlbum }: {
+export function AlbumDialog({ album, detail, error, onClose, onNavigate, returnFocus, links, nav, back, onSelectAlbum }: {
   album: CatalogAlbum;
   detail: AlbumDetailData | null;
   error: string | null;
   onClose: () => void;
+  onNavigate?: () => void;
   returnFocus: () => HTMLElement | null;
   links: DetailLinks;
   nav: { prev?: () => void; next?: () => void };
@@ -94,7 +95,7 @@ export function AlbumDialog({ album, detail, error, onClose, returnFocus, links,
       ) : (
         <AlbumDetail
           album={album} detail={detail} titleId="album-dialog-title"
-          links={links} nav={nav} back={back} onClose={onClose} onSelectAlbum={onSelectAlbum}
+          links={links} nav={nav} back={back} onClose={onClose} onNavigate={onNavigate} onSelectAlbum={onSelectAlbum}
         />
       )}
     </dialog>

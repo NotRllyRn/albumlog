@@ -1,4 +1,4 @@
-import type { getCatalogFacets, getPublicAlbum, getPublicCatalog } from "@/lib/public-catalog";
+import type { getPublicAlbum, getPublicCatalog } from "@/lib/public-catalog";
 import type {
   getListenTo, getPublicArtistDetail, getPublicArtists, getPublicArtistsAtlas,
   getPublicArtistsBrowse, getPublicArtistsMap, getPublicGenreDetail, getPublicGenres,
@@ -15,7 +15,11 @@ export type Json<T> = T extends Date ? string
 
 export type CatalogPage = Json<Awaited<ReturnType<typeof getPublicCatalog>>>;
 export type CatalogAlbum = CatalogPage["albums"][number];
-export type CatalogFacets = Json<Awaited<ReturnType<typeof getCatalogFacets>>>;
+export type CatalogFacets = {
+  artists: { slug: string; name: string }[];
+  genres: { slug: string; name: string }[];
+  releaseTypes: string[];
+};
 export type AlbumDetailData = Json<NonNullable<Awaited<ReturnType<typeof getPublicAlbum>>>>;
 export type SimilarAlbumMatch = Json<NonNullable<Awaited<ReturnType<typeof getSimilarAlbums>>>>[number];
 
