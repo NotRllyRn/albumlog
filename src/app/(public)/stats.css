@@ -305,8 +305,8 @@
     & .home-hero .np-sub { font-size: 0.76rem; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     & .home-hero .np-progress { margin-top: 6px; }
     & .home-hero .np-times { margin-top: 3px; font-size: 0.64rem; }
-    & .home-hero .np-actions { margin-top: 6px; gap: 6px; flex-wrap: nowrap; }
-    & .home-hero .np-actions > :is(.btn-primary, .btn-secondary) { flex: 0 1 auto; height: 30px; min-height: 30px; padding: 0 10px; font-size: 0.74rem; }
+    & .home-hero .np-actions { margin-top: 6px; gap: 5px; flex-wrap: wrap; }
+    & .home-hero .np-actions > :is(.btn-primary, .btn-secondary) { flex: 0 0 auto; height: 29px; min-height: 29px; padding: 0 9px; gap: 4px; font-size: 0.72rem; white-space: nowrap; }
     & .home-hero .np-tune-note { margin-top: 4px; }
     & .np-pill { padding: 0 12px; height: 36px; }
     & .np-pill-track { display: none; }

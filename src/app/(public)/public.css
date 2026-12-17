@@ -1021,9 +1021,9 @@ html.has-dialog { overflow: hidden; }
     & .search-box { flex-basis: 100%; }
     & .search-input { height: 36px; font-size: 0.84rem; }
     & .search-kbd { display: none; }
-    & .toolbar > .ctrl-btn, & .sort-wrap { flex: 1 1 auto; min-width: 0; }
-    & .toolbar > .sort-wrap { flex: 1.3 1 0; }
-    & .toolbar .ctrl-btn { justify-content: center; height: 34px; min-height: 34px; padding: 0 10px; font-size: 0.78rem; gap: 5px; }
+    & .toolbar > .ctrl-btn { flex: 0 0 auto; }
+    & .toolbar > .sort-wrap { flex: 1 1 0; min-width: 0; }
+    & .toolbar .ctrl-btn { justify-content: center; height: 34px; min-height: 34px; padding: 0 11px; font-size: 0.78rem; gap: 5px; }
     & .sort-select { width: 100%; padding-right: 26px; text-overflow: ellipsis; }
     & .quick-shelf { margin-top: 6px; gap: 5px; }
     & .shelf-pill { height: 27px; padding: 0 10px; font-size: 0.74rem; }
