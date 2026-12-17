@@ -30,8 +30,8 @@ type IndexedArtist = BrowseArtist & {
 };
 
 const views = [
-  { value: "wall" as const, label: "Shelf", icon: <LayoutGrid aria-hidden="true" /> },
   { value: "map" as const, label: "Sonic Map", icon: <Orbit aria-hidden="true" /> },
+  { value: "wall" as const, label: "Shelf", icon: <LayoutGrid aria-hidden="true" /> },
   { value: "list" as const, label: "List", icon: <List aria-hidden="true" /> },
 ];
 
@@ -360,11 +360,13 @@ function ArtistInspector({
 
 export function ArtistsIndex({
   browse,
+  initialMap = null,
   initialSlug = null,
   initialGenre = null,
-  initialView = "wall",
+  initialView = "map",
 }: {
   browse: PublicArtistsBrowse;
+  initialMap?: PublicArtistsMap | null;
   initialSlug?: string | null;
   initialGenre?: string | null;
   initialView?: View;
@@ -417,11 +419,11 @@ export function ArtistsIndex({
   const [page, setPage] = useState(1);
   const [barInset, setBarInset] = useState(72);
 
-  // Lazy-loaded map geometry & sprite sheet (zero cost on Shelf/List landing!).
+  // Seeded from SSR when landing on Sonic Map; lazy-loaded on demand when arriving via Shelf/List.
   const [mapState, setMapState] = useState<{
     status: "idle" | "loading" | "ready" | "error";
     data: PublicArtistsMap | null;
-  }>({ status: "idle", data: null });
+  }>(() => (initialMap ? { status: "ready", data: initialMap } : { status: "idle", data: null }));
   const [mapRetryNonce, setMapRetryNonce] = useState(0);
 
   if (prevInitialSlug !== initialSlug) {
