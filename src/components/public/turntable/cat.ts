@@ -1,11 +1,14 @@
 import * as THREE from "three";
+import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
 import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { group, texture } from "./shapes";
 
 export async function loadTabby(signal: AbortSignal) {
-  const response = await fetch("/models/tabby-cat.glb", { signal });
+  const response = await fetch("/models/tabby-cat.glb?v=2", { signal });
   if (!response.ok) throw new Error("Could not load tabby model");
-  return new GLTFLoader().parseAsync(await response.arrayBuffer(), "");
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  return loader.parseAsync(await response.arrayBuffer(), "");
 }
 
 export type CatClip = "walk_in" | "look_up" | "crouch" | "leap_up" | "land_settle" | "sleep" | "startle_and_bolt";
