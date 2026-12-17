@@ -100,8 +100,8 @@ export function NowPlaying3D({ checked, trackKey, cover, fallback, playing = fal
         onClick={() => setRoomState((s) => (s === "ready" ? "idle" : "loading"))}
         title={roomState === "ready" ? "Switch back to sleeve view" : "Load interactive 3D listening room"}
       >
-        {roomState === "ready" ? <Disc3 size={13} aria-hidden="true" /> : <Box size={13} aria-hidden="true" />}
-        <span>{roomState === "loading" ? "Loading 3D…" : roomState === "ready" ? "Sleeve view" : roomState === "failed" ? "3D unavailable" : "3D room"}</span>
+        {roomState === "ready" ? <Disc3 size={12} aria-hidden="true" /> : <Box size={12} aria-hidden="true" />}
+        <span>{roomState === "loading" ? "Loading…" : roomState === "ready" ? "Sleeve" : roomState === "failed" ? "2D" : "3D"}</span>
       </button>
     </div>
   );

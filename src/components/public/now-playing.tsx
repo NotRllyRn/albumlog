@@ -45,7 +45,7 @@ function trackProgress(track: Track | null, updatedAt: string | null, receivedAt
   return { position, duration: track.durationMs, ratio: position / track.durationMs };
 }
 
-function TuneIn({ track }: { track: Track }) {
+function TuneIn({ track, recapAction }: { track: Track; recapAction?: ReactNode }) {
   const owner = useId();
   const controller = useSiteAudio();
   const audio = useSiteAudioSnapshot();
@@ -65,15 +65,16 @@ function TuneIn({ track }: { track: Track }) {
             onClick={() => playing ? controller.pause(owner) : controller.play(owner, { id: preview, url: preview })}
           >
             {playing ? <Pause aria-hidden="true" /> : tuned ? <Play aria-hidden="true" /> : <Headphones aria-hidden="true" />}
-            {playing ? "Pause preview" : tuned ? "Play preview" : "Tune in"}
+            {playing ? "Pause" : tuned ? "Play" : "Tune in"}
           </button>
         )}
         {openUrl && (
           <a className="btn-secondary" href={openUrl} target="_blank" rel="noopener noreferrer">
-            Open in Spotify <ArrowUpRight aria-hidden="true" />
+            Spotify <ArrowUpRight aria-hidden="true" />
           </a>
         )}
-        {track.albumSlug && <Link className="text-btn np-notes" href={`/?album=${encodeURIComponent(track.albumSlug)}`}>Album notes</Link>}
+        {track.albumSlug && <Link className="text-btn np-notes" href={`/?album=${encodeURIComponent(track.albumSlug)}`}>Notes</Link>}
+        {recapAction && <span className="hh-mobile-recap">{recapAction}</span>}
       </div>
       <p className="np-tune-note" role="status">
         {failed ? "The preview couldn’t play." : tuned ? "30-second preview" : null}
@@ -86,7 +87,7 @@ function TuneIn({ track }: { track: Track }) {
  * The home hero's left and center columns: the WebGL listening room, then what is spinning now,
  * or the last record that spun when Spotify is quiet. `aside` fills the free space beside it.
  */
-export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun; stats: ReactNode; aside: ReactNode }) {
+export function NowPlayingHero({ lastSpun, aside, recapAction }: { lastSpun: LastSpun; aside: ReactNode; recapAction?: ReactNode }) {
   const { data, receivedAt, checked } = useNowPlaying();
   const now = useClock();
   const track = data?.isPlaying ? data.track : null;
@@ -145,11 +146,10 @@ export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun;
                 <div className="np-times num"><span>{clockTime(progress.position)}</span><span>{clockTime(progress.duration)}</span></div>
               </div>
             )}
-            <TuneIn key={JSON.stringify([track.type, track.spotifyTrackId, track.title, track.artistName, track.previewUrl])} track={track} />
+            <TuneIn key={JSON.stringify([track.type, track.spotifyTrackId, track.title, track.artistName, track.previewUrl])} track={track} recapAction={recapAction} />
           </>
         ) : last ? (
           <>
-            <span className="np-last-cover"><CoverArt album={last} artists={last.artists} eager sizes="72px" thumbWidth={192} /></span>
             <h2 className="np-title">
               {lastSpun.inProgress ? last.title : <Link href={`/?album=${encodeURIComponent(last.slug)}`}>{last.title}</Link>}
             </h2>
@@ -158,18 +158,18 @@ export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun;
               {lastRating && <><span className="np-sep" aria-hidden="true">/</span><span className="num">{lastRating}<small>/100</small></span></>}
             </p>
             <div className="np-actions">
-              {!lastSpun.inProgress && <Link className="btn-primary" href={`/?album=${encodeURIComponent(last.slug)}`}>Read the review</Link>}
+              {!lastSpun.inProgress && <Link className="btn-primary" href={`/?album=${encodeURIComponent(last.slug)}`}>Review</Link>}
               {lastSpotify && (
                 <a className="btn-secondary" href={lastSpotify} target="_blank" rel="noopener noreferrer">
-                  Open in Spotify <ArrowUpRight aria-hidden="true" />
+                  Spotify <ArrowUpRight aria-hidden="true" />
                 </a>
               )}
+              {recapAction && <span className="hh-mobile-recap">{recapAction}</span>}
             </div>
           </>
         ) : (
           <h2 className="np-title">The turntable is quiet</h2>
         )}
-        {stats}
       </div>
 
       {aside}

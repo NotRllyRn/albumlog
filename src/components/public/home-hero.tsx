@@ -1,8 +1,6 @@
 "use client";
 
 import { Disc3 } from "lucide-react";
-import Link from "next/link";
-import { useSyncExternalStore } from "react";
 
 import { NowPlayingHero, type LastSpun } from "@/components/public/now-playing";
 import { replayRecapEvent } from "@/components/public/recap-model";
@@ -37,16 +35,8 @@ function lastTwelveMonths(rows: HomeHeroStatsData["monthlyCadence"], now = new D
   });
 }
 
-const phoneQuery = "(max-width: 639px)";
-function subscribePhone(onChange: () => void) {
-  const media = window.matchMedia(phoneQuery);
-  media.addEventListener("change", onChange);
-  return () => media.removeEventListener("change", onChange);
-}
-/** Phones get a short strip chart so the crate still peeks above the fold. */
-function useChartHeight() {
-  return useSyncExternalStore(subscribePhone, () => (window.matchMedia(phoneQuery).matches ? 92 : 148), () => 148);
-}
+/** Compact desktop strip chart so the record crate dominates the first screen. */
+const desktopChartHeight = 84;
 
 export function HomeHero({ stats }: { stats: HomeHeroStatsData }) {
   const lastSpun: LastSpun = stats.lastSpun
@@ -54,41 +44,38 @@ export function HomeHero({ stats }: { stats: HomeHeroStatsData }) {
     : null;
   const { summary } = stats;
   const months = lastTwelveMonths(stats.monthlyCadence);
-  const chartHeight = useChartHeight();
-  const keys = new Set(months.map((bar) => bar.key));
-  const yearAlbums = stats.monthlyCadence.reduce((sum, row) => sum + (keys.has(row.month) ? row.albums : 0), 0);
-  const figures = [
-    { label: "Albums", value: integer.format(summary.totalAlbums) },
-    { label: "Hours", value: integer.format(Math.round(summary.totalHours)) },
-  ];
+  const recapButton = (
+    <button
+      type="button"
+      className="hh-recap-link"
+      onClick={(event) => event.currentTarget.dispatchEvent(new Event(replayRecapEvent, { bubbles: true }))}
+    >
+      <Disc3 size={12} aria-hidden="true" />
+      <span>Recap</span>
+    </button>
+  );
 
   return (
     <NowPlayingHero
       lastSpun={lastSpun}
-      stats={(
-        <dl className="hh-figures" aria-label="All-time totals">
-          {figures.map((figure) => (
-            <div key={figure.label}>
-              <dt>{figure.label}</dt>
-              <dd className="num">{figure.value}</dd>
-            </div>
-          ))}
-        </dl>
-      )}
+      recapAction={recapButton}
       aside={(
         <aside className="hh-cadence" aria-labelledby="hh-cadence-title">
           <div className="hh-cadence-head">
-            <h2 id="hh-cadence-title">Albums per month</h2>
-            <p>
-              <span><span className="num">{integer.format(yearAlbums)}</span> {yearAlbums === 1 ? "album" : "albums"} in the last 12 months</span>
-              <PeakKey bars={months} />
+            <h2 id="hh-cadence-title">Albums / mo</h2>
+            <p className="hh-cadence-meta">
+              <span className="num">{integer.format(summary.totalAlbums)}</span> albums · <span className="num">{integer.format(Math.round(summary.totalHours))}</span>h
             </p>
+            <div className="hh-cadence-right">
+              <PeakKey bars={months} />
+              {recapButton}
+            </div>
           </div>
           <BarChart
             bars={months}
             label="Albums logged per month, last 12 months"
             unit="albums"
-            height={chartHeight}
+            height={desktopChartHeight}
             onSelectBar={(bar) => {
               if (bar.value <= 0) return;
               const bounds = monthBounds(bar.key);
@@ -96,18 +83,6 @@ export function HomeHero({ stats }: { stats: HomeHeroStatsData }) {
               document.querySelector(".catalog-controls")?.scrollIntoView({ behavior: "smooth", block: "start" });
             }}
           />
-          <nav className="hh-links" aria-label="More listening data">
-            <Link href="/stats">All stats</Link>
-            <Link href="/graph">Similarity graph</Link>
-            <button
-              type="button"
-              className="hh-recap-link"
-              onClick={(event) => event.currentTarget.dispatchEvent(new Event(replayRecapEvent, { bubbles: true }))}
-            >
-              <Disc3 size={13} aria-hidden="true" />
-              Listening room
-            </button>
-          </nav>
         </aside>
       )}
     />

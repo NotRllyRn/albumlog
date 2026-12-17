@@ -489,7 +489,7 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
             <Search className="search-icon" aria-hidden="true" />
             <input
               ref={searchInput} type="search" className="search-input" value={searchText} maxLength={200}
-              placeholder="Search titles, artists, genres" aria-label="Search the catalog" aria-keyshortcuts="/"
+              placeholder="Search albums, artists, genres, queue" aria-label="Search the catalog" aria-keyshortcuts="/"
               onChange={(event) => setSearchText(event.target.value)}
             />
             {searchText ? (
@@ -565,25 +565,19 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
           >
             + Listen-to
           </button>
+          <span className="shelf-count num" aria-live="polite">
+            {loading ? "…" : `${data.total} ${searching ? (data.total === 1 ? "match" : "matches") : (data.total === 1 ? "record" : "records")}`}
+          </span>
         </div>
 
         {drawerOpen && <FilterDrawer id="catalog-filters" filters={filters} facets={facets} update={update} />}
 
-        <div className="status-strip">
-          <p className="result-summary" role="status" aria-live="polite">
-            {loading ? "Flipping through the crate…" : (
-              <>
-                <span className="num">{data.total}</span> {searching ? (data.total === 1 ? "match" : "matches") : (data.total === 1 ? "record" : "records")}
-                {searching && queued > 0 && <span className="scope-pill">incl. {queued} queued</span>}
-                {!searching && <span className="summary-hint">Search also checks the Listen-to crate</span>}
-              </>
-            )}
-          </p>
-          <button type="button" className="ctrl-btn flip-btn" onClick={flipPick} disabled={loading || !data.total}>
-            <Dices aria-hidden="true" /> Flip pick
-          </button>
-          <ActiveChips chips={chips} update={update} />
-        </div>
+        {(chips.length > 0 || (searching && queued > 0)) && (
+          <div className="status-strip">
+            {searching && queued > 0 && <span className="scope-pill">incl. {queued} queued</span>}
+            <ActiveChips chips={chips} update={update} />
+          </div>
+        )}
       </section>
 
       {error && <p className="catalog-error" role="alert">{error}</p>}
