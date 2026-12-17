@@ -4,6 +4,7 @@ import { ArrowUpRight, List, LocateFixed, Maximize, Minus, Orbit, Plus, RotateCw
 import Link from "next/link";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
+import { AlbumSheetHost, type SheetSeed } from "@/components/public/album-sheet-host";
 import { AtlasCanvasEngine, type AtlasEdgeInput, type AtlasNodeInput } from "@/components/public/atlas-canvas";
 import { albumHue, CoverArt } from "@/components/public/cover-art";
 import {
@@ -134,6 +135,7 @@ function GenreInspector({
   }, [onClose]);
 
   const genreTone = tone(genre);
+  const [sheetSeed, setSheetSeed] = useState<SheetSeed | null>(null);
   const rawAvg = detail?.genre.avgRating ?? genre.avgRating;
   const avg = rawAvg != null ? rawAvg.toFixed(1) : null;
 
@@ -150,7 +152,7 @@ function GenreInspector({
       };
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || document.querySelector("dialog.album-dialog[open]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onCloseRef.current();
@@ -228,7 +230,21 @@ function GenreInspector({
                 const score = formatRating(album.rating);
                 return (
                   <li key={album.id}>
-                    <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="atlas-album-row">
+                    <button
+                      type="button"
+                      className="atlas-album-row"
+                      onClick={() => setSheetSeed({
+                        id: album.id,
+                        slug: album.slug,
+                        title: album.title,
+                        status: album.status,
+                        rating: album.rating,
+                        releaseYear: album.releaseYear,
+                        coverPath: album.coverPath,
+                        coverUrl: album.coverUrl,
+                        artists: album.artistNames.map((name, i) => ({ id: `${album.id}-${i}`, slug: "", name })),
+                      })}
+                    >
                       <span className="atlas-mini-cover">
                         <CoverArt album={album} artists={album.artistNames.map((name) => ({ name }))} thumbWidth={96} />
                       </span>
@@ -245,7 +261,7 @@ function GenreInspector({
                       >
                         {score ? `${score}` : album.status === "listen_to" ? "Queue" : "—"}
                       </span>
-                    </Link>
+                    </button>
                   </li>
                 );
               })}
@@ -309,26 +325,32 @@ function GenreInspector({
 
   if (!standalone) {
     return (
-      <aside className="inspector atlas-inspector" aria-labelledby="genre-inspector-title">
-        {content}
-      </aside>
+      <>
+        <aside className="inspector atlas-inspector" aria-labelledby="genre-inspector-title">
+          {content}
+        </aside>
+        <AlbumSheetHost seed={sheetSeed} onClose={() => setSheetSeed(null)} />
+      </>
     );
   }
   return (
-    <dialog
-      ref={dialogRef}
-      className="atlas-drawer-dialog"
-      aria-labelledby="genre-inspector-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div className="atlas-drawer-sheet">{content}</div>
-    </dialog>
+    <>
+      <dialog
+        ref={dialogRef}
+        className="atlas-drawer-dialog"
+        aria-labelledby="genre-inspector-title"
+        onCancel={(event) => {
+          event.preventDefault();
+          onClose();
+        }}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) onClose();
+        }}
+      >
+        <div className="atlas-drawer-sheet">{content}</div>
+      </dialog>
+      <AlbumSheetHost seed={sheetSeed} onClose={() => setSheetSeed(null)} />
+    </>
   );
 }
 

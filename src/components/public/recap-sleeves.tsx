@@ -165,7 +165,7 @@ export function RecapSleeves({ albums, beat }: { albums: RecapAlbum[]; beat: Bea
           >
             {slot.vinyl && <span className="rc-float-vinyl" />}
             <span className="rc-float-art">
-              <CoverArt album={album} artists={album.artists} sizes="168px" eager={index < 12} />
+              <CoverArt album={album} artists={album.artists} sizes="168px" thumbWidth={192} eager={index < 12} />
             </span>
           </div>
         );

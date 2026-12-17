@@ -1,17 +1,21 @@
 "use client";
 
-import { Dices, LocateFixed, Maximize, Minus, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Square, X } from "lucide-react";
+import { Dices, LocateFixed, Maximize, Minus, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Square, X } from "lucide-react";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
+import { AlbumSheetHost, type SheetSeed } from "@/components/public/album-sheet-host";
 import { CoverArt } from "@/components/public/cover-art";
 import { useTheme } from "@/components/public/theme";
 import { DEFAULT_GRAPH_FORCES, DEFAULT_HYBRID_MIN_SIMILARITY, type GraphForces } from "@/lib/graph-layout";
 
 import { GraphEngine, type HoverInfo, type LiveBuildSnapshot, type NodeKind } from "./graph-engine";
-import { GraphInspector, type InspectorTarget } from "./graph-inspector";
+import { GraphInspector, type GraphNeighbor, type InspectorTarget } from "./graph-inspector";
 import { buildRateToSlider, DEFAULT_BUILD_RATE, sliderToBuildRate } from "./live-build";
 import { RandomDialog } from "./random-dialog";
-import { modes, statusName, type AddState, type Discovery, type GraphAlbum, type GraphData, type Mode, type Release, type VibeResult } from "./types";
+import {
+  modes, statusName, unpackCompactGraph,
+  type AddState, type CompactGraphData, type Discovery, type GraphAlbum, type GraphData, type Mode, type Release, type VibeResult,
+} from "./types";
 
 const legend: { kind: NodeKind; label: string }[] = [
   { kind: "reviewed", label: "Reviewed" },
@@ -31,9 +35,16 @@ async function json<T>(response: Response): Promise<T> {
   return response.json();
 }
 
-function VibeSearch({ onPick, onMatches }: {
-  onPick: (id: string) => void; onMatches: (matches: VibeResult["matches"]) => void;
+function GraphSearch({
+  nodes,
+  onPick,
+  onMatches,
+}: {
+  nodes: GraphAlbum[];
+  onPick: (id: string) => void;
+  onMatches: (matches: VibeResult["matches"]) => void;
 }) {
+  const [searchMode, setSearchMode] = useState<"find" | "vibe">("find");
   const [text, setText] = useState("");
   const [result, setResult] = useState<{ query: string; data: VibeResult | null; failed: boolean } | null>(null);
   const [open, setOpen] = useState(false);
@@ -42,7 +53,25 @@ function VibeSearch({ onPick, onMatches }: {
   useEffect(() => { report.current = onMatches; });
 
   const query = text.trim();
+  const localMatches = useMemo(() => {
+    if (searchMode !== "find" || !query) return [];
+    const needle = query.toLowerCase();
+    const starts: GraphAlbum[] = [];
+    const contains: GraphAlbum[] = [];
+    for (const node of nodes) {
+      const lower = node.title.toLowerCase();
+      if (lower.startsWith(needle)) starts.push(node);
+      else if (lower.includes(needle)) contains.push(node);
+      if (starts.length >= 10) break;
+    }
+    return [...starts, ...contains].slice(0, 10);
+  }, [searchMode, query, nodes]);
+
   useEffect(() => {
+    if (searchMode !== "vibe") {
+      report.current([]);
+      return;
+    }
     report.current([]);
     if (!query) return;
     const abort = new AbortController();
@@ -53,10 +82,11 @@ function VibeSearch({ onPick, onMatches }: {
         .catch(() => { if (!abort.signal.aborted) setResult({ query, data: null, failed: true }); });
     }, 320);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [query]);
+  }, [query, searchMode]);
 
-  const current = query && result?.query === query ? result : null;
-  const matches = current?.data?.matches ?? [];
+  const current = searchMode === "vibe" && query && result?.query === query ? result : null;
+  const vibeMatches = current?.data?.matches ?? [];
+  const listCount = searchMode === "find" ? localMatches.length : vibeMatches.length;
   const showList = open && !!query;
   const pick = (id: string) => { onPick(id); setOpen(false); };
 
@@ -64,36 +94,93 @@ function VibeSearch({ onPick, onMatches }: {
     <div className="vibe-search" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}>
       <Search className="search-icon" aria-hidden="true" />
       <input
-        type="search" className="search-input vibe-input" placeholder="Describe a sound…" value={text}
-        role="combobox" aria-label="CLAP vibe search" aria-expanded={showList} aria-controls="vibe-results" aria-autocomplete="list"
-        aria-activedescendant={showList && matches[active] ? `vibe-${matches[active].id}` : undefined}
-        autoComplete="off" spellCheck={false}
+        type="search"
+        className="search-input vibe-input"
+        placeholder={searchMode === "find" ? "Find album on map…" : "Describe a sound (CLAP)…"}
+        value={text}
+        role="combobox"
+        aria-label={searchMode === "find" ? "Find album on map" : "CLAP vibe search"}
+        aria-expanded={showList}
+        aria-controls="vibe-results"
+        aria-autocomplete="list"
+        autoComplete="off"
+        spellCheck={false}
         onFocus={() => setOpen(true)}
-        onChange={(event) => { setText(event.target.value); setOpen(true); }}
+        onChange={(event) => { setText(event.target.value); setActive(0); setOpen(true); }}
         onKeyDown={(event) => {
-          if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); setActive((index) => Math.max(0, Math.min(index + 1, matches.length - 1))); }
-          else if (event.key === "ArrowUp") { event.preventDefault(); setActive((index) => Math.max(index - 1, 0)); }
-          else if (event.key === "Enter" && showList && matches[active]) { event.preventDefault(); pick(matches[active].id); }
-          else if (event.key === "Escape") { if (open) setOpen(false); else setText(""); }
+          if (event.key === "ArrowDown") { event.preventDefault(); setOpen(true); setActive((i) => Math.max(0, Math.min(i + 1, listCount - 1))); }
+          else if (event.key === "ArrowUp") { event.preventDefault(); setActive((i) => Math.max(0, i - 1)); }
+          else if (event.key === "Enter" && showList && listCount > 0) {
+            event.preventDefault();
+            const chosen = searchMode === "find" ? localMatches[active]?.id : vibeMatches[active]?.id;
+            if (chosen) pick(chosen);
+          } else if (event.key === "Escape") { if (open) setOpen(false); else setText(""); }
         }}
       />
-      <span className="vibe-tag" aria-hidden="true">CLAP</span>
-      {text && <button type="button" className="search-clear" aria-label="Clear vibe search" onClick={() => setText("")}><X aria-hidden="true" /></button>}
+      {text && <button type="button" className="search-clear graph-search-clear" aria-label="Clear search" onClick={() => setText("")}><X aria-hidden="true" /></button>}
+      <button
+        type="button"
+        className="vibe-mode-btn"
+        aria-pressed={searchMode === "vibe"}
+        title={searchMode === "vibe" ? "Switch to album title lookup" : "Switch to CLAP audio–text vibe search"}
+        onClick={() => {
+          const next = searchMode === "find" ? "vibe" : "find";
+          setSearchMode(next);
+          setActive(0);
+          setOpen(Boolean(text.trim()));
+        }}
+      >
+        <Sparkles size={12} aria-hidden="true" />
+        <span>{searchMode === "vibe" ? "CLAP" : "Vibe"}</span>
+      </button>
+
       {showList && (
         <div className="vibe-pop">
-          {!current ? <p className="vibe-status">Listening for “{query}”…</p>
+          {searchMode === "find" ? (
+            localMatches.length ? (
+              <>
+                <p className="vibe-status">Matching records on map</p>
+                <ul id="vibe-results" role="listbox" aria-label="Album matches" className="vibe-list">
+                  {localMatches.map((node, index) => (
+                    <li
+                      key={node.id}
+                      id={`vibe-${node.id}`}
+                      role="option"
+                      aria-selected={index === active}
+                      className="vibe-option"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => pick(node.id)}
+                      onPointerEnter={() => setActive(index)}
+                    >
+                      <span className="vibe-rank num">{index + 1}</span>
+                      <span className="vibe-cover"><CoverArt album={node} artists={[]} sizes="36px" thumbWidth={96} /></span>
+                      <span className="vibe-title">{node.title}<small>{statusName(node.status)}</small></span>
+                      <span className={`swatch swatch-${kindOf(node)}`} aria-hidden="true" />
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <div className="vibe-empty-row">
+                <p className="vibe-status">No title matches “{query}”.</p>
+                <button type="button" className="text-btn" onClick={() => setSearchMode("vibe")}>
+                  Try CLAP vibe search
+                </button>
+              </div>
+            )
+          ) : !current ? <p className="vibe-status">Listening for “{query}”…</p>
             : current.failed ? <p className="vibe-status">Vibe search is unavailable right now.</p>
-              : !matches.length ? <p className="vibe-status">No records match that sound yet.</p> : (
+              : !vibeMatches.length ? <p className="vibe-status">No records match that sound yet.</p> : (
                 <>
                   <p className="vibe-status">{current.data?.fallback ? "Audio model offline · ranked by metadata" : "Ranked by CLAP audio–text similarity"}</p>
                   <ul id="vibe-results" role="listbox" aria-label="Vibe matches" className="vibe-list">
-                    {matches.map((match, index) => (
+                    {vibeMatches.map((match, index) => (
                       <li
                         key={match.id} id={`vibe-${match.id}`} role="option" aria-selected={index === active} className="vibe-option"
                         onPointerDown={(event) => event.preventDefault()} onClick={() => pick(match.id)} onPointerEnter={() => setActive(index)}
                       >
                         <span className="vibe-rank num">{index + 1}</span>
-                        <span className="vibe-cover"><CoverArt album={match} artists={[]} /></span>
+                        <span className="vibe-cover"><CoverArt album={match} artists={[]} sizes="36px" thumbWidth={96} /></span>
                         <span className="vibe-title">{match.title}<small>{statusName(match.status)}</small></span>
                         <span className="vibe-score num">{Math.round(Number(match.similarity) * 100)}%</span>
                       </li>
@@ -107,15 +194,22 @@ function VibeSearch({ onPick, onMatches }: {
   );
 }
 
-export function SimilarityGraph({ initial }: { initial: GraphData }) {
+export function SimilarityGraph({ initial, initialAlbumSlug = null }: {
+  initial: CompactGraphData;
+  initialAlbumSlug?: string | null;
+}) {
+  const initialUnpacked = useMemo(() => unpackCompactGraph(initial), [initial]);
   const canvas = useRef<HTMLCanvasElement>(null);
   const engine = useRef<GraphEngine | null>(null);
   const theme = useTheme();
   const [mode, setMode] = useState<Mode>("hybrid");
-  const [graphs, setGraphs] = useState<Partial<Record<Mode, GraphData>>>({ hybrid: initial });
+  const [graphs, setGraphs] = useState<Partial<Record<Mode, GraphData>>>(() => ({ hybrid: initialUnpacked }));
   const [failedMode, setFailedMode] = useState<Mode | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    if (!initialAlbumSlug) return null;
+    return initialUnpacked.nodes.find((n) => n.slug === initialAlbumSlug)?.id ?? null;
+  });
   const [hover, setHover] = useState<HoverInfo>(null);
   const [hidden, setHidden] = useState<Set<NodeKind>>(() => new Set());
   const [minSimilarity, setMinSimilarity] = useState(DEFAULT_HYBRID_MIN_SIMILARITY);
@@ -126,14 +220,15 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const [adds, setAdds] = useState<Record<string, AddState>>({});
   const [saveToSpotify, setSaveToSpotify] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [sheetSeed, setSheetSeed] = useState<SheetSeed | null>(null);
   const [build, setBuild] = useState<LiveBuildSnapshot>({ status: "idle", revealed: 0, total: 0, manualCamera: false });
   const [buildRate, setBuildRate] = useState(DEFAULT_BUILD_RATE);
   const [viewportLost, setViewportLost] = useState(false);
+  const initialCenteredRef = useRef(false);
 
   const currentGraph = graphs[mode];
-  const data = currentGraph ?? graphs.hybrid ?? initial;
-  // The initial Hybrid payload can be trimmed by the server. Fill it in when lowering the threshold.
-  const needsGraph = !currentGraph || (mode === "hybrid" && currentGraph === initial && minSimilarity < DEFAULT_HYBRID_MIN_SIMILARITY);
+  const data = currentGraph ?? graphs.hybrid ?? initialUnpacked;
+  const needsGraph = !currentGraph || (mode === "hybrid" && currentGraph === initialUnpacked && minSimilarity < DEFAULT_HYBRID_MIN_SIMILARITY);
   const failed = needsGraph && failedMode === mode;
   const loading = needsGraph && !failed;
   const albums = useMemo(() => new Map(data.nodes.map((node) => [node.id, node])), [data]);
@@ -156,12 +251,16 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
     return () => { instance.destroy(); engine.current = null; };
   }, []);
 
-  const setGraph = useEffectEvent((graph: GraphData, mode: Mode) => {
+  const setGraph = useEffectEvent((graph: GraphData, activeMode: Mode) => {
     engine.current?.setGraph(
       graph.nodes.map((node) => ({ id: node.id, title: node.title, kind: kindOf(node), x: node.x, y: node.y })),
       graph.edges,
-      { mode, minSimilarity, forces },
+      { mode: activeMode, minSimilarity, forces },
     );
+    if (selectedId && !initialCenteredRef.current) {
+      initialCenteredRef.current = true;
+      engine.current?.select(selectedId, true);
+    }
   });
 
   useEffect(() => {
@@ -176,9 +275,13 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   useEffect(() => {
     if (!needsGraph) return;
     const abort = new AbortController();
-    fetch(`/api/similarity/graph?mode=${mode}&minSimilarity=0`, { signal: abort.signal })
-      .then((response) => json<GraphData>(response))
-      .then((next) => { if (!abort.signal.aborted) setGraphs((current) => ({ ...current, [mode]: next })); })
+    fetch(`/api/similarity/graph?mode=${mode}&minSimilarity=0&compact=1`, { signal: abort.signal })
+      .then((response) => json<CompactGraphData>(response))
+      .then((compact) => {
+        if (!abort.signal.aborted) {
+          setGraphs((current) => ({ ...current, [mode]: unpackCompactGraph(compact) }));
+        }
+      })
       .catch(() => { if (!abort.signal.aborted) setFailedMode(mode); });
     return () => abort.abort();
   }, [needsGraph, mode, retryNonce]);
@@ -234,7 +337,29 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
   const selectedRelease = selectedId ? releases.get(selectedId) : undefined;
   const target: InspectorTarget | null = selectedAlbum ? { kind: "album", album: selectedAlbum }
     : selectedRelease ? { kind: "release", release: selectedRelease.release, anchor: albums.get(selectedRelease.anchor) } : null;
-  const hoverTitle = hover && hover.id !== selectedId ? albums.get(hover.id) ?? releases.get(hover.id)?.release : null;
+  const hoverNode = hover && hover.id !== selectedId ? albums.get(hover.id) ?? null : null;
+  const hoverRelease = hover && hover.id !== selectedId && !hoverNode ? releases.get(hover.id)?.release ?? null : null;
+
+  const selectedNeighbors = useMemo<GraphNeighbor[]>(() => {
+    if (!selectedAlbum) return [];
+    const seen = new Map<string, number>();
+    for (const edge of data.edges) {
+      if (edge.similarity < minSimilarity) continue;
+      let otherId: string | null = null;
+      if (edge.source === selectedAlbum.id) otherId = edge.target;
+      else if (edge.target === selectedAlbum.id) otherId = edge.source;
+      if (!otherId) continue;
+      const prev = seen.get(otherId);
+      if (prev === undefined || edge.similarity > prev) seen.set(otherId, edge.similarity);
+    }
+    return [...seen.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .flatMap(([id, similarity]) => {
+        const album = albums.get(id);
+        return album ? [{ album, similarity }] : [];
+      });
+  }, [selectedAlbum, data.edges, minSimilarity, albums]);
 
   const counts: Record<NodeKind, number> = { reviewed: 0, pending_review: 0, listen_to: 0, external: releases.size };
   for (const node of data.nodes) counts[kindOf(node)]++;
@@ -277,7 +402,11 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
             ))}
           </div>
         </div>
-        <VibeSearch onPick={select} onMatches={(matches) => engine.current?.setMatches(new Map(matches.map(({ id, similarity }) => [id, Number(similarity)])))} />
+        <GraphSearch
+          nodes={data.nodes}
+          onPick={select}
+          onMatches={(matches) => engine.current?.setMatches(new Map(matches.map(({ id, similarity }) => [id, Number(similarity)])))}
+        />
         <button
           type="button"
           className="btn-secondary graph-build-trigger"
@@ -322,10 +451,17 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
               : !data.nodes.length ? "No albums on the map yet." : `No ${modeInfo.label} links yet. Embeddings may still be computing.`}
           </div>
         )}
-        {hover && hoverTitle && (
-          <div className="graph-tooltip" style={{ left: hover.x, top: hover.y }} aria-hidden="true">
-            <strong>{hoverTitle.title}</strong>
-            <span>{"status" in hoverTitle ? statusName(hoverTitle.status) : hoverTitle.artistName}</span>
+        {hover && (hoverNode || hoverRelease) && (
+          <div className="graph-tooltip graph-tooltip-card" style={{ left: hover.x, top: hover.y }} aria-hidden="true">
+            {hoverNode && (
+              <span className="graph-tip-cover">
+                <CoverArt album={hoverNode} artists={[]} sizes="40px" thumbWidth={96} />
+              </span>
+            )}
+            <span className="graph-tip-text">
+              <strong>{hoverNode ? hoverNode.title : hoverRelease!.title}</strong>
+              <span>{hoverNode ? statusName(hoverNode.status) : hoverRelease!.artistName}</span>
+            </span>
           </div>
         )}
 
@@ -555,10 +691,20 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
         {target && (
           <GraphInspector
             target={target}
+            neighbors={selectedNeighbors}
             discovery={selectedAlbum ? discoveries[selectedAlbum.id] : undefined}
             onDiscover={() => selectedAlbum && discover(selectedAlbum)}
             onClose={() => select(null)}
             onSelect={select}
+            onInspectAlbum={(album) => setSheetSeed({
+              id: album.id,
+              slug: album.slug,
+              title: album.title,
+              status: album.status,
+              rating: null,
+              coverPath: album.coverPath,
+              coverUrl: album.coverUrl,
+            })}
             adds={adds} onAdd={add} saveToSpotify={saveToSpotify} onSaveToSpotify={setSaveToSpotify}
           />
         )}
@@ -570,6 +716,8 @@ export function SimilarityGraph({ initial }: { initial: GraphData }) {
           onLocate={select} canLocate={(id) => albums.has(id)}
         />
       )}
+
+      <AlbumSheetHost seed={sheetSeed} onClose={() => setSheetSeed(null)} />
     </div>
   );
 }

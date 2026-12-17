@@ -9,6 +9,6 @@ export const metadata: Metadata = { title: "Listen-to" };
 
 export default async function ListenToPage() {
   await connection();
-  const initial = toJson(await getListenToPage(1, 48));
+  const initial = toJson(await getListenToPage(1, 24));
   return <ListenToQueue initialAlbums={initial.albums} total={initial.total} />;
 }

@@ -1,9 +1,25 @@
 import type { Json } from "@/components/public/types";
 import type { fetchExternalDiscovery } from "@/lib/enrichment/discovery";
-import type { AlbumGraph, getSimilarAlbums, searchByClapVibe, SimilarityMode } from "@/lib/similarity";
+import type { AlbumGraph, CompactAlbumGraph, getSimilarAlbums, searchByClapVibe, SimilarityMode } from "@/lib/similarity";
 
-export type GraphData = Json<AlbumGraph>;
+export type CompactGraphData = CompactAlbumGraph;
+export type GraphData = {
+  nodes: CompactAlbumGraph["nodes"];
+  edges: { source: string; target: string; similarity: number }[];
+  modelCoverage: CompactAlbumGraph["modelCoverage"];
+};
 export type GraphAlbum = GraphData["nodes"][number];
+export type FullGraphData = Json<AlbumGraph>;
+
+export function unpackCompactGraph(compact: CompactAlbumGraph): GraphData {
+  const edges: GraphData["edges"] = [];
+  for (const [s, t, similarity] of compact.edges) {
+    const a = compact.nodes[s];
+    const b = compact.nodes[t];
+    if (a && b) edges.push({ source: a.id, target: b.id, similarity });
+  }
+  return { nodes: compact.nodes, edges, modelCoverage: compact.modelCoverage };
+}
 export type SimilarMatch = Json<NonNullable<Awaited<ReturnType<typeof getSimilarAlbums>>>>[number];
 export type VibeResult = Json<Awaited<ReturnType<typeof searchByClapVibe>>>;
 export type Release = Json<Awaited<ReturnType<typeof fetchExternalDiscovery>>>[number];

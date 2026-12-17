@@ -22,5 +22,8 @@ export async function GET(request?: Request) {
   if (!options.success) {
     return Response.json({ error: "Invalid page or page size." }, { status: 400 });
   }
-  return Response.json(await getListenToPage(options.data.page, options.data.limit));
+  const q = params?.get("q")?.trim().slice(0, 120) ?? "";
+  return Response.json(await getListenToPage(options.data.page, options.data.limit, q), {
+    headers: { "Cache-Control": "no-store" },
+  });
 }

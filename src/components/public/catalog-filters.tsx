@@ -104,6 +104,12 @@ export function FilterDrawer({ id, filters, facets, update }: {
           <fieldset className="filter-group">
             <legend className="filter-label">Only show</legend>
             <div className="seg-row">
+              <button type="button" className="pill" aria-pressed={filters.favorite} onClick={() => update({ favorite: !filters.favorite })}>
+                Favorites
+              </button>
+              <button type="button" className="pill" aria-pressed={filters.includeListenTo} onClick={() => update({ includeListenTo: !filters.includeListenTo })}>
+                Incl. Listen-to
+              </button>
               <button type="button" className="pill" aria-pressed={filters.explicit} onClick={() => update({ explicit: !filters.explicit })}>
                 Explicit
               </button>
@@ -149,6 +155,8 @@ export function activeChips(filters: CatalogFilters, facets: CatalogFacets): Chi
       clear: { ratingMin: null, ratingMax: null },
     });
   }
+  if (filters.favorite) chips.push({ key: "favorite", label: "Favorites", clear: { favorite: false } });
+  if (filters.includeListenTo) chips.push({ key: "includeListenTo", label: "Incl. Listen-to", clear: { includeListenTo: false } });
   if (filters.explicit) chips.push({ key: "explicit", label: "Explicit", clear: { explicit: false } });
   if (filters.unreleased) chips.push({ key: "unreleased", label: "Unreleased", clear: { unreleased: false } });
   if (filters.releaseFrom || filters.releaseTo) {

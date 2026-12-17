@@ -763,7 +763,7 @@ export class GraphEngine {
   private resize() {
     const rect = this.canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     if (rect.width === this.width && rect.height === this.height && dpr === this.dpr) return;
     const before = { w: this.width, h: this.height };
     this.dpr = dpr;
@@ -1393,14 +1393,19 @@ export class GraphEngine {
     const { ctx, width, height, labelNodes, labelGrid } = this;
     if (!labelNodes.length) return;
     const fastBuild = this.buildState?.status === "running" && this.buildState.rate >= 40;
-    const candidatesToSort = fastBuild ? labelNodes.filter((node) => node.priority >= 1e4) : labelNodes;
+    const gesturing = large && (Boolean(this.gesture?.moved) || Boolean(this.tween));
+    const candidatesToSort = fastBuild
+      ? labelNodes.filter((node) => node.priority >= 1e4)
+      : gesturing
+        ? labelNodes.filter((node) => node.priority >= 1e3)
+        : labelNodes;
     if (!candidatesToSort.length) return;
     candidatesToSort.sort((a, b) => b.priority - a.priority);
     labelGrid.build(this.drawnNodes, width, height);
     const placed: Box[] = [];
     const moving = large && ((this.running && !this.reduced) || this.tween || this.gesture?.moved);
-    const limit = fastBuild ? 12 : moving ? 80 : 260;
-    const attempts = Math.min(candidatesToSort.length, fastBuild ? 24 : moving ? 200 : 600);
+    const limit = fastBuild ? 12 : gesturing ? 16 : moving ? 80 : 260;
+    const attempts = Math.min(candidatesToSort.length, fastBuild ? 24 : gesturing ? 32 : moving ? 200 : 600);
     const labelClashes = (box: Box) =>
       placed.some((other) => box.x < other.x + other.w + 3 && box.x + box.w + 3 > other.x && box.y < other.y + other.h + 3 && box.y + box.h + 3 > other.y);
 

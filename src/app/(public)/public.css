@@ -217,6 +217,19 @@ html.has-dialog { overflow: hidden; }
   & .flip-btn:hover svg { animation: wobble 500ms var(--ease); }
   & .status-strip .flip-btn { display: none; margin-left: auto; height: 36px; padding: 0 14px; font-size: 0.82rem; }
 
+  & .quick-shelf {
+    display: flex; align-items: center; gap: 6px; margin-top: 10px;
+    overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+    &::-webkit-scrollbar { display: none; }
+  }
+  & .shelf-pill {
+    flex: none; display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 13px; border-radius: 999px;
+    border: 1px solid var(--line-strong); background: var(--paper-raised); color: var(--ink-2);
+    font-size: 0.8rem; font-weight: 600; white-space: nowrap; transition: background-color 140ms, border-color 140ms, color 140ms;
+    &:hover { color: var(--ink); border-color: var(--ink-3); }
+    &[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+  }
+
   & .status-strip {
     display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px;
     & .chips { order: 3; flex: 1 0 100%; }
@@ -507,6 +520,7 @@ html.has-dialog { overflow: hidden; }
   }
   & .tilt-rig { position: absolute; inset: 0; transform-style: preserve-3d; }
   & .stage-vinyl { inset: 3%; transform: translateZ(-14px) translateX(13%); transition: transform 460ms var(--ease); }
+  & [data-playing]:not([data-pulled]) .stage-vinyl { transform: translateZ(-14px) translateX(26%) rotate(12deg); & .vinyl-label { animation: spin 5.5s linear infinite; } }
   & [data-pulled] .stage-vinyl { transform: translateZ(-14px) translateX(56%) rotate(24deg); & .vinyl-label { animation: spin 4.5s linear infinite; } }
   & .tilt-card {
     position: absolute; inset: 0; overflow: hidden; border-radius: 4px; transform: translateZ(14px); background: #1d1c19;
@@ -572,6 +586,35 @@ html.has-dialog { overflow: hidden; }
     & div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 5px 0; border-top: 1px solid var(--line); }
     & dt { font-size: 0.8rem; color: var(--ink-3); }
     & dd { margin: 0; font-size: 0.86rem; font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; }
+  }
+  & .detail-deck {
+    display: flex; align-items: center; gap: 10px; margin: 10px 0 6px; padding: 8px 12px; border-radius: 12px;
+    border: 1px solid var(--line); background: var(--paper-sunk); transition: border-color 160ms;
+    &[data-playing] { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  }
+  & .deck-play-btn {
+    display: grid; place-items: center; width: 32px; height: 32px; flex: none; border-radius: 999px;
+    background: var(--accent); color: var(--accent-ink); transition: transform 140ms, background-color 140ms;
+    &:hover { background: color-mix(in srgb, var(--accent) 88%, var(--ink)); }
+    &:active { transform: scale(0.95); }
+  }
+  & .deck-step-group { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+  & .deck-step-btn {
+    display: grid; place-items: center; width: 26px; height: 26px; border-radius: 999px; color: var(--ink-2);
+    &:hover { background: var(--paper-raised); color: var(--ink); }
+  }
+  & .deck-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+  & .deck-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 0.76rem; }
+  & .deck-track-title { font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  & .deck-time { flex: none; font-size: 0.7rem; color: var(--ink-3); }
+  & .deck-scrub {
+    --fill: 0%;
+    appearance: none; width: 100%; height: 14px; margin: 0; background: transparent; cursor: pointer;
+    &::-webkit-slider-runnable-track { height: 4px; border-radius: 999px; background: linear-gradient(90deg, var(--accent) var(--fill), var(--line-strong) var(--fill)); }
+    &::-moz-range-track { height: 4px; border-radius: 999px; background: var(--line-strong); }
+    &::-moz-range-progress { height: 4px; border-radius: 999px; background: var(--accent); }
+    &::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; margin-top: -4px; border-radius: 50%; background: var(--accent); box-shadow: 0 1px 3px rgb(0 0 0 / 0.25); }
+    &::-moz-range-thumb { width: 12px; height: 12px; border: 0; border-radius: 50%; background: var(--accent); }
   }
   /* Genres share the action row: outlined pills act, filled chips filter. A hairline splits the two. */
   & .genre-row { display: flex; flex-wrap: wrap; gap: 6px; padding-left: 10px; border-left: 1px solid var(--line-strong); }

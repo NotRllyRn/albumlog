@@ -1,16 +1,18 @@
 "use client";
 
+import { Box, Disc3 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Playback, startScene } from "./turntable/player";
 
 /**
- * WebGL listening room. Nothing renders until the first frame lands, so a reload never flashes stand-in art.
- * `fallback` (the plain sleeve) shows only once WebGL or the model has failed.
+ * Tactile sleeve-first listening room. Renders a lightweight interactive vinyl+sleeve immediately
+ * with zero Three.js or 1.47 MB GLB transfer on initial load. Clicking "3D room" loads the
+ * WebGL tabby-cat turntable on demand.
  */
-export function NowPlaying3D({ checked, trackKey, cover, fallback }: {
-  checked: boolean; trackKey: string | null; cover: string | null; fallback: ReactNode;
+export function NowPlaying3D({ checked, trackKey, cover, fallback, playing = false }: {
+  checked: boolean; trackKey: string | null; cover: string | null; fallback: ReactNode; playing?: boolean;
 }) {
-  const [failed, setFailed] = useState(false);
+  const [roomState, setRoomState] = useState<"idle" | "loading" | "ready" | "failed">("idle");
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<ReturnType<typeof startScene> | null>(null);
   const latest = useRef<Playback>({ checked, key: trackKey, cover });
@@ -19,7 +21,10 @@ export function NowPlaying3D({ checked, trackKey, cover, fallback }: {
     scene.current?.update(latest.current);
   }, [checked, trackKey, cover]);
 
+  const roomActive = roomState === "loading" || roomState === "ready";
+
   useEffect(() => {
+    if (!roomActive) return;
     const controller = new AbortController();
     void import("./turntable/player")
       .then(async (player) => {
@@ -31,26 +36,46 @@ export function NowPlaying3D({ checked, trackKey, cover, fallback }: {
         }
         try {
           scene.current = player.startScene(host.current, latest.current, asset);
+          setRoomState("ready");
         } catch (error) {
           player.disposeScene(asset.scene);
           throw error;
         }
       })
-      // No WebGL or no model: show the static sleeve instead of an empty room.
       .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
+        if (!controller.signal.aborted) {
+          setRoomState("failed");
+        }
       });
     return () => {
       controller.abort();
       scene.current?.dispose();
       scene.current = null;
     };
-  }, []);
+  }, [roomActive]);
+
+  const showStatic = roomState !== "ready";
 
   return (
-    <>
-      <div className="np-viewport" ref={host} aria-hidden="true" />
-      {failed && <div className="np-fallback" aria-hidden="true">{fallback}</div>}
-    </>
+    <div className="hh-turntable-stage" data-playing={playing || undefined} data-room-3d={(roomState === "ready") || undefined}>
+      {roomActive && <div className="np-viewport" ref={host} aria-hidden="true" />}
+      {showStatic && (
+        <div className="np-static-stage" aria-hidden="true">
+          <div className="np-static-vinyl" />
+          <div className="np-static-sleeve">{fallback}</div>
+        </div>
+      )}
+      <button
+        type="button"
+        className="hh-3d-toggle"
+        aria-pressed={roomState === "ready"}
+        disabled={roomState === "loading"}
+        onClick={() => setRoomState((s) => (s === "ready" ? "idle" : "loading"))}
+        title={roomState === "ready" ? "Switch back to sleeve view" : "Load interactive 3D listening room"}
+      >
+        {roomState === "ready" ? <Disc3 size={13} aria-hidden="true" /> : <Box size={13} aria-hidden="true" />}
+        <span>{roomState === "loading" ? "Loading 3D…" : roomState === "ready" ? "Sleeve view" : roomState === "failed" ? "3D unavailable" : "3D room"}</span>
+      </button>
+    </div>
   );
 }

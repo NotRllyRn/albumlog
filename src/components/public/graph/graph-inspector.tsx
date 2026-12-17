@@ -1,12 +1,16 @@
 "use client";
 
-import { ArrowUpRight, Check, Compass, ExternalLink, LoaderCircle, LogIn, Plus, X } from "lucide-react";
+import {
+  Check, ChevronDown, Compass, Disc3, ExternalLink, LoaderCircle, LogIn, Pause, Play, Plus, X,
+} from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 
 import { CoverArt, artistLine } from "@/components/public/cover-art";
+import { useSiteAudio, useSiteAudioSnapshot } from "@/components/public/site-audio";
 import type { AlbumDetailData } from "@/components/public/types";
 import { formatRating } from "@/lib/catalog-filters";
+import { albumPreviewQueue, firstAlbumPreview, isAudioPlaying } from "@/lib/site-audio";
 
 import {
   modes, safeHttps, statusName, type AddState, type Discovery, type GraphAlbum, type Mode, type Release, type SimilarMatch,
@@ -14,19 +18,37 @@ import {
 
 type TopMatches = Partial<Record<Mode, SimilarMatch | null>>;
 
-function useAlbumFacts(album: GraphAlbum) {
+export type GraphNeighbor = {
+  album: GraphAlbum;
+  similarity: number;
+};
+
+function useAlbumDetail(album: GraphAlbum) {
   const [detail, setDetail] = useState<AlbumDetailData | null>(null);
-  const [top, setTop] = useState<TopMatches | null>(null);
   useEffect(() => {
     const abort = new AbortController();
-    const get = (url: string) => fetch(url, { signal: abort.signal }).then((response) => response.ok ? response.json() : null);
-    get(`/api/albums/${encodeURIComponent(album.slug)}`).then(setDetail, () => {});
-    Promise.all(modes.map(({ value }) =>
-      get(`/api/similarity/${album.id}?mode=${value}&limit=1`).then((body: { matches?: SimilarMatch[] } | null) => [value, body?.matches?.[0] ?? null] as const),
-    )).then((rows) => setTop(Object.fromEntries(rows)), () => {});
+    fetch(`/api/albums/${encodeURIComponent(album.slug)}`, { signal: abort.signal })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => { if (!abort.signal.aborted) setDetail(data); })
+      .catch(() => {});
     return () => abort.abort();
-  }, [album.id, album.slug]);
-  return { detail, top };
+  }, [album.slug]);
+  return detail;
+}
+
+function useModelComparison(albumId: string, enabled: boolean) {
+  const [top, setTop] = useState<TopMatches | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    const abort = new AbortController();
+    const get = (url: string) => fetch(url, { signal: abort.signal }).then((r) => (r.ok ? r.json() : null));
+    Promise.all(modes.map(({ value }) =>
+      get(`/api/similarity/${albumId}?mode=${value}&limit=1`)
+        .then((body: { matches?: SimilarMatch[] } | null) => [value, body?.matches?.[0] ?? null] as const),
+    )).then((rows) => { if (!abort.signal.aborted) setTop(Object.fromEntries(rows)); }, () => {});
+    return () => abort.abort();
+  }, [albumId, enabled]);
+  return top;
 }
 
 function AddButton({ release, state, onAdd }: { release: Release; state: AddState | undefined; onAdd: (release: Release) => void }) {
@@ -77,18 +99,37 @@ type Shared = {
   saveToSpotify: boolean;
   onSaveToSpotify: (value: boolean) => void;
   onSelect: (id: string) => void;
+  onInspectAlbum: (album: GraphAlbum) => void;
 };
 
-function AlbumPanel({ album, discovery, onDiscover, ...shared }: Shared & {
-  album: GraphAlbum; discovery: Discovery | undefined; onDiscover: () => void;
+function AlbumPanel({ album, neighbors, discovery, onDiscover, ...shared }: Shared & {
+  album: GraphAlbum;
+  neighbors: GraphNeighbor[];
+  discovery: Discovery | undefined;
+  onDiscover: () => void;
 }) {
-  const { detail, top } = useAlbumFacts(album);
+  const detail = useAlbumDetail(album);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const top = useModelComparison(album.id, compareOpen);
+  const audioOwner = useId();
+  const controller = useSiteAudio();
+  const audio = useSiteAudioSnapshot();
+  const queue = useMemo(() => albumPreviewQueue(detail?.tracks ?? []), [detail?.tracks]);
+  const firstClip = useMemo(() => firstAlbumPreview(queue), [queue]);
+  const firstTrack = firstClip ? detail?.tracks.find((t) => t.id === firstClip.id) : null;
+  const playing = audio.owner === audioOwner && isAudioPlaying(audio.status);
+
+  useEffect(() => () => controller.release(audioOwner), [controller, audioOwner]);
+
   const rating = formatRating(detail?.rating);
   const artists = detail?.artists ?? [];
+
   return (
     <>
       <div className="inspector-hero">
-        <div className="inspector-cover"><CoverArt album={album} artists={artists} eager /></div>
+        <div className="inspector-cover">
+          <CoverArt album={album} artists={artists} sizes="84px" thumbWidth={192} eager />
+        </div>
         <div className="inspector-heading">
           <span className={`meta-badge ${album.status === "listen_to" ? "queued" : album.status === "pending_review" ? "pending" : ""}`}>
             {statusName(album.status)}
@@ -101,32 +142,84 @@ function AlbumPanel({ album, discovery, onDiscover, ...shared }: Shared & {
           </p>
         </div>
       </div>
-      <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="btn-secondary inspector-open">Open in crate<ArrowUpRight aria-hidden="true" /></Link>
+
+      <div className="inspector-cta-row">
+        {firstClip && (
+          <button
+            type="button"
+            className="btn-primary inspector-listen"
+            onClick={() => (playing ? controller.pause(audioOwner) : controller.play(audioOwner, firstClip, queue))}
+          >
+            {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
+            <span>{playing ? "Pause" : firstTrack ? `Listen · ${firstTrack.title}` : "Listen"}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn-secondary inspector-open"
+          onClick={() => shared.onInspectAlbum(album)}
+        >
+          <Disc3 size={15} aria-hidden="true" />Open sleeve
+        </button>
+      </div>
+
+      {neighbors.length > 0 && (
+        <section className="inspector-section" aria-labelledby="neighbors-label">
+          <h3 id="neighbors-label" className="section-label">Closest on map</h3>
+          <ul className="neighbor-list">
+            {neighbors.map(({ album: neighbor, similarity }) => (
+              <li key={neighbor.id}>
+                <button type="button" className="neighbor-row" onClick={() => shared.onSelect(neighbor.id)}>
+                  <span className="neighbor-cover">
+                    <CoverArt album={neighbor} artists={[]} sizes="36px" thumbWidth={96} />
+                  </span>
+                  <span className="neighbor-info">
+                    <span className="neighbor-title">{neighbor.title}</span>
+                    <span className="neighbor-status">{statusName(neighbor.status)}</span>
+                  </span>
+                  <span className="model-score num">{Math.round(similarity * 100)}%</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section className="inspector-section" aria-labelledby="top-match-label">
-        <h3 id="top-match-label" className="section-label">Top match by model</h3>
-        <ul className="model-matches">
-          {modes.map(({ value, label }) => {
-            const match = top?.[value];
-            return (
-              <li key={value}>
-                <span className="model-name">{label}</span>
-                {!top ? <span className="skeleton-line" /> : match ? (
-                  <button type="button" className="model-match" onClick={() => shared.onSelect(match.id)}>
-                    <span className="model-match-title">{match.title}</span>
-                    <span className="model-score num">{Math.round(match.similarity * 100)}%</span>
-                  </button>
-                ) : <span className="model-missing">No embedding yet</span>}
-              </li>
-            );
-          })}
-        </ul>
+        <button
+          type="button"
+          id="top-match-label"
+          className="inspector-disclosure"
+          aria-expanded={compareOpen}
+          onClick={() => setCompareOpen((open) => !open)}
+        >
+          <span className="section-label">Compare across models</span>
+          <ChevronDown size={15} className={compareOpen ? "is-open" : undefined} aria-hidden="true" />
+        </button>
+        {compareOpen && (
+          <ul className="model-matches">
+            {modes.map(({ value, label }) => {
+              const match = top?.[value];
+              return (
+                <li key={value}>
+                  <span className="model-name">{label}</span>
+                  {!top ? <span className="skeleton-line" /> : match ? (
+                    <button type="button" className="model-match" onClick={() => shared.onSelect(match.id)}>
+                      <span className="model-match-title">{match.title}</span>
+                      <span className="model-score num">{Math.round(match.similarity * 100)}%</span>
+                    </button>
+                  ) : <span className="model-missing">No embedding yet</span>}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
       <section className="inspector-section" aria-labelledby="discover-label">
         <h3 id="discover-label" className="section-label">Outside the library</h3>
         {!discovery ? (
-          <button type="button" className="btn-primary discover-btn" onClick={onDiscover}>
+          <button type="button" className="btn-secondary discover-btn" onClick={onDiscover}>
             <Compass aria-hidden="true" />Find similar albums outside my library
           </button>
         ) : discovery.status === "loading" ? (
@@ -140,7 +233,7 @@ function AlbumPanel({ album, discovery, onDiscover, ...shared }: Shared & {
           <p className="inspector-note">No new records found near this one.</p>
         ) : (
           <>
-            <p className="inspector-note">Dashed ochre nodes on the map are records you don’t own yet.</p>
+            <p className="inspector-note">Dashed nodes on the map are records you don’t own yet.</p>
             <SpotifyToggle value={shared.saveToSpotify} onChange={shared.onSaveToSpotify} />
             <ul className="release-list">
               {discovery.releases.map((release) => (
@@ -167,7 +260,7 @@ function ReleasePanel({ release, anchor, ...shared }: Shared & { release: Releas
   return (
     <>
       <div className="inspector-hero">
-        <div className="inspector-cover is-ghost"><CoverArt album={cover} artists={[{ name: release.artistName }]} eager /></div>
+        <div className="inspector-cover is-ghost"><CoverArt album={cover} artists={[{ name: release.artistName }]} sizes="84px" thumbWidth={192} eager /></div>
         <div className="inspector-heading">
           <span className="meta-badge external">Discovery · {release.provider === "lastfm" ? "Last.fm" : "MusicBrainz"}</span>
           <h2 id="inspector-title" className="inspector-title">{release.title}</h2>
@@ -193,8 +286,12 @@ function ReleasePanel({ release, anchor, ...shared }: Shared & { release: Releas
 
 export type InspectorTarget = { kind: "album"; album: GraphAlbum } | { kind: "release"; release: Release; anchor: GraphAlbum | undefined };
 
-export function GraphInspector({ target, discovery, onDiscover, onClose, ...shared }: Shared & {
-  target: InspectorTarget; discovery: Discovery | undefined; onDiscover: () => void; onClose: () => void;
+export function GraphInspector({ target, neighbors, discovery, onDiscover, onClose, ...shared }: Shared & {
+  target: InspectorTarget;
+  neighbors: GraphNeighbor[];
+  discovery: Discovery | undefined;
+  onDiscover: () => void;
+  onClose: () => void;
 }) {
   return (
     <aside className="inspector" aria-labelledby="inspector-title">
@@ -202,7 +299,7 @@ export function GraphInspector({ target, discovery, onDiscover, onClose, ...shar
       <button type="button" className="icon-btn inspector-close" aria-label="Close inspector" onClick={onClose}><X aria-hidden="true" /></button>
       <div className="inspector-body">
         {target.kind === "album"
-          ? <AlbumPanel key={target.album.id} album={target.album} discovery={discovery} onDiscover={onDiscover} {...shared} />
+          ? <AlbumPanel key={target.album.id} album={target.album} neighbors={neighbors} discovery={discovery} onDiscover={onDiscover} {...shared} />
           : <ReleasePanel key={target.release.id} release={target.release} anchor={target.anchor} {...shared} />}
       </div>
     </aside>

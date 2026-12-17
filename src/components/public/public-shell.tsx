@@ -1,6 +1,7 @@
 "use client";
 
 import { Menu, Moon, Sun, X } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -8,7 +9,11 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { NowPlayingPill } from "@/components/public/now-playing";
 import { SiteMuteButton } from "@/components/public/site-audio";
 import { setTheme, useTheme } from "@/components/public/theme";
-import { VisitorRecap } from "@/components/public/visitor-recap";
+
+const VisitorRecap = dynamic(
+  () => import("@/components/public/visitor-recap").then((mod) => mod.VisitorRecap),
+  { ssr: false },
+);
 
 export const publicNav = [
   { href: "/", label: "Albums" },
@@ -16,8 +21,6 @@ export const publicNav = [
   { href: "/genres", label: "Genres" },
   { href: "/graph", label: "Graph" },
   { href: "/listen-to", label: "Listen-to" },
-  { href: "/lists", label: "Lists" },
-  { href: "/posts", label: "Posts" },
   { href: "/stats", label: "Stats" },
 ] as const;
 

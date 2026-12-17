@@ -1,6 +1,6 @@
 // Client-safe catalog filter model shared by the public catalog UI and its server page.
 
-export const catalogPageSize = 60;
+export const catalogPageSize = 24;
 
 export const catalogSorts = [
   { value: "recent", label: "Recently played" },
@@ -23,6 +23,8 @@ export type CatalogFilters = {
   releaseType: string | null;
   ratingMin: number | null;
   ratingMax: number | null;
+  favorite: boolean;
+  includeListenTo: boolean;
   explicit: boolean;
   unreleased: boolean;
   releaseFrom: string;
@@ -34,7 +36,8 @@ export type CatalogFilters = {
 /** Everything the filter drawer controls; search and sort live in the toolbar. */
 export const drawerDefaults: Omit<CatalogFilters, "q" | "sort"> = {
   artist: [], genre: [], releaseType: null, ratingMin: null, ratingMax: null,
-  explicit: false, unreleased: false, releaseFrom: "", releaseTo: "", listenedFrom: "", listenedTo: "",
+  favorite: false, includeListenTo: false, explicit: false, unreleased: false,
+  releaseFrom: "", releaseTo: "", listenedFrom: "", listenedTo: "",
 };
 
 export const emptyFilters: CatalogFilters = { q: "", sort: "recent", ...drawerDefaults };
@@ -69,6 +72,8 @@ export function filtersFromParams(params: URLSearchParams): CatalogFilters {
       ? params.get("releaseType") : null,
     ratingMin: rating(params.get("ratingMin")),
     ratingMax: rating(params.get("ratingMax")),
+    favorite: params.get("favorite") === "true",
+    includeListenTo: params.get("includeListenTo") === "true",
     explicit: params.get("explicit") === "true",
     unreleased: params.get("unreleased") === "true",
     releaseFrom: date(params.get("releaseFrom")),
@@ -89,6 +94,8 @@ export function filtersToParams(filters: CatalogFilters) {
   if (filters.releaseType) params.set("releaseType", filters.releaseType);
   if (filters.ratingMin !== null) params.set("ratingMin", String(filters.ratingMin));
   if (filters.ratingMax !== null) params.set("ratingMax", String(filters.ratingMax));
+  if (filters.favorite) params.set("favorite", "true");
+  if (filters.includeListenTo) params.set("includeListenTo", "true");
   if (filters.explicit) params.set("explicit", "true");
   if (filters.unreleased) params.set("unreleased", "true");
   for (const key of ["releaseFrom", "releaseTo", "listenedFrom", "listenedTo"] as const) {
@@ -100,7 +107,8 @@ export function filtersToParams(filters: CatalogFilters) {
 /** Number of drawer filters in use (search and sort are not counted). */
 export function activeFilterCount(filters: CatalogFilters) {
   return filters.artist.length + filters.genre.length + Number(Boolean(filters.releaseType)) +
-    Number(filters.ratingMin !== null || filters.ratingMax !== null) + Number(filters.explicit) +
+    Number(filters.ratingMin !== null || filters.ratingMax !== null) + Number(filters.favorite) +
+    Number(filters.includeListenTo) + Number(filters.explicit) +
     Number(filters.unreleased) + Number(Boolean(filters.releaseFrom || filters.releaseTo)) +
     Number(Boolean(filters.listenedFrom || filters.listenedTo));
 }

@@ -7,6 +7,7 @@ import { AlbumDialog } from "@/components/public/album-dialog";
 import { ActiveChips, FilterDrawer, activeChips } from "@/components/public/catalog-filters";
 import { CoverArt, artistLine } from "@/components/public/cover-art";
 import { Crate, statusLabel } from "@/components/public/crate";
+import { filterMonthEvent } from "@/components/public/home-hero";
 import { bootstrapVisitor } from "@/components/public/like-button";
 import { isTouchPrimary, prefersReducedMotion } from "@/components/public/theme";
 import type { AlbumDetailData, CatalogAlbum, CatalogFacets, CatalogPage, SimilarAlbumMatch } from "@/components/public/types";
@@ -168,6 +169,16 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
     const search = params.size ? `?${params}` : "";
     if (search !== window.location.search) window.history.replaceState(window.history.state, "", `/${search}`);
   }, [key, open]);
+
+  useEffect(() => {
+    const onMonth = (event: Event) => {
+      const detail = (event as CustomEvent<{ from?: string; to?: string }>).detail;
+      if (!detail?.from || !detail?.to) return;
+      update({ ...drawerDefaults, listenedFrom: detail.from, listenedTo: detail.to });
+    };
+    window.addEventListener(filterMonthEvent, onMonth);
+    return () => window.removeEventListener(filterMonthEvent, onMonth);
+  }, [update]);
 
   useEffect(() => {
     void bootstrapVisitor();
@@ -474,6 +485,57 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
           </button>
         </div>
 
+        <div className="quick-shelf" role="group" aria-label="Quick shelves">
+          <button
+            type="button"
+            className="shelf-pill"
+            aria-pressed={!filters.favorite && filters.ratingMin === null && !filters.includeListenTo && !filters.releaseType && !filters.genre.length && !filters.artist.length && !filters.listenedFrom && !filters.releaseFrom && !filters.q}
+            onClick={() => update({ ...drawerDefaults, q: "" })}
+          >
+            All played
+          </button>
+          <button
+            type="button"
+            className="shelf-pill"
+            aria-pressed={filters.favorite}
+            onClick={() => update({ favorite: !filters.favorite })}
+          >
+            ★ Favorites
+          </button>
+          <button
+            type="button"
+            className="shelf-pill"
+            aria-pressed={filters.ratingMin === 80 && filters.ratingMax === null}
+            onClick={() => update(filters.ratingMin === 80 && filters.ratingMax === null ? { ratingMin: null, ratingMax: null } : { ratingMin: 80, ratingMax: null, sort: "rating" })}
+          >
+            80+ Rated
+          </button>
+          <button
+            type="button"
+            className="shelf-pill"
+            aria-pressed={filters.releaseType === "album"}
+            onClick={() => update({ releaseType: filters.releaseType === "album" ? null : "album" })}
+          >
+            LPs
+          </button>
+          <button
+            type="button"
+            className="shelf-pill"
+            aria-pressed={filters.releaseType === "ep"}
+            onClick={() => update({ releaseType: filters.releaseType === "ep" ? null : "ep" })}
+          >
+            EPs
+          </button>
+          <button
+            type="button"
+            className="shelf-pill"
+            aria-pressed={filters.includeListenTo}
+            onClick={() => update({ includeListenTo: !filters.includeListenTo })}
+          >
+            + Listen-to
+          </button>
+        </div>
+
         {drawerOpen && <FilterDrawer id="catalog-filters" filters={filters} facets={facets} update={update} />}
 
         <div className="status-strip">
@@ -519,7 +581,7 @@ export function Catalog({ initialFilters, initialPage, facets, initialAlbum }: {
 
       {previewAlbum && (
         <div className="preview-dock" aria-live="polite">
-          <span className="dock-cover"><CoverArt album={previewAlbum} artists={previewAlbum.artists} /></span>
+          <span className="dock-cover"><CoverArt album={previewAlbum} artists={previewAlbum.artists} sizes="48px" thumbWidth={96} /></span>
           <span className="dock-info">
             <span className="dock-title">{previewAlbum.title}</span>
             <span className="dock-sub">

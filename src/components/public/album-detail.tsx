@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, Check, ChevronLeft, ChevronRight, Disc3, ExternalLink, Heart, Link2, Pause, Play, Star, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, Compass, Disc3, ExternalLink, Heart, Link2, Pause, Play, SkipBack, SkipForward, Star, X } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
@@ -23,7 +23,7 @@ const restoreGraceMs = 240;
 const restSheen = { x: 32, y: 26 };
 
 /** 3D tilt sleeve. The rAF loop only runs while the sleeve is easing toward its target, then stops. */
-function SleeveStage({ album, pulled }: { album: CatalogAlbum; pulled: boolean }) {
+function SleeveStage({ album, pulled, playing }: { album: CatalogAlbum; pulled: boolean; playing: boolean }) {
   const scene = useRef<HTMLDivElement>(null);
   const rig = useRef<HTMLDivElement>(null);
   const motion = useRef({
@@ -82,7 +82,7 @@ function SleeveStage({ album, pulled }: { album: CatalogAlbum; pulled: boolean }
 
   return (
     <div
-      ref={scene} className="tilt-scene" data-pulled={pulled || undefined} data-static={reduced || undefined}
+      ref={scene} className="tilt-scene" data-pulled={pulled || undefined} data-playing={playing || undefined} data-static={reduced || undefined}
       onPointerMove={(event) => aim(event.clientX, event.clientY)}
       onPointerDown={(event) => {
         if (event.pointerType !== "mouse") event.currentTarget.setPointerCapture(event.pointerId);
@@ -91,9 +91,9 @@ function SleeveStage({ album, pulled }: { album: CatalogAlbum; pulled: boolean }
       onPointerUp={rest} onPointerLeave={rest} onPointerCancel={rest}
     >
       <div ref={rig} className="tilt-rig">
-        <VinylDisc album={album} className="stage-vinyl" />
+        <VinylDisc album={album} className="stage-vinyl" loadLabel />
         <div className="tilt-card">
-          <CoverArt album={album} artists={album.artists} eager />
+          <CoverArt album={album} artists={album.artists} sizes="(max-width: 639px) 220px, 320px" thumbWidth={480} eager />
           <div className="tilt-sheen" />
         </div>
       </div>
@@ -192,6 +192,112 @@ function Section({ title, meta, children }: { title: string; meta?: ReactNode; c
       <h3 className="section-heading"><span className="section-label">{title}</span>{meta && <span className="section-meta">{meta}</span>}</h3>
       {children}
     </section>
+  );
+}
+
+function formatSec(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const whole = Math.floor(seconds);
+  const mins = Math.floor(whole / 60);
+  const secs = String(whole % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
+function PreviewDeckBar({
+  tracks,
+  queue,
+  owner,
+}: {
+  tracks: AlbumDetailData["tracks"];
+  queue: ReturnType<typeof albumPreviewQueue>;
+  owner: string;
+}) {
+  const controller = useSiteAudio();
+  const audio = useSiteAudioSnapshot();
+  const [timing, setTiming] = useState({ currentTime: 0, duration: 30 });
+  const isOwner = audio.owner === owner && Boolean(audio.clip && !audio.clip.id.startsWith(auditionPrefix));
+  const activeClip = isOwner ? audio.clip : null;
+  const playing = isOwner && isAudioPlaying(audio.status);
+  const currentIdx = activeClip ? queue.findIndex((c) => c.id === activeClip.id) : -1;
+  const fallbackClip = firstAlbumPreview(queue);
+  const shownClip = currentIdx >= 0 ? queue[currentIdx] : fallbackClip;
+  const shownTrack = shownClip ? tracks.find((t) => t.id === shownClip.id) : null;
+
+  useEffect(() => {
+    if (!playing) return;
+    const tick = () => {
+      const next = controller.getPlaybackTiming(owner);
+      if (next) setTiming({ currentTime: next.currentTime, duration: next.duration || 30 });
+    };
+    tick();
+    const id = window.setInterval(tick, 200);
+    return () => window.clearInterval(id);
+  }, [controller, owner, playing, activeClip?.id]);
+
+  if (!queue.length || !shownClip) return null;
+
+  const duration = timing.duration > 0 ? timing.duration : 30;
+  const current = isOwner ? Math.min(timing.currentTime, duration) : 0;
+  const pct = duration > 0 ? (current / duration) * 100 : 0;
+  const canStep = queue.length > 1;
+  const step = (delta: number) => {
+    const base = currentIdx >= 0 ? currentIdx : 0;
+    const next = queue[(base + delta + queue.length) % queue.length];
+    if (next) {
+      setTiming({ currentTime: 0, duration: 30 });
+      controller.play(owner, next, queue);
+    }
+  };
+
+  return (
+    <div className="detail-deck" role="region" aria-label="Album preview player" data-playing={playing || undefined}>
+      <button
+        type="button"
+        className="deck-play-btn"
+        aria-label={playing ? `Pause ${shownTrack?.title ?? "preview"}` : `Play ${shownTrack?.title ?? "preview"}`}
+        onClick={() => (playing ? controller.pause(owner) : controller.play(owner, shownClip, queue))}
+      >
+        {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+      </button>
+      {canStep && (
+        <div className="deck-step-group">
+          <button type="button" className="deck-step-btn" aria-label="Previous preview track" onClick={() => step(-1)}>
+            <SkipBack size={13} aria-hidden="true" />
+          </button>
+          <button type="button" className="deck-step-btn" aria-label="Next preview track" onClick={() => step(1)}>
+            <SkipForward size={13} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+      <div className="deck-main">
+        <div className="deck-meta">
+          <span className="deck-track-title">{shownTrack?.title ?? "30s preview"}</span>
+          <span className="deck-time num">
+            {audio.owner === owner && audio.status === "blocked" ? "Tap play to listen"
+              : audio.owner === owner && audio.status === "error" ? "Preview unavailable"
+              : `${formatSec(current)} / ${formatSec(duration)}`}
+          </span>
+        </div>
+        <input
+          type="range"
+          className="deck-scrub"
+          min={0}
+          max={duration}
+          step={0.1}
+          value={current}
+          aria-label="Seek preview"
+          aria-valuetext={`${formatSec(current)} of ${formatSec(duration)}`}
+          style={{ "--fill": `${pct}%` } as React.CSSProperties}
+          onKeyDown={(event) => event.stopPropagation()}
+          onChange={(event) => {
+            const val = Number(event.target.value);
+            setTiming((prev) => ({ ...prev, currentTime: val }));
+            if (!isOwner) controller.play(owner, shownClip, queue);
+            controller.seek(owner, val);
+          }}
+        />
+      </div>
+    </div>
   );
 }
 
@@ -559,12 +665,13 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
     ? audio.clip.id.slice(auditionPrefix.length)
     : null;
   const auditionStatus = activeAuditionId ? audio.status : null;
+  const isMainPlaying = audio.owner === owner && !activeAuditionId && !audio.muted && isAudioPlaying(audio.status);
 
   return (
     <div className="detail-stack" data-has-similar={hasSimilarSection || undefined}>
       <div className="detail-sheet">
         <div className="detail-stage">
-          <SleeveStage key={album.id} album={album} pulled={pulled} />
+          <SleeveStage key={album.id} album={album} pulled={pulled} playing={isMainPlaying} />
           <div className="stage-controls">
             {nav && (
               <button type="button" className="stage-btn" onClick={nav.prev} disabled={!nav.prev} aria-label="Previous album">
@@ -631,6 +738,11 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
                   Open in Spotify <ExternalLink aria-hidden="true" />
                 </a>
               )}
+              {album.status !== "in_progress" && (
+                <Link className="btn-secondary" href={`/graph?album=${encodeURIComponent(album.slug)}`} onClick={onClose}>
+                  <Compass aria-hidden="true" /> On graph
+                </Link>
+              )}
               {album.status !== "in_progress" && (detail
                 ? <LikeButton key={album.id} targetType="album" targetId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
                 : <span className="like-btn is-placeholder" aria-hidden="true" />)}
@@ -647,6 +759,7 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
             </div>
 
             <Facts album={album} detail={detail} totalMs={totalMs} />
+            {detail && queue.length > 0 && <PreviewDeckBar tracks={detail.tracks} queue={queue} owner={owner} />}
           </div>
 
           <div className="detail-content-wrap">

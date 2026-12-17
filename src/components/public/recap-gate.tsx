@@ -170,7 +170,7 @@ export function RecapGate({
               } as CSSProperties}
             >
               <span className="rc-float-art">
-                <CoverArt album={album} artists={album.artists} sizes="180px" eager={index < 8} />
+                <CoverArt album={album} artists={album.artists} sizes="180px" thumbWidth={192} eager={index < 8} />
               </span>
             </div>
           );

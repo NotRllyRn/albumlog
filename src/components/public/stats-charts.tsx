@@ -59,17 +59,34 @@ function axisTicks(max: number) {
 }
 
 /**
- * Pixel-accurate SVG bar chart: measured width, so text never stretches. Each bar is focusable and
- * announces its value; the same tooltip shows on hover and keyboard focus.
+ * Pixel-accurate SVG bar chart: measured width, so text never stretches. Each populated bar can
+ * optionally respond to click/Enter/Space for crate drilldowns.
  */
-export function BarChart({ bars, label, height = 190, unit, marker, highlight = "max" }: {
-  bars: Bar[]; label: string; height?: number; unit: string;
+export function BarChart({
+  bars,
+  label,
+  height = 190,
+  unit,
+  marker,
+  showMarkerLabel = false,
+  highlight = "max",
+  selectedKey = null,
+  onSelectBar,
+}: {
+  bars: Bar[];
+  label: string;
+  height?: number;
+  unit: string;
   /** value is in bar-index units (bar i is centered at i). */
-  marker?: { value: number; label: string } | null; highlight?: "max" | "last" | "none";
+  marker?: { value: number; label: string } | null;
+  showMarkerLabel?: boolean;
+  highlight?: "max" | "last" | "none";
+  selectedKey?: string | null;
+  onSelectBar?: (bar: Bar) => void;
 }) {
   const [wrap, width] = useWidth<HTMLDivElement>();
   const [active, setActive] = useState<number | null>(null);
-  const top = marker ? 30 : 14;
+  const top = marker && showMarkerLabel ? 30 : 14;
   const bottom = 26;
   const left = 30;
   const plotH = height - top - bottom;
@@ -107,13 +124,31 @@ export function BarChart({ bars, label, height = 190, unit, marker, highlight = 
             const x = left + slot * index + (slot - barW) / 2;
             const h = Math.max(bar.value > 0 ? 2 : 0, top + plotH - y(bar.value));
             const tick = visibleTicks.get(index);
+            const clickable = Boolean(onSelectBar && bar.value > 0);
+            const isSelected = selectedKey === bar.key;
             return (
               <g
-                key={bar.key} className="st-bar-g" tabIndex={0} role="img" aria-label={`${bar.label}: ${bar.value} ${unit}. ${bar.detail}`}
-                data-active={active === index || undefined}
-                data-dim={(active !== null && active !== index) || undefined}
+                key={bar.key}
+                className="st-bar-g"
+                tabIndex={0}
+                role={clickable ? "button" : "img"}
+                aria-label={`${bar.label}: ${bar.value} ${unit}. ${bar.detail}`}
+                aria-pressed={clickable ? isSelected : undefined}
+                data-clickable={clickable || undefined}
+                data-selected={isSelected || undefined}
+                data-active={(active === index || isSelected) || undefined}
+                data-dim={((active !== null && active !== index) || (active === null && selectedKey !== null && !isSelected)) || undefined}
                 data-peak={(highlight === "max" ? bar.value > 0 && bar.value === peak : highlight === "last" && index === bars.length - 1) || undefined}
-                onPointerEnter={() => setActive(index)} onFocus={() => setActive(index)} onBlur={() => setActive(null)}
+                onPointerEnter={() => setActive(index)}
+                onFocus={() => setActive(index)}
+                onBlur={() => setActive(null)}
+                onClick={clickable ? () => onSelectBar?.(bar) : undefined}
+                onKeyDown={clickable ? (event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelectBar?.(bar);
+                  }
+                } : undefined}
               >
                 <rect className="st-hit" x={left + slot * index} y={top} width={slot} height={plotH} />
                 <rect className="st-bar" x={x} y={top + plotH - h} width={barW} height={h} rx={Math.min(3, barW / 3)} />
@@ -123,8 +158,10 @@ export function BarChart({ bars, label, height = 190, unit, marker, highlight = 
           })}
           {marker && (
             <g className="st-marker" aria-hidden="true">
-              <line x1={markerX} x2={markerX} y1={top - 12} y2={top + plotH} />
-              <text x={Math.max(28, Math.min(width - 28, markerX))} y={12} textAnchor="middle">{marker.label}</text>
+              <line x1={markerX} x2={markerX} y1={top - 6} y2={top + plotH} />
+              {showMarkerLabel && (
+                <text x={Math.max(42, Math.min(width - 42, markerX))} y={12} textAnchor="middle">{marker.label}</text>
+              )}
             </g>
           )}
         </svg>
@@ -132,7 +169,7 @@ export function BarChart({ bars, label, height = 190, unit, marker, highlight = 
       {tip && active !== null && (
         <div
           className="st-tip mono" aria-hidden="true"
-          style={{ left: Math.min(Math.max(left + slot * active + slot / 2, 70), Math.max(70, width - 70)), top: y(tip.value) }}
+          style={{ left: Math.min(Math.max(left + slot * active + slot / 2, 76), Math.max(76, width - 76)), top: y(tip.value) }}
         >
           <b>{tip.label}</b> {tip.value} {unit}
           <span>{tip.detail}</span>

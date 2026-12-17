@@ -15,7 +15,7 @@ export function isMediaPath(path: string) {
     mediaType(path) !== null;
 }
 
-export const THUMBNAIL_WIDTHS = [96, 192, 320] as const;
+export const THUMBNAIL_WIDTHS = [96, 192, 320, 480] as const;
 export type ThumbnailWidth = (typeof THUMBNAIL_WIDTHS)[number];
 
 export function parseThumbnailWidth(raw: string | null): ThumbnailWidth | null {

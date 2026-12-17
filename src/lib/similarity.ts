@@ -313,6 +313,53 @@ export type AlbumGraph = Omit<Awaited<ReturnType<typeof getAlbumGraphData>>, "no
   nodes: (AlbumSummary & { x: number; y: number })[];
 };
 
+export type CompactAlbumGraph = {
+  nodes: {
+    id: string;
+    slug: string;
+    title: string;
+    status: AlbumSummary["status"];
+    coverPath: string | null;
+    coverUrl: string | null;
+    x: number;
+    y: number;
+  }[];
+  /** Indexed edge tuples: [sourceIndex, targetIndex, similarity] */
+  edges: [number, number, number][];
+  modelCoverage: { metadata: number; effnet: number; clap: number };
+};
+
+export function compactAlbumGraph(graph: AlbumGraph): CompactAlbumGraph {
+  const idToIndex = new Map<string, number>();
+  const nodes = graph.nodes.map((node, index) => {
+    idToIndex.set(node.id, index);
+    return {
+      id: node.id,
+      slug: node.slug,
+      title: node.title,
+      status: node.status,
+      coverPath: node.coverPath,
+      // Omit redundant remote coverUrl when a local WebP thumbnail coverPath is present.
+      coverUrl: node.coverPath ? null : node.coverUrl,
+      x: Math.round(node.x * 10) / 10,
+      y: Math.round(node.y * 10) / 10,
+    };
+  });
+  const edges: [number, number, number][] = [];
+  for (const edge of graph.edges) {
+    const s = idToIndex.get(edge.source);
+    const t = idToIndex.get(edge.target);
+    if (s === undefined || t === undefined) continue;
+    edges.push([s, t, Math.round(edge.similarity * 1000) / 1000]);
+  }
+  return { nodes, edges, modelCoverage: graph.modelCoverage };
+}
+
+export async function getCompactAlbumGraphJson(db: Database, options: GraphOptions = {}) {
+  const full = JSON.parse(await getAlbumGraphJson(db, options)) as AlbumGraph;
+  return JSON.stringify(compactAlbumGraph(full));
+}
+
 const layoutVersion = "3";
 type GraphRevision = { revision: string; layoutRevision: string };
 async function readGraphRevision(db: GraphReader, includeHidden: boolean) {

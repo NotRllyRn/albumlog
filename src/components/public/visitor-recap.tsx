@@ -1,6 +1,7 @@
 "use client";
 
 import { Disc3, X } from "lucide-react";
+import dynamic from "next/dynamic";
 import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
@@ -8,7 +9,6 @@ import { albumModalClosedEvent, openAlbumEvent } from "@/components/public/catal
 import { useSiteAudio, useSiteAudioSnapshot } from "@/components/public/site-audio";
 import type { RecapData } from "@/components/public/types";
 import { buildIntroBeats, buildRecapBeats } from "./recap-beats";
-import { RecapGate } from "./recap-gate";
 import {
   crossfadeMs,
   dedupeAlbums,
@@ -20,7 +20,9 @@ import {
   type RecapAlbum,
   type ResumeSnapshot,
 } from "./recap-model";
-import { ListeningRoom } from "./recap-stage";
+
+const RecapGate = dynamic(() => import("./recap-gate").then((mod) => mod.RecapGate), { ssr: false });
+const ListeningRoom = dynamic(() => import("./recap-stage").then((mod) => mod.ListeningRoom), { ssr: false });
 
 const lastVisitedKey = "albumlog_last_visited_at";
 const introSeenKey = "albumlog_intro_seen";
@@ -119,58 +121,11 @@ export function VisitorRecap() {
   const router = useRouter();
   const prevPathRef = useRef(pathname);
 
-  // Auto-launch on `/` for first-time visitors and returning visitors with new activity.
+  // On `/` avoid auto-fetching the heavy recap payload or hijacking first paint on poor connections.
+  // Visitors launch the Listening Room on demand via the Hero button, floating pill, or /stats "Replay recap".
   useEffect(() => {
     if (pathname !== "/" || autoCheckedRef.current) return;
-
     autoCheckedRef.current = true;
-    let settled = false;
-    const abort = new AbortController();
-    const { signal } = abort;
-    const last = read(local, lastVisitedKey);
-    const valid = last && Number.isFinite(Date.parse(last)) ? last : null;
-
-    if (valid) {
-      fetchRecap(signal, valid).then((data) => {
-        if (signal.aborted) return;
-        settled = true;
-        if (data.hasNewActivity) {
-          const mode: Mode = { kind: "recap", data, replay: false, needsGate: true, startIndex: 0, resume: null, openNonce: ++openNonceRef.current };
-          setReplayMode(mode);
-          if (hasOpenDialog()) pendingAutoModeRef.current = mode;
-          else setStory(mode);
-        } else {
-          markVisited(data.asOf, { rebaseIfMatches: valid });
-        }
-      }, () => {
-        /* Allow retry on next visit if fetch failed. */
-        if (!signal.aborted) autoCheckedRef.current = false;
-      });
-    } else if (!read(local, introSeenKey)) {
-      const openIntro = (data: RecapData | null) => {
-        if (signal.aborted) return;
-        settled = true;
-        const mode: Mode = { kind: "intro", data, replay: false, needsGate: true, startIndex: 0, resume: null, openNonce: ++openNonceRef.current };
-        setReplayMode(mode);
-        if (hasOpenDialog()) pendingAutoModeRef.current = mode;
-        else setStory(mode);
-      };
-      fetchRecap(signal).then(openIntro, () => openIntro(null));
-    } else {
-      // Repair missing/invalid lastVisitedAt when introSeen is already set by fetching server asOf.
-      fetchRecap(signal).then((data) => {
-        if (signal.aborted) return;
-        settled = true;
-        markVisited(data.asOf);
-      }, () => {
-        if (!signal.aborted) autoCheckedRef.current = false;
-      });
-    }
-
-    return () => {
-      abort.abort();
-      if (!settled) autoCheckedRef.current = false;
-    };
   }, [pathname]);
 
   // Clear automatic gate/story and suspended mid-recap session when leaving `/`.

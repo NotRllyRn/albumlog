@@ -6,7 +6,7 @@ import { toJson } from "@/components/public/types";
 import { catalogPageSize, emptyFilters, filtersFromParams, filtersToParams } from "@/lib/catalog-filters";
 import { hashVisitorToken, visitorCookie } from "@/lib/likes";
 import { getCatalogFacets, getPublicAlbum, getPublicCatalog, parseCatalogQuery } from "@/lib/public-catalog";
-import { getStats } from "@/lib/stats";
+import { getHomeHeroStats } from "@/lib/stats";
 
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 
@@ -35,7 +35,7 @@ export default async function CatalogPage({ searchParams }: { searchParams: Sear
     getPublicCatalog(query.data!),
     getCatalogFacets(),
     slug && slug.length <= 255 && !slug.includes("\0") ? getPublicAlbum(slug, visitorHash) : null,
-    getStats("all"),
+    getHomeHeroStats(),
   ]);
 
   return (

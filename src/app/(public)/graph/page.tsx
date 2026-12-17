@@ -2,15 +2,22 @@ import type { Metadata } from "next";
 import { connection } from "next/server";
 
 import { SimilarityGraph } from "@/components/public/graph/similarity-graph";
-import type { GraphData } from "@/components/public/graph/types";
 import { getDatabase } from "@/db";
-import { getAlbumGraphJson } from "@/lib/similarity";
+import { DEFAULT_HYBRID_MIN_SIMILARITY } from "@/lib/graph-layout";
+import { getCompactAlbumGraphJson, type CompactAlbumGraph } from "@/lib/similarity";
 
 export const metadata: Metadata = { title: "Graph" };
 
-export default async function GraphPage() {
+export default async function GraphPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ album?: string }>;
+}) {
   await connection();
-  // Reuses the API's revision-checked JSON cache, so the first paint matches GET /api/similarity/graph.
-  const initial = JSON.parse(await getAlbumGraphJson(getDatabase().db)) as GraphData;
-  return <SimilarityGraph initial={initial} />;
+  const [raw, params] = await Promise.all([
+    getCompactAlbumGraphJson(getDatabase().db, { mode: "hybrid", minSimilarity: DEFAULT_HYBRID_MIN_SIMILARITY }),
+    searchParams,
+  ]);
+  const initial = JSON.parse(raw) as CompactAlbumGraph;
+  return <SimilarityGraph initial={initial} initialAlbumSlug={params.album ?? null} />;
 }

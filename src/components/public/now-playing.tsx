@@ -105,7 +105,7 @@ export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun;
     >
       <div className="hh-room">
         <NowPlaying3D
-          checked={checked} cover={cover}
+          checked={checked} cover={cover} playing={Boolean(track)}
           trackKey={track ? JSON.stringify(
             track.spotifyAlbumId
               ? ["release", track.spotifyAlbumId]
@@ -113,8 +113,8 @@ export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun;
           ) : null}
           fallback={track ? (
             // eslint-disable-next-line @next/next/no-img-element
-            cover ? <img className="cover-img" src={cover} alt="" decoding="async" /> : <span className="np-fallback-title">{track.albumTitle ?? track.title}</span>
-          ) : last ? <CoverArt album={last} artists={last.artists} eager /> : null}
+            cover ? <img className="cover-img" src={cover} alt="" decoding="async" fetchPriority="high" /> : <span className="np-fallback-title">{track.albumTitle ?? track.title}</span>
+          ) : last ? <CoverArt album={last} artists={last.artists} sizes="220px" thumbWidth={320} eager /> : null}
         />
       </div>
 
@@ -149,7 +149,7 @@ export function NowPlayingHero({ lastSpun, stats, aside }: { lastSpun: LastSpun;
           </>
         ) : last ? (
           <>
-            <span className="np-last-cover"><CoverArt album={last} artists={last.artists} eager sizes="72px" /></span>
+            <span className="np-last-cover"><CoverArt album={last} artists={last.artists} eager sizes="72px" thumbWidth={192} /></span>
             <h2 className="np-title">
               {lastSpun.inProgress ? last.title : <Link href={`/?album=${encodeURIComponent(last.slug)}`}>{last.title}</Link>}
             </h2>

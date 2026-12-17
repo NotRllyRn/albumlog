@@ -184,9 +184,9 @@ function SimilarSleeveCard({
       >
         <span ref={scene} className="similar-visual">
           <span ref={rig} className="similar-rig">
-            <VinylDisc album={match} className="similar-vinyl" />
+            <VinylDisc album={match} className="similar-vinyl" loadLabel={isHoveredOrFocused || isAuditioning} />
             <span className="similar-jacket">
-              <CoverArt album={match} artists={match.artists} sizes="(max-width: 719px) 44vw, 220px" />
+              <CoverArt album={match} artists={match.artists} sizes="(max-width: 719px) 44vw, 220px" thumbWidth={320} />
               <span className="tilt-sheen" aria-hidden="true" />
             </span>
           </span>

@@ -57,9 +57,15 @@ const Sleeve = memo(function Sleeve({ album, index, state, front, eager, onLift,
         onBlur={() => onBlur(index)}
         onClick={(event) => onActivate(index, event.currentTarget)}
       >
-        <VinylDisc album={album} className="sleeve-vinyl" />
+        <VinylDisc album={album} className="sleeve-vinyl" loadLabel={state === "lifted" || state === "picked"} />
         <span className="sleeve-jacket">
-          <CoverArt album={album} artists={album.artists} eager={eager} />
+          <CoverArt
+            album={album}
+            artists={album.artists}
+            eager={eager}
+            sizes="(max-width: 639px) 44vw, (max-width: 1199px) 22vw, 190px"
+            thumbWidth={320}
+          />
           <span className="sleeve-spine">
             <span className="spine-title">{album.title}</span>
             {album.status === "listen_to" ? <span className="spine-stamp queued">Queued</span>
@@ -115,7 +121,7 @@ export function Crate({ albums, lifted, picked, onLift, onActivate, onBlur, onLe
       <div className="crate-grid">
         {albums.map((album, index) => (
           <Sleeve
-            key={album.id} album={album} index={index} state={stateOf(index)} front={index >= frontFrom} eager={index < 14}
+            key={album.id} album={album} index={index} state={stateOf(index)} front={index >= frontFrom} eager={index < 5}
             onLift={onLift} onActivate={onActivate} onBlur={onBlur}
           />
         ))}

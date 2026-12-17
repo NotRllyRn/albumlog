@@ -4,6 +4,7 @@ import { ArrowUpRight, LayoutGrid, List, LocateFixed, Maximize, Minus, Orbit, Pl
 import Link from "next/link";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
+import { AlbumSheetHost, type SheetSeed } from "@/components/public/album-sheet-host";
 import type { AtlasCanvasEngine, AtlasEdgeInput, AtlasNodeInput } from "@/components/public/atlas-canvas";
 import { albumHue, CoverArt } from "@/components/public/cover-art";
 import {
@@ -153,6 +154,7 @@ function ArtistInspector({
   const titleRef = useRef<HTMLHeadingElement>(null);
   const onCloseRef = useRef(onClose);
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
+  const [sheetSeed, setSheetSeed] = useState<SheetSeed | null>(null);
   const showAllReleases = expandedSlug === artist.slug;
 
   useEffect(() => {
@@ -176,7 +178,7 @@ function ArtistInspector({
       };
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || document.querySelector("dialog.album-dialog[open]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onCloseRef.current();
@@ -249,7 +251,23 @@ function ArtistInspector({
                 const score = formatRating(album.rating);
                 return (
                   <li key={album.id}>
-                    <Link href={`/?album=${encodeURIComponent(album.slug)}`} className="atlas-album-row">
+                    <button
+                      type="button"
+                      className="atlas-album-row"
+                      onClick={() => setSheetSeed({
+                        id: album.id,
+                        slug: album.slug,
+                        title: album.title,
+                        status: album.status,
+                        rating: album.rating,
+                        favorite: album.favorite,
+                        releaseType: album.releaseType,
+                        releaseYear: album.releaseYear,
+                        coverPath: album.coverPath,
+                        coverUrl: album.coverUrl,
+                        artists: [{ id: artist.id, slug: artist.slug, name: artist.name }],
+                      })}
+                    >
                       <span className="atlas-mini-cover">
                         <CoverArt album={album} artists={[{ name: artist.name }]} thumbWidth={96} />
                       </span>
@@ -267,7 +285,7 @@ function ArtistInspector({
                       >
                         {score ? `${score}` : album.status === "listen_to" ? "Queue" : "—"}
                       </span>
-                    </Link>
+                    </button>
                   </li>
                 );
               })}
@@ -335,26 +353,32 @@ function ArtistInspector({
 
   if (!standalone) {
     return (
-      <aside className="inspector atlas-inspector" aria-labelledby="artist-inspector-title">
-        {content}
-      </aside>
+      <>
+        <aside className="inspector atlas-inspector" aria-labelledby="artist-inspector-title">
+          {content}
+        </aside>
+        <AlbumSheetHost seed={sheetSeed} onClose={() => setSheetSeed(null)} />
+      </>
     );
   }
   return (
-    <dialog
-      ref={dialogRef}
-      className="atlas-drawer-dialog"
-      aria-labelledby="artist-inspector-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div className="atlas-drawer-sheet">{content}</div>
-    </dialog>
+    <>
+      <dialog
+        ref={dialogRef}
+        className="atlas-drawer-dialog"
+        aria-labelledby="artist-inspector-title"
+        onCancel={(event) => {
+          event.preventDefault();
+          onClose();
+        }}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) onClose();
+        }}
+      >
+        <div className="atlas-drawer-sheet">{content}</div>
+      </dialog>
+      <AlbumSheetHost seed={sheetSeed} onClose={() => setSheetSeed(null)} />
+    </>
   );
 }
 

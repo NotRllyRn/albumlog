@@ -1,24 +1,37 @@
 "use client";
 
+import { Disc3 } from "lucide-react";
 import Link from "next/link";
 import { useSyncExternalStore } from "react";
 
 import { NowPlayingHero, type LastSpun } from "@/components/public/now-playing";
+import { replayRecapEvent } from "@/components/public/recap-model";
 import { BarChart, fillMonths, PeakKey, type Bar } from "@/components/public/stats-charts";
-import type { StatsData } from "@/components/public/types";
+import type { HomeHeroStatsData } from "@/components/public/types";
 
 const monthShort = new Intl.DateTimeFormat("en", { month: "short", timeZone: "UTC" });
 const monthLong = new Intl.DateTimeFormat("en", { month: "long", year: "numeric", timeZone: "UTC" });
 const integer = new Intl.NumberFormat("en");
 
+export const filterMonthEvent = "albumlog:filter-month";
+
+function monthBounds(monthKey: string) {
+  const [y, m] = monthKey.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return {
+    from: `${monthKey}-01`,
+    to: `${monthKey}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
 /** The trailing 12 calendar months (UTC), ending this month, with empty months kept as zero bars. */
-function lastTwelveMonths(rows: StatsData["monthlyCadence"], now = new Date()): Bar[] {
+function lastTwelveMonths(rows: HomeHeroStatsData["monthlyCadence"], now = new Date()): Bar[] {
   const end = now.toISOString().slice(0, 7);
   return fillMonths(rows, end, end).map(({ month, albums }) => {
     const date = new Date(`${month}-01T00:00:00Z`);
     return {
       key: month, value: albums, label: monthLong.format(date),
-      detail: albums === 0 ? "Quiet month" : "Front to back",
+      detail: albums === 0 ? "Quiet month" : "Click to filter crate",
       tick: date.getUTCMonth() % 3 === 0 ? monthShort.format(date) : "",
     };
   });
@@ -32,13 +45,13 @@ function subscribePhone(onChange: () => void) {
 }
 /** Phones get a short strip chart so the crate still peeks above the fold. */
 function useChartHeight() {
-  return useSyncExternalStore(subscribePhone, () => (window.matchMedia(phoneQuery).matches ? 92 : 150), () => 150);
+  return useSyncExternalStore(subscribePhone, () => (window.matchMedia(phoneQuery).matches ? 92 : 148), () => 148);
 }
 
-export function HomeHero({ stats }: { stats: StatsData }) {
-  const latest = stats.recentEvents[0];
+export function HomeHero({ stats }: { stats: HomeHeroStatsData }) {
   const lastSpun: LastSpun = stats.lastSpun
-    ?? (latest?.album ? { album: latest.album, listenedAt: latest.listenedAt, inProgress: false } : null);
+    ? { album: stats.lastSpun.album, listenedAt: stats.lastSpun.listenedAt, inProgress: stats.lastSpun.inProgress }
+    : null;
   const { summary } = stats;
   const months = lastTwelveMonths(stats.monthlyCadence);
   const chartHeight = useChartHeight();
@@ -71,10 +84,29 @@ export function HomeHero({ stats }: { stats: StatsData }) {
               <PeakKey bars={months} />
             </p>
           </div>
-          <BarChart bars={months} label="Albums logged per month, last 12 months" unit="albums" height={chartHeight} />
+          <BarChart
+            bars={months}
+            label="Albums logged per month, last 12 months"
+            unit="albums"
+            height={chartHeight}
+            onSelectBar={(bar) => {
+              if (bar.value <= 0) return;
+              const bounds = monthBounds(bar.key);
+              window.dispatchEvent(new CustomEvent(filterMonthEvent, { detail: bounds }));
+              document.querySelector(".catalog-controls")?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }}
+          />
           <nav className="hh-links" aria-label="More listening data">
             <Link href="/stats">All stats</Link>
             <Link href="/graph">Similarity graph</Link>
+            <button
+              type="button"
+              className="hh-recap-link"
+              onClick={(event) => event.currentTarget.dispatchEvent(new Event(replayRecapEvent, { bubbles: true }))}
+            >
+              <Disc3 size={13} aria-hidden="true" />
+              Listening room
+            </button>
           </nav>
         </aside>
       )}

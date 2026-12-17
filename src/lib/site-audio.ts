@@ -551,6 +551,28 @@ export function createSiteAudio() {
     return Number.isFinite(deck.currentTime) ? deck.currentTime : null;
   }
 
+  function getPlaybackTiming(owner: string) {
+    if (snapshot.owner !== owner || !snapshot.clip) return null;
+    const deck = activeDeck();
+    if (!deck || deck.getAttribute("src") !== snapshot.clip.url) return null;
+    const currentTime = Number.isFinite(deck.currentTime) ? deck.currentTime : 0;
+    const duration = Number.isFinite(deck.duration) && deck.duration > 0 ? deck.duration : 0;
+    return { currentTime, duration };
+  }
+
+  function seek(owner: string, timeSec: number) {
+    if (snapshot.owner !== owner || !snapshot.clip || !Number.isFinite(timeSec)) return;
+    const deck = activeDeck();
+    if (!deck || deck.getAttribute("src") !== snapshot.clip.url) return;
+    const max = Number.isFinite(deck.duration) && deck.duration > 0 ? Math.max(0, deck.duration - 0.15) : timeSec;
+    const target = Math.max(0, Math.min(timeSec, max));
+    try {
+      deck.currentTime = target;
+    } catch {
+      /* ignore seek before metadata */
+    }
+  }
+
   function pause(owner: string, fadeMs = 0, isNative = false) {
     if (snapshot.owner !== owner) return;
     if (!isNative) {
@@ -785,6 +807,8 @@ export function createSiteAudio() {
     crossfade,
     adopt,
     getCurrentTime,
+    getPlaybackTiming,
+    seek,
     isFadingOut: (owner?: string) => (owner ? fadingOutOwner === owner : Boolean(fadingOutOwner)),
     pause,
     setPlaybackRate,

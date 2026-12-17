@@ -102,6 +102,58 @@ export function getStats(year: z.infer<typeof statsYearInput>) {
   }, readOnly);
 }
 
+/** Lean home-hero query: skips top artists/genres, ratings, decades, and the 20-event feed. */
+export function getHomeHeroStats() {
+  const { db } = getDatabase();
+  const twelveMonthsAgo = new Date();
+  twelveMonthsAgo.setUTCDate(1);
+  twelveMonthsAgo.setUTCHours(0, 0, 0, 0);
+  twelveMonthsAgo.setUTCMonth(twelveMonthsAgo.getUTCMonth() - 12);
+
+  return db.transaction(async (tx) => {
+    const scoped = tx.$with("hero_albums").as(tx.select({
+      id: albums.id, lengthMs: albums.lengthMs, listens: count(listenEvents.id).as("listen_count"),
+    }).from(albums).leftJoin(listenEvents, eq(listenEvents.albumId, albums.id))
+      .where(publicListenedAlbum).groupBy(albums.id));
+
+    const albumListens = sum(scoped.listens).mapWith(Number);
+    const [summary] = await tx.with(scoped).select({
+      totalAlbums: count(),
+      totalListens: sql<number>`coalesce(${albumListens}, 0)`.mapWith(Number),
+      totalHours: sql<number>`coalesce(sum(${scoped.lengthMs} * ${scoped.listens}), 0) / 3600000.0`.mapWith(Number),
+    }).from(scoped);
+
+    const eventMonth = sql<string>`to_char(${listenEvents.listenedAt} at time zone 'UTC', 'YYYY-MM')`;
+    const monthlyCadence = await tx.select({
+      month: eventMonth, albums: countDistinct(albums.id), listens: count(),
+    }).from(listenEvents).innerJoin(albums, eq(listenEvents.albumId, albums.id))
+      .where(and(publicListenedAlbum, gt(listenEvents.listenedAt, twelveMonthsAgo)))
+      .groupBy(eventMonth).orderBy(eventMonth);
+
+    const [latestCompleted] = await tx.select({ event: listenEvents, album: albumSummaryFields })
+      .from(listenEvents).innerJoin(albums, eq(listenEvents.albumId, albums.id))
+      .where(publicListenedAlbum).orderBy(desc(listenEvents.listenedAt), asc(listenEvents.id)).limit(1);
+
+    const lastTrackAt = sql<Date>`max(${inProgressTracks.updatedAt})`.mapWith(inProgressTracks.updatedAt);
+    const [latestInProgress] = await tx.select({ album: albumSummaryFields, listenedAt: lastTrackAt })
+      .from(inProgressTracks).innerJoin(albums, eq(inProgressTracks.albumId, albums.id))
+      .where(and(eq(albums.hidden, false), eq(albums.status, "in_progress")))
+      .groupBy(albums.id).orderBy(desc(lastTrackAt)).limit(1);
+
+    const chosen = latestInProgress && (!latestCompleted || latestInProgress.listenedAt > latestCompleted.event.listenedAt)
+      ? { album: latestInProgress.album, listenedAt: latestInProgress.listenedAt, inProgress: true }
+      : latestCompleted
+        ? { album: latestCompleted.album, listenedAt: latestCompleted.event.listenedAt, inProgress: false }
+        : null;
+    const [enriched] = chosen ? await withAlbumTaxonomy(tx, [chosen.album]) : [];
+    const lastSpun = chosen && enriched
+      ? { album: enriched, listenedAt: chosen.listenedAt, inProgress: chosen.inProgress }
+      : null;
+
+    return { summary, monthlyCadence, lastSpun };
+  }, readOnly);
+}
+
 const backdropLimit = 48;
 
 async function withRecapPreviews<T extends { id: string }>(tx: Transaction, items: T[]) {

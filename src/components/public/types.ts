@@ -5,7 +5,7 @@ import type {
   getPublicGenresAtlas,
 } from "@/lib/public-discovery";
 import type { getSimilarAlbums } from "@/lib/similarity";
-import type { getNowPlaying, getRecap, getStats } from "@/lib/stats";
+import type { getHomeHeroStats, getNowPlaying, getRecap, getStats } from "@/lib/stats";
 
 /** The shape a value has after a JSON round trip (Dates become ISO strings). */
 export type Json<T> = T extends Date ? string
@@ -40,6 +40,7 @@ export type PublicArtistDetail = Json<NonNullable<Awaited<ReturnType<typeof getP
 export type QueueAlbum = Json<Awaited<ReturnType<typeof getListenTo>>>[number];
 
 export type StatsData = Json<Awaited<ReturnType<typeof getStats>>>;
+export type HomeHeroStatsData = Json<Awaited<ReturnType<typeof getHomeHeroStats>>>;
 export type RecapData = Json<Awaited<ReturnType<typeof getRecap>>>;
 export type NowPlayingData = Json<Awaited<ReturnType<typeof getNowPlaying>>>;
 

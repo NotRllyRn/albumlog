@@ -34,6 +34,7 @@ const catalogQuery = z.object({
   releaseType: z.enum(releaseType.enumValues).optional(),
   ratingMin: rating.optional(),
   ratingMax: rating.optional(),
+  favorite: bool.optional(),
   explicit: bool.optional(),
   unreleased: bool.optional(),
   releaseYearMin: releaseYear.optional(),
@@ -89,7 +90,7 @@ const sortOrders = {
 export function getPublicCatalog(query: z.infer<typeof catalogQuery>) {
   const { db } = getDatabase();
   const {
-    q, artist, genre, releaseType, ratingMin, ratingMax, explicit, unreleased, releaseYearMin, releaseYearMax,
+    q, artist, genre, releaseType, ratingMin, ratingMax, favorite, explicit, unreleased, releaseYearMin, releaseYearMax,
     releaseFrom, releaseTo, listenedFrom, listenedTo, sort, page, limit, includeListenTo,
   } = query;
 
@@ -120,6 +121,7 @@ export function getPublicCatalog(query: z.infer<typeof catalogQuery>) {
     releaseType === undefined ? undefined : eq(albums.releaseType, releaseType),
     ratingMin === undefined ? undefined : gte(albums.rating, ratingMin),
     ratingMax === undefined ? undefined : lte(albums.rating, ratingMax),
+    favorite === undefined ? undefined : eq(albums.favorite, favorite),
     explicit === undefined ? undefined : eq(albums.explicit, explicit),
     unreleased === undefined ? undefined : eq(albums.unreleased, unreleased),
     releaseYearMin === undefined ? undefined : gte(albums.releaseYear, releaseYearMin),

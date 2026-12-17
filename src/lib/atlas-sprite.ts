@@ -21,7 +21,7 @@ export type BuiltAtlasSprite = {
 };
 
 const SPRITE_FILE_PATTERN = /^(genres|artists)-[0-9a-f]{20}\.webp$/;
-const SPRITE_VERSION = "v1";
+const SPRITE_VERSION = "v2";
 
 function atlasDirectory() {
   const base = resolve(/* turbopackIgnore: true */ process.env.MEDIA_DIR || "./data/media");
@@ -182,7 +182,7 @@ export async function ensureAtlasSprite(
       },
     })
       .composite(overlays)
-      .webp({ quality: 78, effort: 4 })
+      .webp({ quality: 68, effort: 4 })
       .toBuffer();
 
     await mkdir(dir, { recursive: true });

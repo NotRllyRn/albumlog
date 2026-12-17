@@ -581,7 +581,7 @@ async function computePublicGenresAtlas(db: DiscoveryDb) {
     ensureAtlasSprite(
       "genres",
       items.map((item) => ({ id: item.id, mediaPath: item.covers[0]?.coverPath ?? null })),
-      72,
+      56,
     ),
   ]);
 
@@ -969,7 +969,7 @@ async function computePublicArtistsAtlas(db: DiscoveryDb) {
     ensureAtlasSprite(
       "artists",
       items.map((item) => ({ id: item.id, mediaPath: item.imagePath ?? null })),
-      64,
+      48,
     ),
   ]);
 
@@ -1333,28 +1333,43 @@ async function withQueueDetails<T extends { id: string }>(tx: Transaction, rows:
   return records.map((album) => ({ ...album, loggedEdition: byQueuedId.get(album.id) ?? null }));
 }
 
-export function getListenToPage(page = 1, limit = queuePageSize) {
+export function getListenToPage(page = 1, limit = queuePageSize, q = "") {
   const safePage = Number.isFinite(page) ? Math.min(maxQueuePage, Math.max(1, Math.floor(page))) : 1;
   const safeLimit = Number.isFinite(limit) ? Math.min(maxQueuePageSize, Math.max(1, Math.floor(limit))) : queuePageSize;
   const offset = (safePage - 1) * safeLimit;
+  const query = q.trim().slice(0, 120);
+  const hasSearch = [...query].length >= 2;
+  const term = hasSearch ? `%${query.replace(/[\\%_]/g, "\\$&")}%` : "";
+  const searchCond = hasSearch
+    ? sql`(a.title ilike ${term} or exists (
+        select 1 from ${albumArtists} aa join ${artists} ar on ar.id = aa.artist_id
+        where aa.album_id = a.id and ar.name ilike ${term}
+      ))`
+    : sql`true`;
   const { db } = getDatabase();
   return db.transaction(async (tx) => {
-    const [[{ total }], { rows: ranked }] = await Promise.all([
-      tx.select({ total: count() }).from(albums).where(visibleQueue),
-      tx.execute<RankedQueueRow>(sql`
-        ${scoredQueueCte()}
-        select id, popularity_score, track_spread
-        from scored
-        order by popularity_score desc nulls last, id asc
-        limit ${safeLimit} offset ${offset}
-      `),
-    ]);
+    const [{ total }] = hasSearch
+      ? (await tx.execute<{ total: number }>(sql`
+          select count(*)::int as total
+          from ${albums} a
+          where a.hidden = false and a.status = 'listen_to' and ${searchCond}
+        `)).rows
+      : await tx.select({ total: count() }).from(albums).where(visibleQueue);
+    const { rows: ranked } = await tx.execute<RankedQueueRow>(sql`
+      ${scoredQueueCte()}
+      select s.id, s.popularity_score, s.track_spread
+      from scored s
+      join ${albums} a on a.id = s.id
+      where ${searchCond}
+      order by s.popularity_score desc nulls last, s.id asc
+      limit ${safeLimit} offset ${offset}
+    `);
     return {
       albums: await loadScoredQueueAlbums(tx, ranked),
-      total,
+      total: Number(total),
       page: safePage,
       limit: safeLimit,
-      hasMore: safePage < maxQueuePage && offset + ranked.length < total,
+      hasMore: safePage < maxQueuePage && offset + ranked.length < Number(total),
     };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }

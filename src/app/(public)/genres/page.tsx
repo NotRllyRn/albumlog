@@ -22,6 +22,7 @@ export default async function GenresPage({
     if (s === undefined || t === undefined) continue;
     compactEdges.push([s, t, Math.round(e.similarity * 1000) / 1000, e.shared]);
   }
+  const initialView = params.view === "list" ? "list" : "atlas";
   const compact: CompactGenresAtlas = {
     genres: atlas.genres.map((g) => ({
       ...g,
@@ -36,13 +37,13 @@ export default async function GenresPage({
       })),
     })),
     edges: compactEdges,
-    sprite: atlas.sprite,
+    sprite: initialView === "list" ? null : atlas.sprite,
   };
   return (
     <GenresIndex
       atlas={compact}
       initialSlug={params.genre ?? null}
-      initialView={params.view === "list" ? "list" : "atlas"}
+      initialView={initialView}
     />
   );
 }
