@@ -350,8 +350,8 @@ export function compactAlbumGraph(graph: AlbumGraph): CompactAlbumGraph {
     const s = idToIndex.get(edge.source);
     const t = idToIndex.get(edge.target);
     if (s === undefined || t === undefined) continue;
-    // Floor at 4 decimals so an edge just below a threshold (e.g. 0.7299) never rounds up across the cutoff.
-    edges.push([s, t, Math.floor(edge.similarity * 10000) / 10000]);
+    // Preserve exact similarity floats so packed edges never cross any threshold boundary.
+    edges.push([s, t, edge.similarity]);
   }
   return { nodes, edges, modelCoverage: graph.modelCoverage };
 }

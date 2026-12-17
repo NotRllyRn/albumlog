@@ -45,7 +45,11 @@ function toCatalogAlbum(seed: SheetSeed): CatalogAlbum {
   };
 }
 
-function AlbumSheetSession({ seed, onClose }: { seed: SheetSeed; onClose: () => void }) {
+function AlbumSheetSession({ seed, onClose, onGraph }: {
+  seed: SheetSeed;
+  onClose: () => void;
+  onGraph?: (slug: string) => void;
+}) {
   const router = useRouter();
   const [stack, setStack] = useState<{ album: CatalogAlbum; detail: AlbumDetailData | null }[]>([]);
   const [current, setCurrent] = useState<{
@@ -125,6 +129,7 @@ function AlbumSheetSession({ seed, onClose }: { seed: SheetSeed; onClose: () => 
           onClose();
           router.push(`/?genre=${encodeURIComponent(slug)}`);
         },
+        onGraph,
       }}
       nav={{}}
       back={back}
@@ -142,10 +147,12 @@ function AlbumSheetSession({ seed, onClose }: { seed: SheetSeed; onClose: () => 
 export function AlbumSheetHost({
   seed,
   onClose,
+  onGraph,
 }: {
   seed: SheetSeed | null;
   onClose: () => void;
+  onGraph?: (slug: string) => void;
 }) {
   if (!seed) return null;
-  return <AlbumSheetSession key={seed.slug} seed={seed} onClose={onClose} />;
+  return <AlbumSheetSession key={seed.slug} seed={seed} onClose={onClose} onGraph={onGraph} />;
 }

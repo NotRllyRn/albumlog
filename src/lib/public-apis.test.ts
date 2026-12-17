@@ -18,6 +18,7 @@ import { GET as recap } from "@/app/api/recap/route";
 import { GET as stats } from "@/app/api/stats/route";
 import { getDatabase } from "@/db";
 import { albumArtists, albumGenres, albums, albumSimilarityEdges, appSettings, artists, externalDiscoveryCache, genres, jobs, listenEvents, playbackState, tracks } from "@/db/schema";
+import { getInitialCatalogFacets } from "@/lib/public-catalog";
 import {
   getPublicArtistsAtlas, getPublicArtistsBrowse, getPublicArtistsMap, getPublicGenresAtlas, popularityWeight,
 } from "@/lib/public-discovery";
@@ -685,5 +686,35 @@ describe.skipIf(!dbUrl)("public API routes with PostgreSQL", () => {
       await client1.query("ROLLBACK").catch(() => undefined);
       client1.release();
     }
+  });
+
+  it("excludes artists and genres tied only to hidden albums from lean SSR initial facets", async () => {
+    const [hiddenRecord, visibleRecord] = await db.insert(albums).values([
+      { slug: "secret-only", title: "Secret Only", status: "reviewed", hidden: true },
+      { slug: "public-only", title: "Public Only", status: "reviewed", hidden: false },
+    ]).returning();
+    const [secretArtist, publicArtist] = await db.insert(artists).values([
+      { slug: "secret-artist-ssr", name: "Secret Artist SSR" },
+      { slug: "public-artist-ssr", name: "Public Artist SSR" },
+    ]).returning();
+    const [secretGenre, publicGenre] = await db.insert(genres).values([
+      { slug: "secret-genre-ssr", name: "Secret Genre SSR" },
+      { slug: "public-genre-ssr", name: "Public Genre SSR" },
+    ]).returning();
+    await db.insert(albumArtists).values([
+      { albumId: hiddenRecord.id, artistId: secretArtist.id, position: 0 },
+      { albumId: visibleRecord.id, artistId: publicArtist.id, position: 0 },
+    ]);
+    await db.insert(albumGenres).values([
+      { albumId: hiddenRecord.id, genreId: secretGenre.id },
+      { albumId: visibleRecord.id, genreId: publicGenre.id },
+    ]);
+
+    const lean = await getInitialCatalogFacets(
+      ["secret-artist-ssr", "public-artist-ssr"],
+      ["secret-genre-ssr", "public-genre-ssr"],
+    );
+    expect(lean.artists).toEqual([{ slug: "public-artist-ssr", name: "Public Artist SSR" }]);
+    expect(lean.genres).toEqual([{ slug: "public-genre-ssr", name: "Public Genre SSR" }]);
   });
 });

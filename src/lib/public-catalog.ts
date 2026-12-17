@@ -220,16 +220,24 @@ export function getCatalogFacets() {
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
-/** Lean SSR facets: only resolves currently active chip labels; full option lists load on-demand when Filters opens. */
+/** Lean SSR facets: only resolves currently active chip labels for visible albums; full option lists load on-demand when Filters opens. */
 export function getInitialCatalogFacets(selectedArtists: string[], selectedGenres: string[]) {
   const { db } = getDatabase();
   return db.transaction(async (tx) => {
     const [artistRows, genreRows, releaseTypes] = await Promise.all([
       selectedArtists.length
-        ? tx.select({ slug: artists.slug, name: artists.name }).from(artists).where(inArray(artists.slug, selectedArtists))
+        ? tx.selectDistinct({ slug: artists.slug, name: artists.name }).from(artists)
+            .innerJoin(albumArtists, eq(albumArtists.artistId, artists.id))
+            .innerJoin(albums, eq(albumArtists.albumId, albums.id))
+            .where(and(publicAlbum, inArray(artists.slug, selectedArtists)))
+            .orderBy(asc(artists.name), asc(artists.slug))
         : Promise.resolve([]),
       selectedGenres.length
-        ? tx.select({ slug: genres.slug, name: genres.name }).from(genres).where(inArray(genres.slug, selectedGenres))
+        ? tx.selectDistinct({ slug: genres.slug, name: genres.name }).from(genres)
+            .innerJoin(albumGenres, eq(albumGenres.genreId, genres.id))
+            .innerJoin(albums, eq(albumGenres.albumId, albums.id))
+            .where(and(publicAlbum, inArray(genres.slug, selectedGenres)))
+            .orderBy(asc(genres.name), asc(genres.slug))
         : Promise.resolve([]),
       tx.selectDistinct({ releaseType: albums.releaseType }).from(albums).where(publicAlbum).orderBy(asc(albums.releaseType)),
     ]);

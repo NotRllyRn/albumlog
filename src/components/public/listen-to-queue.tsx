@@ -101,7 +101,11 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
   useEffect(() => {
     const trimmed = searchText.trim();
     const nextQuery = [...trimmed].length >= 2 ? trimmed : "";
-    if (nextQuery === activeQuery) return;
+    if (nextQuery === activeQuery) {
+      // Abort any superseded in-flight search (e.g. typed "Radiohead" then reverted to "Coldplay").
+      searchRequest.current?.abort();
+      return;
+    }
     // Cancel any in-flight pagination immediately so stale pages can never merge into search results.
     pageRequest.current?.abort();
     const timer = window.setTimeout(() => {

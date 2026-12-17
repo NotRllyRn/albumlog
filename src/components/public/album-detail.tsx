@@ -391,6 +391,8 @@ export type DetailLinks = {
   /** In the catalog dialog these filter the crate in place; on the album page they link back to it. */
   onArtist?: (slug: string) => void;
   onGenre?: (slug: string) => void;
+  /** Inside the similarity graph sheet, focus the album directly on the active canvas. */
+  onGraph?: (slug: string) => void;
 };
 
 function FilterLink({ slug, kind, onPick, children, className }: {
@@ -740,11 +742,15 @@ export function AlbumDetail({ album, detail, titleId, links = {}, nav, back, onC
                   Open in Spotify <ExternalLink aria-hidden="true" />
                 </a>
               )}
-              {album.status !== "in_progress" && (
+              {album.status !== "in_progress" && (links.onGraph ? (
+                <button type="button" className="btn-secondary" onClick={() => links.onGraph!(album.slug)}>
+                  <Compass aria-hidden="true" /> On graph
+                </button>
+              ) : (
                 <Link className="btn-secondary" href={`/graph?album=${encodeURIComponent(album.slug)}`} onClick={onNavigate ?? onClose}>
                   <Compass aria-hidden="true" /> On graph
                 </Link>
-              )}
+              ))}
               {album.status !== "in_progress" && (detail
                 ? <LikeButton key={album.id} targetType="album" targetId={album.id} liked={detail.visitorLiked} count={detail.likeCount} />
                 : <span className="like-btn is-placeholder" aria-hidden="true" />)}

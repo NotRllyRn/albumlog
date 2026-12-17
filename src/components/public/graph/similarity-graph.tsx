@@ -225,7 +225,6 @@ export function SimilarityGraph({ initial, initialAlbumSlug = null }: {
   const [build, setBuild] = useState<LiveBuildSnapshot>({ status: "idle", revealed: 0, total: 0, manualCamera: false });
   const [buildRate, setBuildRate] = useState(DEFAULT_BUILD_RATE);
   const [viewportLost, setViewportLost] = useState(false);
-  const initialCenteredRef = useRef(false);
 
   const currentGraph = graphs[mode];
   const data = currentGraph ?? graphs.hybrid ?? initialUnpacked;
@@ -267,21 +266,20 @@ export function SimilarityGraph({ initial, initialAlbumSlug = null }: {
       graph.edges,
       { mode: activeMode, minSimilarity, forces },
     );
-    if (selectedId && !initialCenteredRef.current) {
-      initialCenteredRef.current = true;
-      engine.current?.select(selectedId, true);
-    }
   });
 
   useEffect(() => {
     if (currentGraph) setGraph(currentGraph, mode);
   }, [currentGraph, mode]);
 
-  useEffect(() => {
-    if (!initialAlbumSlug) return;
-    const match = data.nodes.find((n) => n.slug === initialAlbumSlug);
+  const focusInitialSlug = useEffectEvent((slug: string) => {
+    const match = data.nodes.find((n) => n.slug === slug);
     if (match) engine.current?.select(match.id, true);
-  }, [initialAlbumSlug, data.nodes]);
+  });
+
+  useEffect(() => {
+    if (initialAlbumSlug) focusInitialSlug(initialAlbumSlug);
+  }, [initialAlbumSlug]);
 
   useEffect(() => { engine.current?.invalidateTheme(); }, [theme]);
   useEffect(() => { engine.current?.setHidden(hidden); }, [hidden]);
@@ -733,7 +731,18 @@ export function SimilarityGraph({ initial, initialAlbumSlug = null }: {
         />
       )}
 
-      <AlbumSheetHost seed={sheetSeed} onClose={() => setSheetSeed(null)} />
+      <AlbumSheetHost
+        seed={sheetSeed}
+        onClose={() => setSheetSeed(null)}
+        onGraph={(slug) => {
+          setSheetSeed(null);
+          const match = data.nodes.find((n) => n.slug === slug);
+          if (match) {
+            select(match.id);
+            window.history.replaceState(null, "", `/graph?album=${encodeURIComponent(slug)}`);
+          }
+        }}
+      />
     </div>
   );
 }
