@@ -1,6 +1,6 @@
 "use client";
 
-import { Dices, Search, SlidersHorizontal, X } from "lucide-react";
+import { Dices, LoaderCircle, Search, SlidersHorizontal, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { AlbumDialog } from "@/components/public/album-dialog";
@@ -93,8 +93,10 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
   );
   const [backStack, setBackStack] = useState<ModalHistoryEntry[]>([]);
   const [syncedInitialId, setSyncedInitialId] = useState<string | null>(initialAlbum?.id ?? null);
-  const [shownAlbums, setShownAlbums] = useState(data.albums);
+  const [shownKey, setShownKey] = useState(loadedKey);
+  const [exhaustedKey, setExhaustedKey] = useState<string | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   const pickTimer = useRef<number>(0);
   const moreRequest = useRef<AbortController | null>(null);
   const albumRequest = useRef<AbortController | null>(null);
@@ -118,9 +120,9 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
     }
   }
 
-  // New results invalidate lane positions; reset lift state while rendering (no effect round trip).
-  if (shownAlbums !== albums) {
-    setShownAlbums(albums);
+  // New query results invalidate lane positions; keep lift/preview intact when appending pages.
+  if (shownKey !== loadedKey) {
+    setShownKey(loadedKey);
     setLifted(null);
     setPreview(null);
   }
@@ -154,6 +156,7 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
         if (controller.signal.aborted) return;
         setData(next);
         setLoadedKey(key);
+        setExhaustedKey(null);
         setFailure(null);
       })
       .catch((error: unknown) => {
@@ -403,7 +406,10 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
     pickTimer.current = window.setTimeout(() => openAlbum(album), reduced ? 0 : 520);
   }
 
-  async function loadMore() {
+  const hasMore = key === loadedKey && exhaustedKey !== key && albums.length < data.total;
+  const error = failure?.key === key ? failure.message : null;
+
+  const loadMore = useCallback(async () => {
     if (key !== loadedKey || (moreRequest.current && !moreRequest.current.signal.aborted)) return;
     const controller = new AbortController();
     moreRequest.current = controller;
@@ -416,7 +422,11 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
       const next: CatalogPage = await response.json();
       if (signal.aborted) return;
       const seen = new Set(albums.map(({ id }) => id));
-      setData({ ...next, albums: [...albums, ...next.albums.filter(({ id }) => !seen.has(id))] });
+      const added = next.albums.filter(({ id }) => !seen.has(id));
+      if (added.length === 0 || next.page * next.limit >= next.total) {
+        setExhaustedKey(key);
+      }
+      setData({ ...next, albums: [...albums, ...added] });
     } catch {
       if (!signal.aborted) setFailure({ key, message: "More records didn't load. Try again." });
     } finally {
@@ -425,7 +435,20 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
         setLoadingMore(false);
       }
     }
-  }
+  }, [key, loadedKey, data.page, albums]);
+
+  useEffect(() => {
+    const sentinel = loadMoreRef.current;
+    if (!sentinel || !hasMore || loadingMore || error) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+      },
+      { rootMargin: "200px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, loadingMore, error, loadMore]);
 
   const closeAlbumModal = useCallback((navigated = false) => {
     const current = openRef.current;
@@ -477,7 +500,6 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
   const chips = activeChips(filters, facets);
   const filterCount = activeFilterCount(filters);
   const previewAlbum = preview === null ? null : albums[preview];
-  const error = failure?.key === key ? failure.message : null;
 
   return (
     <div className="catalog">
@@ -595,11 +617,18 @@ export function Catalog({ initialFilters, initialPage, facets: initialFacets, in
             <button type="button" className="btn-secondary" onClick={() => update({ ...drawerDefaults, q: "" })}>Reset search and filters</button>
           </div>
         )}
-        {albums.length < data.total && key === loadedKey && (
-          <div className="load-more">
-            <button type="button" className="btn-secondary" onClick={loadMore} disabled={loadingMore}>
-              {loadingMore ? "Loading…" : `Show more records (${data.total - albums.length} left)`}
-            </button>
+        {hasMore && (
+          <div ref={loadMoreRef} className="load-more" aria-live="polite">
+            {error ? (
+              <button type="button" className="btn-secondary" onClick={() => void loadMore()}>
+                Try again
+              </button>
+            ) : loadingMore ? (
+              <span className="load-more-status">
+                <LoaderCircle size={15} aria-hidden="true" />
+                Loading more records…
+              </span>
+            ) : null}
           </div>
         )}
       </section>

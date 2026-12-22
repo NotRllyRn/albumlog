@@ -2,7 +2,7 @@
 
 import { Dices, Disc3, ExternalLink, LoaderCircle, Search, X } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AlbumSheetHost, type SheetSeed } from "@/components/public/album-sheet-host";
 import { CoverArt, VinylDisc, artistLine } from "@/components/public/cover-art";
@@ -88,6 +88,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
   const request = useRef<AbortController | null>(null);
   const pageRequest = useRef<AbortController | null>(null);
   const searchRequest = useRef<AbortController | null>(null);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   const activeQueryRef = useRef("");
   const levels = useMemo(() => popularityLevels(albums), [albums]);
 
@@ -185,7 +186,7 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
     }
   }
 
-  async function loadMore() {
+  const loadMore = useCallback(async () => {
     if (pageRequest.current || !hasMore || searching) return;
     const requestQuery = activeQuery;
     const controller = new AbortController();
@@ -201,12 +202,13 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
       if (signal.aborted || activeQueryRef.current !== requestQuery) return;
       setQueue((current) => {
         const merged = new Map(current.albums.map((album) => [album.id, album]));
+        const prevSize = merged.size;
         for (const album of body.albums) merged.set(album.id, album);
         return {
           albums: [...merged.values()],
           total: body.total,
           page: body.page,
-          hasMore: body.hasMore,
+          hasMore: body.hasMore && merged.size > prevSize,
         };
       });
     } catch {
@@ -217,7 +219,20 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
         setLoadingMore(false);
       }
     }
-  }
+  }, [hasMore, searching, activeQuery, page]);
+
+  useEffect(() => {
+    const sentinel = loadMoreRef.current;
+    if (!sentinel || !hasMore || loadingMore || searching || pageError) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+      },
+      { rootMargin: "200px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, loadingMore, searching, pageError, loadMore]);
 
   return (
     <div className="queue-page">
@@ -331,10 +346,17 @@ export function ListenToQueue({ initialAlbums, total: initialTotal }: { initialA
           </ul>
           {pageError && <p className="picker-error" role="alert">Couldn’t load more records. Try again.</p>}
           {hasMore && (
-            <div style={{ display: "flex", justifyContent: "center", padding: "24px 0 8px" }}>
-              <button type="button" className="btn-secondary" onClick={loadMore} disabled={loadingMore}>
-                {loadingMore ? "Loading…" : `Load more (${albums.length} of ${total.toLocaleString("en-US")})`}
-              </button>
+            <div ref={loadMoreRef} className="load-more" aria-live="polite">
+              {pageError ? (
+                <button type="button" className="btn-secondary" onClick={() => void loadMore()}>
+                  Try again
+                </button>
+              ) : loadingMore ? (
+                <span className="load-more-status">
+                  <LoaderCircle size={15} aria-hidden="true" />
+                  Loading more records…
+                </span>
+              ) : null}
             </div>
           )}
         </>

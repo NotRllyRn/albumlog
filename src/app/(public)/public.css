@@ -439,7 +439,11 @@ html.has-dialog { overflow: hidden; }
     & h2 { margin: 0 0 6px; font: 400 1.9rem/1.1 var(--serif); }
     & p { margin: 0 0 18px; color: var(--ink-2); font-size: 0.9rem; }
   }
-  & .load-more { display: flex; justify-content: center; margin-top: 8px; }
+  & .load-more { display: flex; justify-content: center; align-items: center; min-height: 24px; margin-top: 8px; }
+  & .load-more-status {
+    display: inline-flex; align-items: center; gap: 8px; font-size: 0.82rem; font-weight: 600; color: var(--ink-3);
+    & svg { animation: spin 0.9s linear infinite; }
+  }
 
   /* ---------- Mobile tap-to-preview dock ---------- */
   & .preview-dock {
